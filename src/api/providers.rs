@@ -572,15 +572,20 @@ fn default_embedding_model_for_provider(provider: &str) -> String {
     match provider {
         "gemini" => "gemini-embedding-001".to_string(),
         "openai" => "text-embedding-3-small".to_string(),
+        "openrouter" => "openai/text-embedding-3-small".to_string(),
+        "ollama" => "nomic-embed-text".to_string(),
         _ => "unknown".to_string(),
     }
 }
 
 /// Default embedding dimensions for each provider.
+/// Note: OpenAI/OpenRouter use 768 via the dimensions parameter in API calls.
 fn default_dimension_for_provider(provider: &str) -> usize {
     match provider {
         "gemini" => 768,
-        "openai" => 1536,
+        "openai" => 768,
+        "openrouter" => 768,
+        "ollama" => 768,
         _ => 768,
     }
 }
@@ -867,7 +872,7 @@ async fn create_embedding(
     Json(req): Json<CreateEmbeddingProviderRequest>,
 ) -> Result<Json<EmbeddingProviderResponse>> {
     // Validate provider name
-    let valid_names = ["gemini", "openai"];
+    let valid_names = ["gemini", "openai", "openrouter", "ollama"];
     if !valid_names.contains(&req.name.as_str()) {
         return Err(Error::Validation(format!(
             "Invalid embedding provider name '{}'. Must be one of: {:?}",
@@ -1054,6 +1059,8 @@ async fn test_embedding(
     let result = match provider.name.as_str() {
         "gemini" => test_gemini_embedding(&client, api_key, &model).await,
         "openai" => test_openai_embedding(&client, api_key, &model).await,
+        "openrouter" => test_openrouter_embedding(&client, api_key, &model).await,
+        "ollama" => test_ollama_embedding(&client, &model, provider.endpoint().as_deref()).await,
         _ => Err(("UNSUPPORTED_PROVIDER".to_string(), format!("Unknown provider: {}", provider.name))),
     };
 
@@ -1182,6 +1189,93 @@ async fn test_openai_embedding(
         input_tokens: json["usage"]["prompt_tokens"].as_i64(),
         output_tokens: None,
         total_tokens: json["usage"]["total_tokens"].as_i64(),
+    };
+
+    Ok((embedding.len(), usage))
+}
+
+/// Test OpenRouter Embedding API (OpenAI-compatible).
+async fn test_openrouter_embedding(
+    client: &reqwest::Client,
+    api_key: &str,
+    model: &str,
+) -> std::result::Result<(usize, ProviderTestUsage), (String, String)> {
+    let body = json!({
+        "model": model,
+        "input": "Hello",
+        "dimensions": 768
+    });
+
+    let response = client
+        .post("https://openrouter.ai/api/v1/embeddings")
+        .header("Authorization", format!("Bearer {}", api_key))
+        .header("HTTP-Referer", "https://fold.dev")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| ("REQUEST_FAILED".to_string(), e.to_string()))?;
+
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let error_text = response.text().await.unwrap_or_default();
+        return Err((format!("HTTP_{}", status), error_text));
+    }
+
+    let json: JsonValue = response.json().await
+        .map_err(|e| ("PARSE_ERROR".to_string(), e.to_string()))?;
+
+    let embedding = json["data"][0]["embedding"]
+        .as_array()
+        .ok_or_else(|| ("INVALID_RESPONSE".to_string(), "No embedding in response".to_string()))?;
+
+    let usage = ProviderTestUsage {
+        input_tokens: json["usage"]["prompt_tokens"].as_i64(),
+        output_tokens: None,
+        total_tokens: json["usage"]["total_tokens"].as_i64(),
+    };
+
+    Ok((embedding.len(), usage))
+}
+
+/// Test Ollama Embedding API.
+async fn test_ollama_embedding(
+    client: &reqwest::Client,
+    model: &str,
+    endpoint: Option<&str>,
+) -> std::result::Result<(usize, ProviderTestUsage), (String, String)> {
+    let base_url = endpoint.unwrap_or("http://localhost:11434");
+    let url = format!("{}/api/embeddings", base_url);
+
+    let body = json!({
+        "model": model,
+        "prompt": "Hello"
+    });
+
+    let response = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| ("REQUEST_FAILED".to_string(), e.to_string()))?;
+
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let error_text = response.text().await.unwrap_or_default();
+        return Err((format!("HTTP_{}", status), error_text));
+    }
+
+    let json: JsonValue = response.json().await
+        .map_err(|e| ("PARSE_ERROR".to_string(), e.to_string()))?;
+
+    let embedding = json["embedding"]
+        .as_array()
+        .ok_or_else(|| ("INVALID_RESPONSE".to_string(), "No embedding in response".to_string()))?;
+
+    // Ollama doesn't provide token usage info
+    let usage = ProviderTestUsage {
+        input_tokens: Some(1),
+        output_tokens: None,
+        total_tokens: Some(1),
     };
 
     Ok((embedding.len(), usage))

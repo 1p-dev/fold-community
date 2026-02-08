@@ -188,6 +188,7 @@ pub fn default_endpoint(name: &str) -> String {
     match name {
         "gemini" => "https://generativelanguage.googleapis.com/v1beta".to_string(),
         "openai" => "https://api.openai.com/v1".to_string(),
+        "openrouter" => "https://openrouter.ai/api/v1".to_string(),
         "ollama" => "http://localhost:11434".to_string(),
         _ => "https://api.openai.com/v1".to_string(),
     }
@@ -198,21 +199,24 @@ pub fn default_model(name: &str) -> String {
     match name {
         "gemini" => "gemini-embedding-001".to_string(),
         "openai" => "text-embedding-3-small".to_string(),
+        "openrouter" => "openai/text-embedding-3-small".to_string(),
         "ollama" => "nomic-embed-text:latest".to_string(),
         _ => "text-embedding-3-small".to_string(),
     }
 }
 
 /// Get default dimension for a model.
+/// Note: OpenAI text-embedding-3-* models support custom dimensions via API parameter.
+/// We standardize on 768 for compatibility with other providers.
 pub fn default_dimension(model: &str) -> usize {
     if model.contains("gemini-embedding-001") {
         768
     } else if model.contains("text-embedding-3-small") {
-        1536
+        768 // Native 1536, but we request 768 via dimensions parameter
     } else if model.contains("text-embedding-3-large") {
-        3072
+        768 // Native 3072, but we request 768 via dimensions parameter
     } else if model.contains("text-embedding-ada-002") {
-        1536
+        1536 // ada-002 doesn't support custom dimensions
     } else if model.contains("nomic-embed-text") {
         768
     } else if model.contains("all-minilm") {
@@ -737,7 +741,7 @@ impl EmbeddingService {
     ) -> Result<Vec<Vec<f32>>> {
         match provider.name.as_str() {
             "gemini" => self.call_gemini_batch(provider, texts).await,
-            "openai" => self.call_openai_batch(provider, texts).await,
+            "openai" | "openrouter" => self.call_openai_batch(provider, texts).await,
             "ollama" => self.call_ollama_batch(provider, texts).await,
             _ => Err(Error::Internal(format!(
                 "Unknown embedding provider: {}",
@@ -754,7 +758,7 @@ impl EmbeddingService {
     ) -> Result<Vec<f32>> {
         match provider.name.as_str() {
             "gemini" => self.call_gemini_single(provider, text).await,
-            "openai" => self.call_openai_single(provider, text).await,
+            "openai" | "openrouter" => self.call_openai_single(provider, text).await,
             "ollama" => self.call_ollama_single(provider, text).await,
             _ => Err(Error::Internal(format!(
                 "Unknown embedding provider: {}",
@@ -1152,8 +1156,8 @@ mod tests {
     #[test]
     fn test_default_dimensions() {
         assert_eq!(default_dimension("gemini-embedding-001"), 768);
-        assert_eq!(default_dimension("text-embedding-3-small"), 1536);
-        assert_eq!(default_dimension("text-embedding-3-large"), 3072);
+        assert_eq!(default_dimension("text-embedding-3-small"), 768); // Truncated via dimensions param
+        assert_eq!(default_dimension("text-embedding-3-large"), 768); // Truncated via dimensions param
         assert_eq!(default_dimension("unknown-model"), 384);
     }
 
@@ -1164,6 +1168,7 @@ mod tests {
             "https://generativelanguage.googleapis.com/v1beta"
         );
         assert_eq!(default_endpoint("openai"), "https://api.openai.com/v1");
+        assert_eq!(default_endpoint("openrouter"), "https://openrouter.ai/api/v1");
         assert_eq!(default_endpoint("ollama"), "http://localhost:11434");
     }
 
@@ -1171,6 +1176,7 @@ mod tests {
     fn test_default_models() {
         assert_eq!(default_model("gemini"), "gemini-embedding-001");
         assert_eq!(default_model("openai"), "text-embedding-3-small");
+        assert_eq!(default_model("openrouter"), "openai/text-embedding-3-small");
         assert_eq!(default_model("ollama"), "nomic-embed-text:latest");
     }
 }
