@@ -1,474 +1,733 @@
 ---
 name: deploying-fold
-description: Deploy Fold semantic memory system with Docker. Use when setting up Fold for team/project memory, configuring LLM providers, setting up the UI, or troubleshooting Fold deployments. Triggers on keywords like Fold deployment, Fold setup, semantic memory installation, Qdrant setup, Fold UI, Fold MCP configuration.
+description: Deploy and configure Fold semantic memory system. Covers Docker setup, Traefik routing, provider configuration, and troubleshooting.
 ---
 
 # Deploying Fold
 
-Fold is a semantic memory system for coding projects. This skill covers deploying both the backend API and optional UI.
+Deploy, configure and operate Fold instances for teams and AI agents.
 
-## Architecture
+**Latest Documentation**: Always check [github.com/1p-dev/fold-community/wiki](https://github.com/1p-dev/fold-community/wiki) for current deployment guides and configuration options.
 
-```
-┌─────────────────┐     ┌─────────────────┐     ┌─────────────────┐
-│   Fold UI       │────▶│   Fold API      │────▶│    Qdrant       │
-│   (port 80)     │     │   (port 8765)   │     │  (port 6334)    │
-└─────────────────┘     └─────────────────┘     └─────────────────┘
-        │                       │
-        │              ┌────────┴────────┐
-        │              │   SQLite DB     │
-        │              │   (fold.db)     │
-        │              └─────────────────┘
-        │
-   VITE_API_URL (runtime env var)
-```
+# Quick Deployment
 
-## Known Build Issues
+## Using Pre-built Images (Recommended)
 
-Before deploying, be aware of these issues that may require manual fixes:
-
-### Rust 1.85+ Build Error (floor_char_boundary)
-
-If building from source fails with `floor_char_boundary is unstable`, the fix is merged in PR #2. Either:
-- Pull the latest code: `git pull origin main`
-- Or cherry-pick: `git cherry-pick fix/floor-char-boundary`
-
-### Dockerfile Workspace Build
-
-The Dockerfile has been simplified to handle the workspace correctly (PR #3). If you have build failures about missing crates, pull the latest Dockerfile.
-
-## Quick Start
-
-### Option A: Pre-built Image (Recommended)
-
-Pre-built images are available from GitHub Container Registry. This is the fastest way to deploy — no Rust compilation required.
+Always use the official GHCR images rather than building locally:
 
 ```bash
-docker pull ghcr.io/1p-dev/fold-community:latest
+# Create stack directory
+mkdir -p fold/data/{fold,qdrant}
+cd fold
+
+# Create docker-compose.yml (see Unified Stack below)
+# Create .env with API keys
+
+# Pull and start
+docker compose pull
+docker compose up -d
+
+# Check health
+curl http://localhost:8765/health
 ```
 
-Create a `docker-compose.yml`:
+**Do not build Docker images locally** — use the versioned releases from `ghcr.io/1p-dev/fold-community` and `ghcr.io/1p-dev/fold-community-ui`.
+
+## Unified Stack
+
+All services should be in a single `docker-compose.yml` for unified stack management:
+
 ```yaml
 services:
   fold:
-    image: 1p-dev/fold-community:latest
-    ports:
-      - "8765:8765"
+    image: ghcr.io/1p-dev/fold-community:latest
+    container_name: fold
     environment:
-      - GOOGLE_API_KEY=${GOOGLE_API_KEY}
+      - HOST=0.0.0.0
+      - PORT=8765
+      - DATABASE_PATH=/data/fold.db
       - QDRANT_URL=http://qdrant:6334
-      - PUBLIC_URL=${PUBLIC_URL:-http://localhost:8765}
-      - SESSION_SECRET=${SESSION_SECRET}
+      - ATTACHMENTS_PATH=/data/attachments
+      - SUMMARIES_PATH=/data/summaries
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
       - ADMIN_BOOTSTRAP_TOKEN=${ADMIN_BOOTSTRAP_TOKEN}
     volumes:
-      - fold-data:/data
+      - ./data/fold:/data
+      # Mount local paths if using local provider (read-only)
+      # - /path/to/project:/path/to/project:ro
+    networks:
+      - traefik-network
+      - default
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.fold.rule=Host(`fold.example.com`)
+      - traefik.http.routers.fold.entrypoints=websecure
+      - traefik.http.routers.fold.tls.certresolver=myresolver
+      - traefik.http.routers.fold.priority=1
+      - traefik.http.services.fold.loadbalancer.server.port=8765
     depends_on:
       qdrant:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8765/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
+  fold-ui:
+    image: ghcr.io/1p-dev/fold-community-ui:latest
+    container_name: fold-ui
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    networks:
+      - traefik-network
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.fold-ui.rule=Host(`fold.example.com`) && (Path(`/`) || Path(`/index.html`) || Path(`/fold.svg`) || PathPrefix(`/assets`))
+      - traefik.http.routers.fold-ui.entrypoints=websecure
+      - traefik.http.routers.fold-ui.tls.certresolver=myresolver
+      - traefik.http.routers.fold-ui.priority=100
+      - traefik.http.routers.fold-ui.middlewares=authelia@file
+      - traefik.http.services.fold-ui.loadbalancer.server.port=80
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:80/"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
 
   qdrant:
     image: qdrant/qdrant:latest
-    ports:
-      - "6333:6333"
-      - "6334:6334"
+    container_name: fold-qdrant
     volumes:
-      - qdrant-data:/qdrant/storage
+      - ./data/qdrant:/qdrant/storage
+    environment:
+      - QDRANT__SERVICE__GRPC_PORT=6334
     healthcheck:
       test: ["CMD-SHELL", "timeout 2 bash -c '</dev/tcp/localhost/6333' || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 15s
+    restart: unless-stopped
 
+networks:
+  traefik-network:
+    external: true
+```
+
+**Directory structure:**
+```
+fold/
+├── docker-compose.yml
+├── .env
+└── data/
+    ├── fold/      # SQLite DB, attachments, summaries
+    └── qdrant/    # Vector storage
+```
+
+Data in `./data/` uses bind mounts — survives restarts and is easy to backup.
+
+# Traefik Setup
+
+Complete guide for routing Fold through Traefik with TLS and optional SSO.
+
+## Prerequisites
+
+- Traefik v2.x or v3.x running
+- Docker socket accessible to Traefik
+- DNS pointing `fold.example.com` to your server
+- (Optional) Authelia or other SSO for UI protection
+
+## Quick Start (Docker Labels)
+
+The docker-compose.yml above includes all required labels. Key points:
+
+1. **Two routers, one host**: UI and API share the same domain
+2. **Priority-based fallback**: UI captures static files (priority 100), API catches everything else (priority 1)
+3. **Separate auth**: UI can use SSO, API uses Bearer tokens only
+
+## How the Routing Works
+
+```
+Request to fold.example.com
+         │
+         ▼
+    ┌─────────────────────────────────────────┐
+    │  Is path /, /index.html, /fold.svg,    │
+    │  or /assets/* ?                         │
+    └─────────────────────────────────────────┘
+         │                    │
+        YES                   NO
+         │                    │
+         ▼                    ▼
+    ┌──────────┐        ┌──────────┐
+    │  fold-ui │        │   fold   │
+    │ (nginx)  │        │  (API)   │
+    │ port 80  │        │ port 8765│
+    └──────────┘        └──────────┘
+```
+
+The UI serves static files and uses HashRouter (`/#/projects`), so all client-side navigation goes through `/`.
+
+## Traefik Static Configuration
+
+If you don't have Traefik yet, here's a minimal setup:
+
+```yaml
+# traefik/docker-compose.yml
+services:
+  traefik:
+    image: traefik:v3.0
+    container_name: traefik
+    command:
+      # API/Dashboard
+      - --api.dashboard=true
+      - --api.insecure=false
+      
+      # Docker provider
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=traefik-network
+      
+      # File provider (for middlewares)
+      - --providers.file.directory=/etc/traefik/dynamic
+      - --providers.file.watch=true
+      
+      # Entrypoints
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      
+      # Let's Encrypt
+      - --certificatesresolvers.myresolver.acme.email=you@example.com
+      - --certificatesresolvers.myresolver.acme.storage=/letsencrypt/acme.json
+      - --certificatesresolvers.myresolver.acme.httpchallenge.entrypoint=web
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./letsencrypt:/letsencrypt
+      - ./dynamic:/etc/traefik/dynamic:ro
+    networks:
+      - traefik-network
+    restart: unless-stopped
+
+networks:
+  traefik-network:
+    name: traefik-network
+```
+
+Create the network before starting:
+```bash
+docker network create traefik-network
+```
+
+## Docker Labels Explained
+
+### Fold API (Backend)
+
+```yaml
+labels:
+  - traefik.enable=true
+  
+  # Router: catch-all for the host (lowest priority)
+  - traefik.http.routers.fold.rule=Host(`fold.example.com`)
+  - traefik.http.routers.fold.entrypoints=websecure
+  - traefik.http.routers.fold.tls.certresolver=myresolver
+  - traefik.http.routers.fold.priority=1
+  
+  # Service: point to container port
+  - traefik.http.services.fold.loadbalancer.server.port=8765
+```
+
+**No auth middleware** — the API handles its own Bearer token authentication.
+
+### Fold UI (Frontend)
+
+```yaml
+labels:
+  - traefik.enable=true
+  
+  # Router: specific paths only (highest priority)
+  - traefik.http.routers.fold-ui.rule=Host(`fold.example.com`) && (Path(`/`) || Path(`/index.html`) || Path(`/fold.svg`) || PathPrefix(`/assets`))
+  - traefik.http.routers.fold-ui.entrypoints=websecure
+  - traefik.http.routers.fold-ui.tls.certresolver=myresolver
+  - traefik.http.routers.fold-ui.priority=100
+  
+  # Optional: SSO middleware
+  - traefik.http.routers.fold-ui.middlewares=authelia@file
+  
+  # Service: nginx on port 80
+  - traefik.http.services.fold-ui.loadbalancer.server.port=80
+```
+
+## SSO Integration (Optional)
+
+### With Authelia
+
+Create a middleware in Traefik's dynamic config:
+
+```yaml
+# traefik/dynamic/authelia.yml
+http:
+  middlewares:
+    authelia:
+      forwardAuth:
+        address: "http://authelia:9091/api/authz/forward-auth"
+        trustForwardHeader: true
+        authResponseHeaders:
+          - Remote-User
+          - Remote-Groups
+          - Remote-Email
+          - Remote-Name
+```
+
+Reference it in labels as `authelia@file`.
+
+### Without SSO
+
+Remove the middleware label from fold-ui:
+```yaml
+# Remove this line:
+# - traefik.http.routers.fold-ui.middlewares=authelia@file
+```
+
+The UI will be publicly accessible (API still requires Bearer token).
+
+## Alternative: File-Based Routing
+
+If you prefer file configuration over Docker labels, create:
+
+```yaml
+# traefik/dynamic/fold.yml
+http:
+  routers:
+    fold-api:
+      rule: "Host(`fold.example.com`)"
+      entryPoints:
+        - websecure
+      service: fold-api
+      tls:
+        certResolver: myresolver
+      priority: 1
+    
+    fold-ui:
+      rule: "Host(`fold.example.com`) && (Path(`/`) || Path(`/index.html`) || Path(`/fold.svg`) || PathPrefix(`/assets`))"
+      entryPoints:
+        - websecure
+      service: fold-ui
+      tls:
+        certResolver: myresolver
+      priority: 100
+      middlewares:
+        - authelia
+
+  services:
+    fold-api:
+      loadBalancer:
+        servers:
+          - url: "http://fold:8765"
+    
+    fold-ui:
+      loadBalancer:
+        servers:
+          - url: "http://fold-ui:80"
+```
+
+**Important**: If using file config, remove the `traefik.http.routers.*` labels from docker-compose.yml to avoid conflicts. Keep only:
+```yaml
+labels:
+  - traefik.enable=true
+  - traefik.http.services.fold.loadbalancer.server.port=8765
+```
+
+## Network Configuration
+
+### Finding Your Traefik Network
+
+```bash
+# List networks
+docker network ls | grep -i traefik
+
+# Check what network other services use
+docker inspect sonarr --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}'
+```
+
+### Container Network Requirements
+
+```yaml
+services:
+  fold:
+    networks:
+      - traefik-network  # Traefik can reach it
+      - default          # Can reach Qdrant
+  
+  fold-ui:
+    networks:
+      - traefik-network  # Traefik can reach it
+  
+  qdrant:
+    networks:
+      - default          # Only needs internal access
+
+networks:
+  traefik-network:
+    external: true
+  default:
+    # Internal network for fold <-> qdrant
+```
+
+## Troubleshooting
+
+### 404 on API Routes
+
+**Symptom**: `/projects` returns 404, but `/` works.
+
+**Cause**: UI router is catching API routes (priority misconfigured).
+
+**Fix**: Ensure API router has `priority=1` (lowest) and UI has `priority=100` (higher).
+
+### 502 Bad Gateway
+
+**Symptom**: Traefik can't reach the container.
+
+**Causes**:
+1. Container not on Traefik's network
+2. Wrong port in loadbalancer config
+3. Container not healthy yet
+
+**Debug**:
+```bash
+# Check container is on network
+docker inspect fold --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}'
+
+# Check container health
+docker inspect fold --format '{{.State.Health.Status}}'
+
+# Check Traefik sees the service
+docker logs traefik 2>&1 | grep fold
+```
+
+### SSL Certificate Issues
+
+**Symptom**: Browser shows certificate error.
+
+**Causes**:
+1. DNS not pointing to server
+2. ACME challenge failing
+3. Rate limited by Let's Encrypt
+
+**Debug**:
+```bash
+# Check ACME status
+cat traefik/letsencrypt/acme.json | jq '.myresolver.Certificates'
+
+# Watch Traefik logs during startup
+docker logs -f traefik 2>&1 | grep -i acme
+```
+
+### Conflicting Routes
+
+**Symptom**: Wrong service responds, or routes flip-flop.
+
+**Cause**: Both Docker labels AND file config define routes.
+
+**Fix**: Use one or the other, not both. If using file config, remove router labels from docker-compose.yml.
+
+### SSO Redirect Loop
+
+**Symptom**: Endless redirect between Fold and Authelia.
+
+**Causes**:
+1. Authelia not configured for this domain
+2. Cookie domain mismatch
+
+**Fix**: Add `fold.example.com` to Authelia's `access_control` rules.
+
+## Environment Configuration
+
+Create `.env` file:
+
+```bash
+# Required
+GOOGLE_API_KEY=your-key         # For Gemini embeddings
+OPENROUTER_API_KEY=your-key     # For LLM
+
+# Bootstrap (first run only)
+ADMIN_BOOTSTRAP_TOKEN=fold_yourtoken_here
+
+# Optional
+SESSION_SECRET=generate-secure-secret
+```
+
+**Note**: Provider configuration is stored in the database, not just env vars.
+
+## Database Permissions
+
+The Fold container runs as `uid=999 gid=999`. Ensure the data directory is writable:
+
+```bash
+# After first run, fix permissions if needed
+sudo chown -R 999:999 ./data/fold/
+sudo chmod 664 ./data/fold/fold.db
+
+# Then restart to pick up new permissions
+docker compose restart fold
+```
+
+# Local Filesystem Projects
+
+For indexing local directories (not GitHub repos), use the `local` provider:
+
+```bash
+# Create project with local provider
+curl -X POST http://localhost:8765/projects \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "slug": "my-project",
+    "name": "My Project",
+    "provider": "local",
+    "root_path": "/path/to/project"
+  }'
+```
+
+**Important**: The `root_path` must be mounted into the container with the SAME path:
+
+```yaml
 volumes:
-  fold-data:
-  qdrant-data:
+  - /path/to/project:/path/to/project:ro
 ```
 
-Create a `.env` file:
-```bash
-# Required: At least one embedding provider
-GOOGLE_API_KEY=your-google-api-key
+Use `:ro` (read-only) to prevent accidental modifications.
 
-# Optional but recommended
-PUBLIC_URL=https://your-domain.com
-SESSION_SECRET=$(openssl rand -hex 32)
-ADMIN_BOOTSTRAP_TOKEN=$(openssl rand -hex 32)  # Save this!
+# Provider Configuration
 
-# Optional: LLM for AI features
-OPENROUTER_API_KEY=sk-or-v1-xxx
-ANTHROPIC_API_KEY=sk-ant-xxx
-```
+Providers are managed via API endpoints or directly in SQLite.
 
-Start:
-```bash
-docker compose up -d
-```
-
-### Option B: Build from Source
-
-> **Note:** Building from source requires compiling Rust, which can take 30+ minutes depending on your machine. Use the pre-built image above for faster deployment.
+## API Endpoints
 
 ```bash
-git clone https://github.com/1p-dev/fold-community.git
-cd fold
+# List embedding providers
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/providers/embedding
 
-# Create .env from example
-cp .env.example .env
-# Edit .env with your settings
+# Add Ollama embedding provider (local)
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  http://localhost:8765/providers/embedding \
+  -d '{
+    "name": "ollama",
+    "enabled": true,
+    "priority": 100,
+    "search_priority": 1,
+    "auth_type": "none",
+    "config": {
+      "base_url": "http://172.17.0.1:11434",
+      "model": "nomic-embed-text"
+    }
+  }'
 
-# Build and start
-docker compose up -d --build
+# Add OpenRouter embedding provider (remote, OpenAI models)
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  http://localhost:8765/providers/embedding \
+  -d '{
+    "name": "openrouter",
+    "enabled": true,
+    "priority": 50,
+    "api_key": "sk-or-...",
+    "config": {
+      "model": "openai/text-embedding-3-small"
+    }
+  }'
+
+# List LLM providers
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/providers/llm
 ```
 
-## Available Docker Tags
+## Supported Embedding Providers
 
-Images are published to GitHub Container Registry (`ghcr.io`).
+| Provider | Model | Native Dimension | Notes |
+|----------|-------|------------------|-------|
+| gemini | gemini-embedding-001 | 768 | Google API key required |
+| ollama | nomic-embed-text | 768 | Local, no API key |
+| openrouter | openai/text-embedding-3-small | 768* | OpenRouter API key |
+| openai | text-embedding-3-small | 768* | OpenAI API key |
 
-### Fold Backend
+*OpenAI models natively produce 1536/3072 dimensions but Fold requests 768 via the `dimensions` API parameter for consistency.
+
+## Embedding Provider Priorities
+
+Each provider has two priorities:
+- `priority` — used for indexing (batch operations)
+- `search_priority` — used for search queries (interactive)
+
+This allows using a fast local model (Ollama) for indexing and a high-quality remote model (Gemini) for search.
+
+## Docker Networking for Ollama
+
+When Fold runs in Docker and Ollama runs on the host, use the Docker bridge gateway IP:
+
 ```bash
-docker pull ghcr.io/1p-dev/fold-community:latest
-docker pull ghcr.io/1p-dev/fold-community:0.1.0
+# Find gateway IP
+docker network inspect bridge | jq '.[0].IPAM.Config[0].Gateway'
+# Usually 172.17.0.1
+
+# Use in provider config
+"base_url": "http://172.17.0.1:11434"
 ```
 
-### Fold UI
-```bash
-docker pull ghcr.io/1p-dev/fold-community-ui:latest
-docker pull ghcr.io/1p-dev/fold-community-ui:0.1.0
-```
+# API Token Management
 
-| Tag | Description |
-|-----|-------------|
-| `latest` | Latest stable release |
-| `0.1.0` | Specific version |
-| `0.1` | Latest patch for minor version |
-| `0` | Latest minor for major version |
+## Token Format
 
-## Environment Variables Reference
+Tokens follow the format: `fold_{prefix}_{secret}`
+- `prefix`: 8 characters, stored in DB for lookup
+- `secret`: remaining characters
+- Full token is hashed with SHA256 and stored
 
-All configuration is done via environment variables:
+## Bootstrap Token
 
-### Required (at least one embedding provider)
-| Variable | Description |
-|----------|-------------|
-| `GOOGLE_API_KEY` | Gemini API key for embeddings (recommended) |
-| `OPENAI_API_KEY` | OpenAI API key for embeddings |
-| `OLLAMA_URL` | Ollama base URL for local embeddings |
-
-### Server
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `HOST` | `0.0.0.0` | Bind address |
-| `PORT` | `8765` | Listen port |
-| `PUBLIC_URL` | `http://localhost:8765` | Public URL for OAuth callbacks |
-| `TLS_CERT_PATH` | - | Path to TLS certificate |
-| `TLS_KEY_PATH` | - | Path to TLS private key |
-
-### Database
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `DATABASE_PATH` | `/data/fold.db` | SQLite database path |
-| `QDRANT_URL` | `http://localhost:6334` | Qdrant vector DB URL |
-| `QDRANT_COLLECTION_PREFIX` | `fold_` | Collection name prefix |
-
-### Auth
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `ADMIN_BOOTSTRAP_TOKEN` | - | Initial admin token for first-time setup |
-| `SESSION_SECRET` | auto-generated | Secret for session cookies |
-| `SESSION_MAX_AGE` | `604800` | Session lifetime in seconds (7 days) |
-
-OAuth providers use pattern `AUTH_PROVIDER_{NAME}_{FIELD}`:
-```bash
-AUTH_PROVIDER_GITHUB_TYPE=github
-AUTH_PROVIDER_GITHUB_CLIENT_ID=xxx
-AUTH_PROVIDER_GITHUB_CLIENT_SECRET=xxx
-```
-
-### LLM (optional, for AI features)
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `ANTHROPIC_API_KEY` | - | Claude API key |
-| `ANTHROPIC_MODEL` | `claude-3-5-haiku-20241022` | Model name |
-| `OPENROUTER_API_KEY` | - | OpenRouter API key |
-| `OPENROUTER_MODEL` | `meta-llama/llama-3-8b-instruct:free` | Model name |
-| `OPENAI_API_KEY` | - | OpenAI API key |
-| `OPENAI_MODEL` | `gpt-4o-mini` | Model name |
-
-### Embeddings
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `GEMINI_EMBEDDING_MODEL` | `gemini-embedding-001` | Gemini model |
-| `OPENAI_EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI model |
-| `OLLAMA_EMBEDDING_MODEL` | `nomic-embed-text:latest` | Ollama model |
-| `EMBEDDING_DIMENSION` | `768` | Vector dimension |
-
-### Storage
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `ATTACHMENTS_PATH` | `/data/attachments` | Path for file attachments |
-| `SUMMARIES_PATH` | `/data/summaries` | Path for summaries |
-| `MAX_ATTACHMENT_SIZE` | `10485760` | Max upload size (10MB) |
-| `FOLD_PATH` | `fold` | Base path for memory content |
-
-### Other
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `INDEXING_CONCURRENCY` | `4` | Parallel file indexing limit |
-| `RUST_LOG` | `fold=info,tower_http=info` | Log level |
-
-Verify:
-```bash
-curl http://localhost:8765/health
-# {"status":"healthy","version":"0.1.0",...}
-```
-
-### 3. Bootstrap Admin User
+On first run with `ADMIN_BOOTSTRAP_TOKEN` set, hit the bootstrap endpoint to create an admin user:
 
 ```bash
 curl -X POST http://localhost:8765/auth/bootstrap \
   -H "Content-Type: application/json" \
   -d '{
-    "bootstrap_token": "YOUR_ADMIN_BOOTSTRAP_TOKEN",
-    "email": "admin@example.com",
-    "name": "Admin"
+    "bootstrap_token": "fold_yourtoken_here",
+    "email": "admin@example.com"
   }'
 ```
 
-Save the returned API token - this is your admin access.
+This only works when no admin users exist.
 
-### 4. Deploy UI (Optional)
+## Manual Token Creation
 
-Pre-built UI images are available from GitHub Container Registry:
-
-```bash
-docker pull ghcr.io/1p-dev/fold-community-ui:latest
-```
-
-Run with your Fold API URL:
+If you need to manually add a token (e.g., lost the original):
 
 ```bash
-docker run -d -p 80:80 -e VITE_API_URL=https://your-domain.com ghcr.io/1p-dev/fold-community-ui:latest
-```
-
-Or add to your docker-compose.yml:
-
-```yaml
-services:
-  fold-ui:
-    image: ghcr.io/1p-dev/fold-community-ui:latest
-    ports:
-      - "80:80"
-    environment:
-      - VITE_API_URL=https://your-domain.com
-```
-
-The `VITE_API_URL` is configured at container startup (runtime), so you can change it without rebuilding the image.
-
-#### Building UI from Source
-
-If you prefer to build from source:
-
-```bash
-git clone https://github.com/1p-dev/fold-community-ui.git
-cd fold-ui
-docker compose up -d --build
-```
-
-## Reverse Proxy Setup (Traefik)
-
-Create a dynamic config file:
-
-```yaml
-# /path/to/traefik/dynamic/fold.yml
-http:
-  routers:
-    fold-api:
-      rule: "Host(`fold.example.com`) && (PathPrefix(`/api`) || PathPrefix(`/health`) || PathPrefix(`/mcp`) || PathPrefix(`/auth`) || PathPrefix(`/projects`) || PathPrefix(`/providers`) || PathPrefix(`/webhooks`))"
-      entryPoints:
-        - websecure
-      tls:
-        certResolver: myresolver
-      service: fold-api-svc
-      priority: 200
-
-    fold-ui:
-      rule: "Host(`fold.example.com`)"
-      entryPoints:
-        - websecure
-      tls:
-        certResolver: myresolver
-      service: fold-ui-svc
-      priority: 100
-
-  services:
-    fold-api-svc:
-      loadBalancer:
-        servers:
-          - url: "http://172.17.0.1:8765"
-
-    fold-ui-svc:
-      loadBalancer:
-        servers:
-          - url: "http://172.17.0.1:5174"
-```
-
-## LLM Provider Configuration
-
-Providers are stored in SQLite. Configure via UI or direct database insert:
-
-```bash
-# Get DB path
-docker volume inspect fold_fold-data | jq -r '.[0].Mountpoint'
-
-# Add OpenRouter provider
-sqlite3 /path/to/fold.db "INSERT INTO llm_providers 
-  (id, name, enabled, priority, auth_type, api_key, config) 
-  VALUES (
-    '$(uuidgen)',
-    'openrouter',
-    1,
-    0,  -- Lower = higher priority
-    'api_key',
-    'sk-or-v1-xxx',
-    '{\"endpoint\":\"https://openrouter.ai/api/v1\",\"model\":\"anthropic/claude-3-5-sonnet\"}'
-  )"
-
-# Restart to pick up changes
-docker compose restart fold
-```
-
-Supported LLM providers: `gemini`, `openai`, `anthropic`, `openrouter`, `claudecode`
-
-### Local Embeddings with Ollama
-
-For air-gapped or cost-sensitive deployments, use Ollama for embeddings:
-
-```bash
-# Install embedding model
-docker exec ollama ollama pull nomic-embed-text
-
-# Find Docker network gateway (Fold container needs to reach Ollama)
-docker network inspect fold_default | jq -r '.[0].IPAM.Config[0].Gateway'
-# Returns something like 172.19.0.1
-
-# Add Ollama as embedding provider
-sudo sqlite3 /var/lib/docker/volumes/fold_fold-data/_data/fold.db "
-INSERT INTO embedding_providers (id, name, enabled, priority, auth_type, config)
-VALUES (
-  '$(uuidgen)',
-  'ollama',
-  1,
-  100,  -- High priority for indexing
-  'none',
-  '{\"endpoint\":\"http://172.19.0.1:11434\",\"model\":\"nomic-embed-text\",\"search_priority\":1}'
-);"
-
-# Restart to pick up changes
-docker compose restart fold
-```
-
-**Note:** `priority` controls indexing preference (higher = preferred). `search_priority` in config controls search preference. This lets you use cheap local embeddings for indexing but cloud for search quality.
-
-## MCP Integration
-
-### Generate API Token
-
-Via API:
-```bash
-curl -X POST https://fold.example.com/api/auth/tokens \
-  -H "Authorization: Bearer YOUR_ADMIN_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"name": "mcp-client"}'
-```
-
-### Claude Code Setup
-
-```bash
-claude mcp add -t http -s user fold https://fold.example.com/mcp \
-  --header "Authorization: Bearer YOUR_API_TOKEN"
-```
-
-### Claude Desktop / Cursor / Windsurf
-
-```json
-{
-  "mcpServers": {
-    "fold": {
-      "url": "https://fold.example.com/mcp",
-      "headers": {
-        "Authorization": "Bearer YOUR_API_TOKEN"
-      }
-    }
-  }
-}
-```
-
-## Common Issues
-
-### UI shows "mixed content" errors
-The UI is making HTTP requests from an HTTPS page. Ensure:
-1. `VITE_API_URL` uses `https://`
-2. Container was restarted after changing the env var
-
-### MCP requests fail with 401
-Check that:
-1. API token is valid and not revoked
-2. Authorization header format is `Bearer <token>`
-3. Token has appropriate permissions
-
-### LLM provider not working
-After adding providers to database:
-```bash
-docker compose restart fold
-docker logs fold-fold-1 2>&1 | grep "LLM service"
-# Should show: LLM service initialized from database [providers]=["openrouter", "gemini"]
-```
-
-### Database locked errors
-SQLite is single-writer. Don't run multiple Fold instances against the same DB file.
-
-## Updating
-
-### From Docker Hub
-```bash
-docker compose pull
-docker compose up -d
-```
-
-### From Source
-```bash
-cd fold
-git pull
-docker compose build --no-cache
-docker compose up -d
-
-cd ../fold-ui
-git pull
-docker compose build --no-cache
-docker compose up -d
-```
-
-## Data Locations
-
-| Data | Location |
-|------|----------|
-| SQLite DB | Docker volume `fold_fold-data` → `/data/fold.db` |
-| Attachments | Docker volume `fold_fold-data` → `/data/attachments/` |
-| Qdrant vectors | Docker volume `fold_qdrant-data` |
-| FastEmbed cache | Docker volume `fold_fastembed-cache` |
-
-## Backup
-
-```bash
-# Stop to ensure consistency
+# Stop the container
 docker compose stop fold
 
-# Backup SQLite
-VOLUME_PATH=$(docker volume inspect fold_fold-data -f '{{.Mountpoint}}')
-cp $VOLUME_PATH/fold.db ./fold-backup-$(date +%Y%m%d).db
+# Generate hash (SHA256 of full token)
+TOKEN="REPLACE_WITH_GENERATED_TOKEN"
+PREFIX=$(echo "$TOKEN" | sed 's/fold_//' | cut -c1-8)
+HASH=$(echo -n "$TOKEN" | sha256sum | cut -d' ' -f1)
+
+# Update database
+sudo sqlite3 ./data/fold/fold.db "UPDATE api_tokens SET token_prefix='$PREFIX', token_hash='$HASH' WHERE name='Bootstrap Token';"
 
 # Restart
 docker compose start fold
 ```
 
-Qdrant data can be recreated by re-indexing, but back up if re-indexing is expensive.
+# Known Issues
+
+## 1. floor_char_boundary Panics (UTF-8 truncation)
+
+If indexing panics with "byte index N is not a char boundary", the `floor_char_boundary` helper is missing. This affects both `memory.rs` and `llm.rs`. 
+
+The fix adds a helper function to safely truncate strings containing multi-byte UTF-8 characters (like emojis):
+
+```rust
+fn floor_char_boundary(s: &str, index: usize) -> usize {
+    if index >= s.len() {
+        s.len()
+    } else {
+        let mut i = index;
+        while i > 0 && !s.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    }
+}
+```
+
+Then use `&content[..floor_char_boundary(&content, content.len().min(4000))]` instead of `&content[..content.len().min(4000)]`.
+
+**Status**: Fixed in main branch. Ensure you're using a GHCR image built after the fix.
+
+## 2. Qdrant Healthcheck
+
+Qdrant image doesn't have curl. Use bash TCP check:
+```yaml
+healthcheck:
+  test: ["CMD-SHELL", "timeout 2 bash -c '</dev/tcp/localhost/6333' || exit 1"]
+```
+
+## 3. Embedding Dimension Mismatch
+
+All embedding providers use 768 dimensions. Fold automatically requests 768 from OpenAI/OpenRouter models via the `dimensions` parameter. If you have an existing Qdrant collection with different dimensions, you'll need to recreate it.
+
+## 4. Database Locked Errors
+
+If you see "attempt to write a readonly database":
+1. Check file permissions (container runs as uid 999)
+2. Ensure no WAL lock files from crashed sessions
+3. Restart the container after fixing permissions
+
+# API Quick Reference
+
+**No `/api` prefix** — routes are directly on root:
+
+```bash
+# Health
+curl http://localhost:8765/health
+
+# List projects
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/projects
+
+# Get project
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/projects/{id}
+
+# Trigger reindex
+curl -X POST -H "Authorization: Bearer $TOKEN" http://localhost:8765/projects/{id}/reindex
+
+# Search memories
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"query": "search term", "limit": 10}' \
+  http://localhost:8765/projects/{id}/memories/search
+
+# Get context (AI-ready)
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"task": "describe the task", "max_tokens": 4000}' \
+  http://localhost:8765/projects/{id}/context
+
+# List providers
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/providers/embedding
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/providers/llm
+```
+
+# Backup
+
+```bash
+# SQLite database
+docker exec fold sqlite3 /data/fold.db ".backup /data/backup.db"
+docker cp fold:/data/backup.db ./fold-backup-$(date +%Y%m%d).db
+
+# Qdrant snapshots
+curl -X POST http://localhost:6333/collections/fold_memories/snapshots
+```
+
+# Operational Checklist
+
+- [ ] Using GHCR images (not local builds)
+- [ ] All services in unified docker-compose.yml
+- [ ] Containers on Traefik network (no exposed ports)
+- [ ] Data volumes in ./data/ (bind mounts)
+- [ ] Data directory owned by uid 999
+- [ ] Environment variables in .env
+- [ ] Embedding providers configured (check dimension = 768)
+- [ ] LLM provider configured with valid API key
+- [ ] Traefik: UI captures static paths only (priority 100), backend catches rest (priority 1)
+- [ ] No conflicting static Traefik configs in dynamic directory
+- [ ] Local paths mounted if using local provider
+- [ ] API token created and tested
