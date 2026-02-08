@@ -1,0 +1,6 @@
+{
+  "name": "managing-fold",
+  "version": "1.0.0",
+  "description": "Deploy, configure and operate Fold instances. Includes Traefik setup, provider configuration, and troubleshooting.",
+  "triggers": ["fold deployment", "fold configuration", "traefik setup", "qdrant", "provider setup", "fold operations"]
+}

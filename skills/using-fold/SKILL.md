@@ -67,10 +67,13 @@ curl http://localhost:8765/projects \
 | `/projects/{id}` | GET | Get project details |
 | `/projects/{id}` | PUT | Update project |
 | `/projects/{id}` | DELETE | Delete project |
-| `/projects/{id}/search` | POST | Semantic search |
+| `/projects/{id}/memories` | GET | List memories |
+| `/projects/{id}/memories/search` | POST | Semantic search |
 | `/projects/{id}/context` | POST | AI-ready context |
 | `/projects/{id}/reindex` | POST | Trigger reindex |
 | `/jobs/{id}` | GET | Check job status |
+| `/providers/embedding` | GET/POST | Manage embedding providers |
+| `/providers/llm` | GET/POST | Manage LLM providers |
 
 # Project Types
 
