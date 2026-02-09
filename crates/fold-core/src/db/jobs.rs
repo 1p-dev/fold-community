@@ -731,7 +731,8 @@ pub async fn fail_job(pool: &DbPool, id: &str, error: &str) -> Result<Job> {
     .ok_or_else(|| Error::NotFound(format!("Job not found: {}", id)))
 }
 
-/// Cancel a job.
+/// Cancel a job (pending, running, retry, or paused).
+/// Running jobs are cancelled cooperatively — the worker checks `is_job_cancelled`.
 pub async fn cancel_job(pool: &DbPool, id: &str) -> Result<Job> {
     sqlx::query_as::<_, Job>(
         r#"
@@ -741,7 +742,7 @@ pub async fn cancel_job(pool: &DbPool, id: &str) -> Result<Job> {
             locked_at = NULL,
             locked_by = NULL
         WHERE id = ?
-        AND status IN ('pending', 'retry')
+        AND status IN ('pending', 'running', 'retry', 'paused')
         RETURNING *
         "#,
     )

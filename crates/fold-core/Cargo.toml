@@ -1,6 +1,6 @@
 [package]
 name = "fold-core"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 description = "Holographic memory system for development teams"
 license = "MIT"

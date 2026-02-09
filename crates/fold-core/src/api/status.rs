@@ -10,6 +10,7 @@
 //! - GET /status/jobs - List background jobs
 //! - GET /status/jobs/:id - Get job details
 //! - GET /status/jobs/:id/logs - Get job logs
+//! - POST /status/jobs/:id/cancel - Cancel a job
 //! - GET /metrics - Prometheus metrics endpoint
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +21,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -84,6 +85,7 @@ pub fn protected_routes() -> Router<AppState> {
         .route("/status/jobs", get(list_jobs))
         .route("/status/jobs/:job_id", get(get_job))
         .route("/status/jobs/:job_id/logs", get(get_job_logs))
+        .route("/status/jobs/:job_id/cancel", post(cancel_job))
 }
 
 // ============================================================================
@@ -571,6 +573,36 @@ async fn get_job_logs(
         job_id: path.job_id,
         logs,
         total,
+    }))
+}
+
+/// Cancel a job.
+///
+/// POST /status/jobs/:job_id/cancel
+///
+/// Cancels a pending, running, retry, or paused job. Running jobs
+/// are cancelled cooperatively — the worker checks the cancelled
+/// status and stops processing.
+#[axum::debug_handler]
+async fn cancel_job(
+    State(state): State<AppState>,
+    Path(path): Path<JobPath>,
+) -> Result<Json<JobInfo>> {
+    let job_id = path.job_id.to_string();
+    let job = crate::db::cancel_job(&state.db, &job_id).await?;
+
+    Ok(Json(JobInfo {
+        id: path.job_id,
+        job_type: job.job_type,
+        status: JobStatus::Cancelled,
+        progress: job.total_items.map(|total| {
+            if total == 0 { 100 } else { ((job.processed_items as f64 / total as f64) * 100.0) as u32 }
+        }),
+        created_at: parse_datetime(&job.created_at),
+        started_at: job.started_at.map(|s| parse_datetime(&s)),
+        completed_at: job.completed_at.map(|s| parse_datetime(&s)),
+        error: job.error,
+        metadata: job.payload.and_then(|p| serde_json::from_str(&p).ok()).unwrap_or(serde_json::json!({})),
     }))
 }
 
