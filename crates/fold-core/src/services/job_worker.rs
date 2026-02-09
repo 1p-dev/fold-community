@@ -1015,6 +1015,7 @@ impl JobWorker {
                     status: None,
                     assignee: None,
                     metadata: std::collections::HashMap::new(),
+                    created_at: None,
                 },
                 true, // auto_metadata
             )

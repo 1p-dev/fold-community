@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, NaiveDate, Utc};
 use futures::stream::{self, StreamExt};
 use sha2::{Digest, Sha256};
 use tokio::fs;
@@ -469,6 +469,43 @@ impl IndexerService {
         Ok(stats)
     }
 
+    /// Resolve the creation date for a file.
+    ///
+    /// Picks the earliest date from:
+    /// 1. LLM-extracted date from file content (YYYY-MM-DD)
+    /// 2. Filesystem created timestamp
+    /// 3. Filesystem modified timestamp
+    ///
+    /// Returns None if no date could be determined.
+    async fn resolve_creation_date(
+        file_path: &Path,
+        llm_date: Option<&str>,
+    ) -> Option<DateTime<Utc>> {
+        let mut candidates: Vec<DateTime<Utc>> = Vec::new();
+
+        // 1. Parse LLM-extracted date
+        if let Some(date_str) = llm_date {
+            if let Ok(naive) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
+                if let Some(dt) = naive.and_hms_opt(0, 0, 0) {
+                    candidates.push(DateTime::from_naive_utc_and_offset(dt, Utc));
+                }
+            }
+        }
+
+        // 2. Get filesystem metadata timestamps
+        if let Ok(metadata) = fs::metadata(file_path).await {
+            if let Ok(created) = metadata.created() {
+                candidates.push(DateTime::from(created));
+            }
+            if let Ok(modified) = metadata.modified() {
+                candidates.push(DateTime::from(modified));
+            }
+        }
+
+        // Return the earliest date found
+        candidates.into_iter().min()
+    }
+
     /// Find all files matching the patterns.
     async fn find_files(
         &self,
@@ -632,6 +669,13 @@ impl IndexerService {
             );
         }
 
+        // Resolve creation date from LLM-extracted date and filesystem timestamps
+        let resolved_date = Self::resolve_creation_date(
+            file_path,
+            created_date.as_deref(),
+        )
+        .await;
+
         let create = MemoryCreate {
             id: Some(memory_id),
             memory_type: MemoryType::Codebase,
@@ -649,6 +693,7 @@ impl IndexerService {
             },
             source: Some(MemorySource::File),
             metadata,
+            created_at: resolved_date,
             ..Default::default()
         };
 
@@ -847,6 +892,7 @@ impl IndexerService {
         let summary_content = code_summary.summary;
         let keywords = code_summary.keywords;
         let tags = code_summary.tags;
+        let created_date = code_summary.created_date;
 
         // Ensure we got a real summary, not empty
         if summary_content.trim().is_empty() {
@@ -870,6 +916,21 @@ impl IndexerService {
             "line_count".to_string(),
             serde_json::Value::Number((content.lines().count()).into()),
         );
+        if let Some(ref date) = created_date {
+            metadata.insert(
+                "original_date".to_string(),
+                serde_json::Value::String(date.clone()),
+            );
+        }
+
+        // Resolve creation date from LLM-extracted date
+        // (no filesystem access here — content is passed directly)
+        let resolved_date = created_date.as_deref().and_then(|d| {
+            NaiveDate::parse_from_str(d, "%Y-%m-%d")
+                .ok()
+                .and_then(|naive| naive.and_hms_opt(0, 0, 0))
+                .map(|dt| DateTime::from_naive_utc_and_offset(dt, Utc))
+        });
 
         let create = MemoryCreate {
             id: Some(memory_id),
@@ -888,6 +949,7 @@ impl IndexerService {
             },
             source: Some(MemorySource::File),
             metadata,
+            created_at: resolved_date,
             ..Default::default()
         };
 
