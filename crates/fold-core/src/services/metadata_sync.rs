@@ -126,6 +126,11 @@ impl MetadataSyncService {
     async fn ensure_repo_cloned(&self, project: &Project) -> Result<PathBuf> {
         let repo_dir = self.work_dir.join(&project.id);
 
+        // Ensure the parent work directory exists
+        tokio::fs::create_dir_all(&self.work_dir)
+            .await
+            .map_err(|e| Error::Internal(format!("Failed to create work directory {}: {}", self.work_dir.display(), e)))?;
+
         if repo_dir.exists() {
             // Pull latest changes
             self.pull_repo(&repo_dir, project).await?;

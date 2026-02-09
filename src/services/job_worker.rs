@@ -8,6 +8,7 @@
 //! - Execution history tracking
 //! - Heartbeat to prevent job timeouts
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,8 @@ struct JobWorkerInner {
     worker_id: String,
     /// Tracks whether providers are currently available
     providers_available: RwLock<bool>,
+    /// Base path for cloned repositories
+    repos_path: PathBuf,
 }
 
 impl JobWorker {
@@ -70,6 +73,7 @@ impl JobWorker {
         indexer: IndexerService,
         llm: Arc<LlmService>,
         embeddings: Arc<EmbeddingService>,
+        repos_path: PathBuf,
     ) -> Self {
         // Generate unique worker ID
         let worker_id = format!("worker-{}-{}", hostname(), nanoid::nanoid!(8));
@@ -88,6 +92,7 @@ impl JobWorker {
                 active_jobs: RwLock::new(0),
                 worker_id,
                 providers_available: RwLock::new(true),
+                repos_path,
             }),
         }
     }
@@ -1121,8 +1126,8 @@ impl JobWorker {
         )
         .await?;
 
-        // Create metadata sync service
-        let work_dir = std::env::temp_dir().join("fold-metadata-sync");
+        // Create metadata sync service using configured repos path
+        let work_dir = self.inner.repos_path.join("metadata-sync");
         let metadata_sync = MetadataSyncService::new(self.inner.db.clone(), work_dir);
 
         // Sync metadata to repository

@@ -283,20 +283,20 @@ async fn test_embedding_hash_fallback() -> Result<()> {
     // Create service with no providers (will use hash fallback)
     let config = EmbeddingConfig {
         providers: vec![],
-        dimension: 384,
+        dimension: 768,
     };
 
     let service = EmbeddingService::new(&config)?;
 
     // Should use hash fallback
     assert!(!service.has_providers());
-    assert_eq!(service.dimension(), 384);
+    assert_eq!(service.dimension(), 768);
 
     // Generate embeddings
     let embeddings = service.embed(vec!["test text".to_string()]).await?;
 
     assert_eq!(embeddings.len(), 1);
-    assert_eq!(embeddings[0].len(), 384);
+    assert_eq!(embeddings[0].len(), 768);
 
     // Embeddings should be deterministic
     let embeddings2 = service.embed(vec!["test text".to_string()]).await?;
@@ -313,7 +313,7 @@ async fn test_embedding_normalization() -> Result<()> {
 
     let config = EmbeddingConfig {
         providers: vec![],
-        dimension: 384,
+        dimension: 768,
     };
 
     let service = EmbeddingService::new(&config)?;
@@ -389,7 +389,7 @@ async fn test_empty_input() -> Result<()> {
 
     let config = EmbeddingConfig {
         providers: vec![],
-        dimension: 384,
+        dimension: 768,
     };
 
     let service = EmbeddingService::new(&config)?;

@@ -290,7 +290,7 @@ impl QdrantService {
             name: collection_name,
             exists: true,
             points_count: info.result.map(|r| r.points_count.unwrap_or(0)).unwrap_or(0),
-            dimension: 384, // Would need to extract from config
+            dimension: 768, // TODO: extract from config
         })
     }
 

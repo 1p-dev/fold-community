@@ -249,7 +249,7 @@ mod tests {
     fn test_config() -> EmbeddingConfig {
         EmbeddingConfig {
             providers: vec![],
-            dimension: 384,
+            dimension: 768,
         }
     }
 
@@ -259,7 +259,7 @@ mod tests {
         let service = EmbeddingService::from_config(&config).unwrap();
 
         assert!(!service.has_providers().await);
-        assert_eq!(service.dimension().await, 384);
+        assert_eq!(service.dimension().await, 768);
     }
 
     #[tokio::test]
@@ -277,7 +277,7 @@ mod tests {
         let result = service.embed(texts).await.unwrap();
 
         assert_eq!(result.len(), 2);
-        assert_eq!(result[0].len(), 384);
-        assert_eq!(result[1].len(), 384);
+        assert_eq!(result[0].len(), 768);
+        assert_eq!(result[1].len(), 768);
     }
 }

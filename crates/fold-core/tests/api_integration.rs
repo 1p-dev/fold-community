@@ -110,7 +110,7 @@ async fn build_test_state(pool: DbPool) -> AppState {
 
     let embedding_config = EmbeddingConfig {
         providers: vec![], // Use hash fallback
-        dimension: 384,
+        dimension: 768,
     };
 
     let llm_config = LlmConfig {

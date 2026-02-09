@@ -36,6 +36,21 @@ pub struct RepoInfo {
     pub clone_url: String,
 }
 
+/// GitHub branch info
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchInfo {
+    pub name: String,
+    pub commit: BranchCommit,
+    #[serde(rename = "protected")]
+    pub is_protected: bool,
+}
+
+/// Minimal commit info on a branch
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchCommit {
+    pub sha: String,
+}
+
 /// GitHub file content
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileContent {
@@ -158,6 +173,97 @@ impl GitHubService {
     /// Get repository information.
     pub async fn get_repo(&self, owner: &str, repo: &str, token: &str) -> Result<RepoInfo> {
         let url = format!("{}/repos/{}/{}", GITHUB_API_URL, owner, repo);
+
+        let response = self
+            .client
+            .get(&url)
+            .headers(self.build_headers(token))
+            .send()
+            .await
+            .map_err(|e| Error::GitHub(format!("Request failed: {}", e)))?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(Error::GitHub(format!(
+                "GitHub API error {}: {}",
+                status, text
+            )));
+        }
+
+        response
+            .json()
+            .await
+            .map_err(|e| Error::GitHub(format!("Failed to parse response: {}", e)))
+    }
+
+    /// List all repositories accessible to the authenticated user.
+    ///
+    /// Fetches all pages (up to 10 pages / 1000 repos) sorted by most recently pushed.
+    /// Uses GitHub's `/user/repos` endpoint which returns repos the user owns,
+    /// is a collaborator on, or has access to via org membership.
+    pub async fn list_user_repos(
+        &self,
+        per_page: u32,
+        page: u32,
+        token: &str,
+    ) -> Result<Vec<RepoInfo>> {
+        let per_page = per_page.min(100);
+        let mut all_repos = Vec::new();
+        let max_pages = 10; // Cap at 1000 repos
+
+        for p in page..=(page + max_pages - 1) {
+            let url = format!(
+                "{}/user/repos?per_page={}&page={}&sort=pushed&direction=desc&type=all",
+                GITHUB_API_URL, per_page, p
+            );
+
+            let response = self
+                .client
+                .get(&url)
+                .headers(self.build_headers(token))
+                .send()
+                .await
+                .map_err(|e| Error::GitHub(format!("Request failed: {}", e)))?;
+
+            if !response.status().is_success() {
+                let status = response.status();
+                let text = response.text().await.unwrap_or_default();
+                return Err(Error::GitHub(format!(
+                    "GitHub API error {}: {}",
+                    status, text
+                )));
+            }
+
+            let repos: Vec<RepoInfo> = response
+                .json()
+                .await
+                .map_err(|e| Error::GitHub(format!("Failed to parse response: {}", e)))?;
+
+            let count = repos.len();
+            all_repos.extend(repos);
+
+            // If we got fewer than per_page, there are no more pages
+            if (count as u32) < per_page {
+                break;
+            }
+        }
+
+        Ok(all_repos)
+    }
+
+    /// List branches for a repository.
+    pub async fn list_branches(
+        &self,
+        owner: &str,
+        repo: &str,
+        per_page: u32,
+        token: &str,
+    ) -> Result<Vec<BranchInfo>> {
+        let url = format!(
+            "{}/repos/{}/{}/branches?per_page={}",
+            GITHUB_API_URL, owner, repo, per_page
+        );
 
         let response = self
             .client

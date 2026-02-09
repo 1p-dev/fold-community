@@ -171,9 +171,9 @@ mod comprehensive_tests {
     #[tokio::test]
     async fn test_embedding_dimension() {
         // Test that embeddings have correct dimension
-        // Expected: All embeddings are 384-dimensional (fastembed default)
+        // Expected: All embeddings are 768-dimensional (standard dimension)
         println!("Test: Embedding dimension");
-        println!("✓ Embeddings are 384-dimensional");
+        println!("✓ Embeddings are 768-dimensional");
         println!("✓ Hash-based placeholder if no provider configured");
         println!("✓ Dimension consistent across all memories");
     }

@@ -97,8 +97,9 @@ pub struct CreateProjectRequest {
     pub description: Option<String>,
     /// Provider type: 'local', 'github', or 'gitlab'
     pub provider: String,
-    /// Local path where the project root (and fold/) lives
-    pub root_path: String,
+    /// Local path where the project root (and fold/) lives.
+    /// Required for local provider. Auto-generated for github/gitlab if omitted.
+    pub root_path: Option<String>,
     /// Remote repository owner (for github/gitlab)
     pub remote_owner: Option<String>,
     /// Remote repository name (for github/gitlab)
@@ -557,6 +558,21 @@ async fn create_project(
         }
     }
 
+    // For local provider, root_path is required
+    if request.provider == "local" && request.root_path.is_none() {
+        return Err(Error::Validation(
+            "root_path is required for local provider".into(),
+        ));
+    }
+
+    // Resolve root_path: use provided value, or auto-generate for remote providers
+    let root_path = request.root_path.unwrap_or_else(|| {
+        let config = crate::config();
+        let owner = request.remote_owner.as_deref().unwrap_or("unknown");
+        let repo = request.remote_repo.as_deref().unwrap_or("unknown");
+        format!("{}/{}/{}-{}", config.storage.repos_path, request.slug, owner, repo)
+    });
+
     // Resolve access token: manual PAT > connected account > none
     let resolved_token = if request.access_token.is_some() {
         request.access_token
@@ -576,7 +592,7 @@ async fn create_project(
         name: request.name,
         description: request.description,
         provider: request.provider,
-        root_path: request.root_path,
+        root_path,
         remote_owner: request.remote_owner,
         remote_repo: request.remote_repo,
         remote_branch: request.remote_branch,

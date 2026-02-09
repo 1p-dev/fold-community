@@ -65,6 +65,7 @@ async fn main() -> Result<()> {
         state.llm.clone(),
         state.embeddings.clone(),
         state.events.clone(),
+        config.storage.repos_path.clone().into(),
     );
     let _job_worker_handle = job_worker.start().await;
     tracing::info!("Background job worker started");

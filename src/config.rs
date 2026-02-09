@@ -381,7 +381,7 @@ impl Config {
 
         // Get dimension from env or use default based on first provider's model
         let default_dim = if providers.is_empty() {
-            384 // Hash placeholder dimension
+            768 // Hash placeholder dimension - must match standard dimension
         } else {
             Self::embedding_dimension(&providers[0].model)
         };
@@ -393,28 +393,11 @@ impl Config {
         EmbeddingConfig { providers, dimension }
     }
 
-    /// Get embedding dimension for known models
+    /// Get embedding dimension for known models.
+    /// Note: OpenAI text-embedding-3-* models are requested with dimensions=768
+    /// via the API, so we return 768 here (not their native dimensions).
     fn embedding_dimension(model: &str) -> usize {
-        // Gemini models
-        if model.contains("gemini-embedding-001") {
-            768
-        }
-        // OpenAI models
-        else if model.contains("text-embedding-3-small") {
-            1536
-        } else if model.contains("text-embedding-3-large") {
-            3072
-        } else if model.contains("text-embedding-ada-002") {
-            1536
-        }
-        // Sentence transformers (for reference)
-        else if model.contains("MiniLM-L6") {
-            384
-        } else if model.contains("mpnet") {
-            768
-        } else {
-            384 // Default
-        }
+        fold_embeddings::default_dimension(model)
     }
 }
 

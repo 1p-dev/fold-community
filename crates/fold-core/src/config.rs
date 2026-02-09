@@ -393,7 +393,7 @@ impl Config {
 
         // Get dimension from env or use default based on first provider's model
         let default_dim = if providers.is_empty() {
-            384 // Hash placeholder dimension
+            768 // Hash placeholder dimension - must match standard dimension
         } else {
             Self::embedding_dimension(&providers[0].model)
         };

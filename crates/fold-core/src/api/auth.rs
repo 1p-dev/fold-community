@@ -131,6 +131,17 @@ pub fn routes(state: AppState) -> Router<AppState> {
             delete(delete_connection)
                 .layer(middleware::from_fn_with_state(state.clone(), require_auth)),
         )
+        // Connected account repo/branch listing (require auth)
+        .route(
+            "/connections/:connection_id/repos",
+            get(list_connection_repos)
+                .layer(middleware::from_fn_with_state(state.clone(), require_auth)),
+        )
+        .route(
+            "/connections/:connection_id/repos/:owner/:repo/branches",
+            get(list_connection_repo_branches)
+                .layer(middleware::from_fn_with_state(state.clone(), require_auth)),
+        )
         // Connect flow handles its own auth (supports ?token= query param for browser redirects)
         .route("/connect/:provider", get(connect_redirect))
         // API token management (require auth - supports both session and token)
@@ -169,6 +180,9 @@ pub struct AuthProviderInfo {
     pub icon: Option<String>,
     #[serde(rename = "type")]
     pub provider_type: String,
+    /// OAuth client ID (public, not secret). Used by the frontend to build
+    /// links like GitHub's org-access management page.
+    pub client_id: Option<String>,
 }
 
 /// Response containing list of available providers.
@@ -294,6 +308,7 @@ async fn list_providers(State(_state): State<AppState>) -> Result<Json<Providers
             display_name: p.display_name.clone(),
             icon: p.icon.clone(),
             provider_type: format!("{:?}", p.provider_type).to_lowercase(),
+            client_id: Some(p.client_id.clone()),
         })
         .collect();
 
@@ -1079,6 +1094,112 @@ async fn delete_connection(
     })))
 }
 
+/// List repositories accessible via a connected account.
+///
+/// GET /auth/connections/:connection_id/repos?search=...&page=1&per_page=50
+///
+/// Uses the connected account's token to list repos from GitHub/GitLab.
+#[derive(Debug, Deserialize)]
+struct ListReposQuery {
+    search: Option<String>,
+    #[serde(default = "default_page")]
+    page: u32,
+    #[serde(default = "default_per_page")]
+    per_page: u32,
+}
+
+fn default_page() -> u32 {
+    1
+}
+fn default_per_page() -> u32 {
+    50
+}
+
+#[axum::debug_handler]
+async fn list_connection_repos(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
+    Path(connection_id): Path<String>,
+    Query(query): Query<ListReposQuery>,
+) -> Result<Json<serde_json::Value>> {
+    // Get the connected account (verifies ownership)
+    let token = db::get_connected_account_token(&state.db, &connection_id, &user.user_id)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("Connection {}", connection_id)))?;
+
+    let repos = state
+        .github
+        .list_user_repos(query.per_page.min(100), query.page, &token)
+        .await?;
+
+    // Filter by search term if provided
+    let filtered: Vec<_> = if let Some(ref search) = query.search {
+        let search_lower = search.to_lowercase();
+        repos
+            .into_iter()
+            .filter(|r| r.full_name.to_lowercase().contains(&search_lower))
+            .collect()
+    } else {
+        repos
+    };
+
+    let repos_json: Vec<serde_json::Value> = filtered
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "name": r.name,
+                "full_name": r.full_name,
+                "description": r.description,
+                "default_branch": r.default_branch,
+                "private": r.private,
+                "html_url": r.html_url,
+                "clone_url": r.clone_url,
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "repos": repos_json,
+        "page": query.page,
+        "per_page": query.per_page,
+    })))
+}
+
+/// List branches for a repository via a connected account.
+///
+/// GET /auth/connections/:connection_id/repos/:owner/:repo/branches
+#[axum::debug_handler]
+async fn list_connection_repo_branches(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
+    Path((connection_id, owner, repo)): Path<(String, String, String)>,
+) -> Result<Json<serde_json::Value>> {
+    let token = db::get_connected_account_token(&state.db, &connection_id, &user.user_id)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("Connection {}", connection_id)))?;
+
+    let branches = state
+        .github
+        .list_branches(&owner, &repo, 100, &token)
+        .await?;
+
+    let branches_json: Vec<serde_json::Value> = branches
+        .into_iter()
+        .map(|b| {
+            serde_json::json!({
+                "name": b.name,
+                "sha": b.commit.sha,
+                "protected": b.is_protected,
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "branches": branches_json,
+    })))
+}
+
 /// Query parameters for the connect endpoint.
 #[derive(Debug, Deserialize)]
 struct ConnectQuery {
@@ -1167,11 +1288,11 @@ async fn connect_redirect(
     // Generate state for CSRF protection
     let csrf_state = nanoid::nanoid!(32);
 
-    // Build authorization URL (same as login_redirect)
+    // Build authorization URL -- force account picker so user can connect a different account
     let auth_url = match provider_config.provider_type {
         crate::config::AuthProviderType::GitHub => {
             format!(
-                "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}/auth/callback/{}&scope={}&state={}",
+                "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}/auth/callback/{}&scope={}&state={}&prompt=select_account",
                 provider_config.client_id,
                 config.server.public_url,
                 provider,
@@ -1301,18 +1422,33 @@ async fn exchange_code_for_tokens(
         .await?;
 
     if !response.status().is_success() {
-        let _error_text = response.text().await.unwrap_or_default();
+        let error_text = response.text().await.unwrap_or_default();
+        tracing::error!("Token exchange failed: {}", error_text);
         return Err(Error::InvalidCredentials);
     }
 
     #[derive(Deserialize)]
     struct TokenResponse {
-        access_token: String,
+        access_token: Option<String>,
         id_token: Option<String>,
+        error: Option<String>,
+        error_description: Option<String>,
     }
 
     let tokens: TokenResponse = response.json().await?;
-    Ok((tokens.access_token, tokens.id_token))
+
+    // GitHub can return 200 with an error field instead of an access_token
+    if let Some(ref err) = tokens.error {
+        let desc = tokens.error_description.as_deref().unwrap_or("");
+        tracing::error!("OAuth token exchange error: {} {}", err, desc);
+        return Err(Error::Internal(format!("OAuth error: {} {}", err, desc)));
+    }
+
+    let access_token = tokens.access_token.ok_or_else(|| {
+        Error::Internal("Token exchange returned no access_token".into())
+    })?;
+
+    Ok((access_token, tokens.id_token))
 }
 
 /// Fetch user information from the OAuth provider.
@@ -1360,7 +1496,13 @@ async fn fetch_user_info(
         .await?;
 
     if !response.status().is_success() {
-        return Err(Error::Internal("Failed to fetch user info".into()));
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        tracing::error!("Failed to fetch user info: {} {}", status, body);
+        return Err(Error::Internal(format!(
+            "Failed to fetch user info: {} {}",
+            status, body
+        )));
     }
 
     // Parse response based on provider type

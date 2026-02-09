@@ -109,29 +109,10 @@ fn default_model(name: &str) -> String {
     }
 }
 
-/// Get default dimension for a model
+/// Get default dimension for a model.
+/// Delegates to the canonical implementation in fold_embeddings.
 fn default_dimension(model: &str) -> usize {
-    if model.contains("gemini-embedding-001") {
-        768
-    } else if model.contains("text-embedding-3-small") {
-        1536
-    } else if model.contains("text-embedding-3-large") {
-        3072
-    } else if model.contains("text-embedding-ada-002") {
-        1536
-    } else if model.contains("nomic-embed-text") {
-        768
-    } else if model.contains("mxbai-embed") {
-        1024
-    } else if model.contains("all-minilm") {
-        384
-    } else if model.contains("MiniLM-L6") {
-        384
-    } else if model.contains("mpnet") {
-        768
-    } else {
-        384 // Default
-    }
+    fold_embeddings::default_dimension(model)
 }
 
 /// Service for generating text embeddings with multi-provider fallback.
@@ -339,7 +320,7 @@ impl EmbeddingService {
             let dim = first
                 .dimension
                 .or_else(|| Some(default_dimension(&first.model)))
-                .unwrap_or(384);
+                .unwrap_or(768);
             let mut dim_guard = self.inner.dimension.write().await;
             *dim_guard = dim;
         }
@@ -916,7 +897,7 @@ mod tests {
     fn test_config() -> EmbeddingConfig {
         EmbeddingConfig {
             providers: vec![],
-            dimension: 384,
+            dimension: 768,
         }
     }
 
@@ -924,18 +905,18 @@ mod tests {
     fn test_hash_embed_deterministic() {
         let service = EmbeddingService::from_config(&test_config()).unwrap();
 
-        let emb1 = service.hash_embed("test text", 384);
-        let emb2 = service.hash_embed("test text", 384);
+        let emb1 = service.hash_embed("test text", 768);
+        let emb2 = service.hash_embed("test text", 768);
 
         assert_eq!(emb1, emb2);
-        assert_eq!(emb1.len(), 384);
+        assert_eq!(emb1.len(), 768);
     }
 
     #[test]
     fn test_hash_embed_normalized() {
         let service = EmbeddingService::from_config(&test_config()).unwrap();
 
-        let emb = service.hash_embed("test text", 384);
+        let emb = service.hash_embed("test text", 768);
         let norm: f32 = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
 
         // Should be approximately 1.0 (unit vector)
@@ -948,7 +929,7 @@ mod tests {
         let service = EmbeddingService::from_config(&config).unwrap();
 
         assert!(!service.has_providers().await);
-        assert_eq!(service.dimension().await, 384);
+        assert_eq!(service.dimension().await, 768);
     }
 
     #[tokio::test]
@@ -966,15 +947,15 @@ mod tests {
         let result = service.embed(texts).await.unwrap();
 
         assert_eq!(result.len(), 2);
-        assert_eq!(result[0].len(), 384);
-        assert_eq!(result[1].len(), 384);
+        assert_eq!(result[0].len(), 768);
+        assert_eq!(result[1].len(), 768);
     }
 
     #[test]
     fn test_default_dimensions() {
         assert_eq!(default_dimension("gemini-embedding-001"), 768);
-        assert_eq!(default_dimension("text-embedding-3-small"), 1536);
-        assert_eq!(default_dimension("text-embedding-3-large"), 3072);
-        assert_eq!(default_dimension("unknown-model"), 384);
+        assert_eq!(default_dimension("text-embedding-3-small"), 768);
+        assert_eq!(default_dimension("text-embedding-3-large"), 768);
+        assert_eq!(default_dimension("unknown-model"), 768);
     }
 }

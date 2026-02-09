@@ -36,8 +36,8 @@ pub mod types {
     use serde::{Deserialize, Serialize};
 
     /// Vector embedding dimensions.
-    /// fastembed's default model produces 384-dimensional vectors.
-    pub const DEFAULT_EMBEDDING_DIM: usize = 384;
+    /// Standardised to 768 across all providers.
+    pub const DEFAULT_EMBEDDING_DIM: usize = 768;
 
     /// Similarity metric for vector search.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
