@@ -70,6 +70,8 @@ pub struct AuthContext {
     pub user_id: String,
     /// Whether the user has admin role
     pub is_admin: bool,
+    /// The raw API token used for this request (for generating connect URLs etc.)
+    pub raw_token: String,
 }
 
 /// Database row for API tokens.
@@ -261,6 +263,7 @@ pub async fn validate_token(state: &AppState, token: &str) -> Result<AuthContext
         token_id: token_row.id,
         user_id: token_row.user_id,
         is_admin: user.is_admin(),
+        raw_token: token.to_string(),
     })
 }
 

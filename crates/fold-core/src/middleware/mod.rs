@@ -260,6 +260,7 @@ async fn validate_token_internal(state: &AppState, token: &str) -> Result<AuthCo
         token_id: token_row.id,
         user_id: token_row.user_id,
         is_admin: user.is_admin(),
+        raw_token: token.to_string(),
     })
 }
 

@@ -544,6 +544,23 @@ async fn handle_tools_list(
         }),
     });
 
+    // Connect account tool (available to all authenticated users)
+    tools.push(ToolDefinition {
+        name: "connect_account".into(),
+        description: "Get a URL to connect a GitHub/GitLab account via OAuth. Returns a link the user must open in their browser to authorise the connection. After connecting, use list_connections to see the new account. For GitHub, also returns a link to manage organisation access.".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "provider": {
+                    "type": "string",
+                    "enum": ["github", "gitlab"],
+                    "description": "The OAuth provider to connect (e.g. 'github')"
+                }
+            },
+            "required": ["provider"]
+        }),
+    });
+
     // Admin-only tools
     if is_admin {
         tools.push(ToolDefinition {
@@ -657,6 +674,7 @@ async fn handle_tools_call(
     let result = match call_params.name.as_str() {
         "project_list" => execute_project_list(state).await,
         "list_connections" => execute_list_connections(state, auth, call_params.arguments).await,
+        "connect_account" => execute_connect_account(auth, call_params.arguments).await,
         "github_project_create" => execute_github_project_create(state, auth, call_params.arguments).await,
         "project_stats" => execute_project_stats(state, call_params.arguments).await,
         "memory_add" => execute_memory_add(state, call_params.arguments).await,
@@ -825,6 +843,62 @@ async fn execute_list_connections(
         "count": connections.len(),
         "connections": connections
     }))?)
+}
+
+async fn execute_connect_account(
+    auth: &crate::middleware::AuthContext,
+    args: Value,
+) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Params {
+        provider: String,
+    }
+
+    let params: Params = serde_json::from_value(args)?;
+    let config = crate::config();
+
+    // Validate the provider exists and is enabled
+    let provider_config = config
+        .auth
+        .providers
+        .get(&params.provider)
+        .ok_or_else(|| Error::NotFound(format!("Auth provider: {}", params.provider)))?;
+
+    if !provider_config.enabled {
+        return Err(Error::NotFound(format!(
+            "Auth provider '{}' is not enabled",
+            params.provider
+        )));
+    }
+
+    // Build the connect URL using the user's API token for authentication
+    let connect_url = format!(
+        "{}/auth/connect/{}?token={}",
+        config.server.public_url, params.provider, auth.raw_token
+    );
+
+    // For GitHub, also provide the org access management URL
+    let mut result = serde_json::json!({
+        "provider": params.provider,
+        "connect_url": connect_url,
+        "instructions": "Open the connect_url in a browser to authorise a new account. After completing the OAuth flow, the browser window will close and the account will be available via list_connections."
+    });
+
+    if matches!(
+        provider_config.provider_type,
+        crate::config::AuthProviderType::GitHub
+    ) {
+        let org_access_url = format!(
+            "https://github.com/settings/connections/applications/{}",
+            provider_config.client_id
+        );
+        result["org_access_url"] = serde_json::Value::String(org_access_url);
+        result["org_access_hint"] = serde_json::Value::String(
+            "If repos from certain GitHub organisations are missing, open org_access_url to grant the Fold app access to those orgs. Then reconnect using connect_url to refresh permissions.".into()
+        );
+    }
+
+    Ok(serde_json::to_string_pretty(&result)?)
 }
 
 async fn execute_github_project_create(
