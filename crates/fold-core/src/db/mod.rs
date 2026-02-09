@@ -5,6 +5,7 @@
 
 mod attachments;
 mod chunks;
+mod connected_accounts;
 mod git;
 mod groups;
 mod jobs;
@@ -23,6 +24,7 @@ pub mod qdrant;
 // Re-export all query modules
 pub use attachments::*;
 pub use chunks::*;
+pub use connected_accounts::*;
 pub use git::*;
 pub use groups::*;
 pub use jobs::*;
@@ -109,7 +111,32 @@ pub async fn initialize_schema(pool: &DbPool) -> Result<()> {
 
     info!("Database schema initialized successfully");
 
+    // Run additive migrations for existing databases.
+    // These are safe to run multiple times (ignore "duplicate column" errors).
+    run_migrations(pool).await;
+
     Ok(())
+}
+
+/// Run additive schema migrations for existing databases.
+///
+/// Each migration is an ALTER TABLE or similar statement that may fail
+/// if the column/table already exists. Errors are silently ignored.
+async fn run_migrations(pool: &DbPool) {
+    let migrations = [
+        // Add connect_user_id to oauth_states for "connect account" flow
+        "ALTER TABLE oauth_states ADD COLUMN connect_user_id TEXT",
+    ];
+
+    for sql in &migrations {
+        if let Err(e) = sqlx::query(sql).execute(pool).await {
+            // "duplicate column name" is expected on repeat runs -- ignore it
+            let msg = e.to_string();
+            if !msg.contains("duplicate column") {
+                tracing::debug!(sql, error = %e, "Migration skipped");
+            }
+        }
+    }
 }
 
 /// Alias for initialize_schema for backward compatibility.

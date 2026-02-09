@@ -31,6 +31,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use tokio::sync::RwLock;
 
+use crate::db;
 use crate::middleware::{require_auth, require_session, AuthUser};
 use crate::{AppState, Error, Result};
 
@@ -119,6 +120,19 @@ pub fn routes(state: AppState) -> Router<AppState> {
             get(get_current_user)
                 .layer(middleware::from_fn_with_state(state.clone(), require_auth)),
         )
+        // Connected accounts (require auth - supports both session and token)
+        .route(
+            "/connections",
+            get(list_connections)
+                .layer(middleware::from_fn_with_state(state.clone(), require_auth)),
+        )
+        .route(
+            "/connections/:connection_id",
+            delete(delete_connection)
+                .layer(middleware::from_fn_with_state(state.clone(), require_auth)),
+        )
+        // Connect flow handles its own auth (supports ?token= query param for browser redirects)
+        .route("/connect/:provider", get(connect_redirect))
         // API token management (require auth - supports both session and token)
         .route(
             "/tokens",
@@ -250,6 +264,8 @@ struct OAuthState {
     #[allow(dead_code)]
     state: String,
     provider: String,
+    /// If set, this is a "connect account" flow -- store token on this user instead of logging in.
+    connect_user_id: Option<String>,
     #[allow(dead_code)]
     created_at: String,
     expires_at: String,
@@ -453,8 +469,59 @@ async fn oauth_callback(
     // Fetch user info from provider
     let user_info = fetch_user_info(provider_config, &access_token).await?;
 
-    // Create or update user in database
+    // Clean up OAuth state
+    let connect_user_id = oauth_state.connect_user_id.clone();
+    sqlx::query("DELETE FROM oauth_states WHERE id = ?")
+        .bind(&oauth_state.id)
+        .execute(&state.db)
+        .await?;
+
+    // Check if this is a "connect account" flow (user already logged in, linking a provider)
+    if let Some(ref target_user_id) = connect_user_id {
+        // Store the connected account on the existing user
+        store_connected_account(
+            &state,
+            target_user_id,
+            &provider,
+            &user_info,
+            &access_token,
+            provider_config,
+        )
+        .await?;
+
+        // Return a small page that auto-closes (the connect flow opens in a new tab)
+        let html = format!(
+            r#"<!DOCTYPE html>
+<html><head><title>Connected</title></head>
+<body style="font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#111;color:#eee">
+<div style="text-align:center">
+<h2>Account connected</h2>
+<p>You can close this tab and return to Fold.</p>
+<script>window.close()</script>
+</div>
+</body></html>"#
+        );
+        return Ok(axum::response::Html(html).into_response());
+    }
+
+    // Standard login flow: create or update user
     let user_id = upsert_user(&state, &provider, &user_info).await?;
+
+    // Also store as a connected account for repo access (GitHub/GitLab)
+    if matches!(
+        provider_config.provider_type,
+        crate::config::AuthProviderType::GitHub | crate::config::AuthProviderType::GitLab
+    ) {
+        store_connected_account(
+            &state,
+            &user_id,
+            &provider,
+            &user_info,
+            &access_token,
+            provider_config,
+        )
+        .await?;
+    }
 
     // Create session
     let session_id = nanoid::nanoid!(32);
@@ -482,12 +549,6 @@ async fn oauth_callback(
         .build();
 
     let jar = jar.add(cookie);
-
-    // Clean up OAuth state
-    sqlx::query("DELETE FROM oauth_states WHERE id = ?")
-        .bind(&oauth_state.id)
-        .execute(&state.db)
-        .await?;
 
     // Redirect to frontend
     let redirect_url = format!("{}/?login=success", config.server.public_url);
@@ -957,6 +1018,238 @@ async fn admin_revoke_user_token(
         "message": "Token revoked successfully",
         "token_id": token_id
     })))
+}
+
+// ============================================================================
+// Connected Accounts Handlers
+// ============================================================================
+
+/// List connected accounts for the current user.
+///
+/// GET /auth/connections
+///
+/// Returns all connected GitHub/GitLab accounts without exposing tokens.
+#[axum::debug_handler]
+async fn list_connections(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
+) -> Result<Json<serde_json::Value>> {
+    let accounts = db::list_user_connected_accounts(&state.db, &user.user_id).await?;
+
+    let connections: Vec<serde_json::Value> = accounts
+        .into_iter()
+        .map(|a| {
+            serde_json::json!({
+                "id": a.id,
+                "provider": a.provider,
+                "username": a.provider_username,
+                "scopes": a.scopes,
+                "created_at": a.created_at,
+                "updated_at": a.updated_at,
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "connections": connections
+    })))
+}
+
+/// Delete a connected account.
+///
+/// DELETE /auth/connections/:connection_id
+///
+/// Removes a connected GitHub/GitLab account. Projects that used this account's
+/// token will retain the token they were created with.
+#[axum::debug_handler]
+async fn delete_connection(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
+    Path(connection_id): Path<String>,
+) -> Result<Json<serde_json::Value>> {
+    let deleted = db::delete_connected_account(&state.db, &connection_id, &user.user_id).await?;
+
+    if !deleted {
+        return Err(Error::NotFound(format!("Connection {}", connection_id)));
+    }
+
+    Ok(Json(serde_json::json!({
+        "deleted": true,
+        "connection_id": connection_id
+    })))
+}
+
+/// Query parameters for the connect endpoint.
+#[derive(Debug, Deserialize)]
+struct ConnectQuery {
+    /// API token for authentication (used when navigating from the browser).
+    token: Option<String>,
+}
+
+/// Resolve the authenticated user for the connect endpoint.
+///
+/// Tries (in order): `?token=` query parameter, then session cookie.
+/// This is needed because the connect endpoint is accessed via a browser redirect
+/// where we cannot set an Authorization header.
+async fn resolve_connect_user(
+    state: &AppState,
+    jar: &CookieJar,
+    query_token: Option<&str>,
+) -> Result<AuthUser> {
+    // 1. Try query param token
+    if let Some(token) = query_token {
+        if let Ok(ctx) = crate::middleware::validate_token_public(state, token).await {
+            if let Ok(user) = crate::db::get_user(&state.db, &ctx.user_id).await {
+                return Ok(AuthUser {
+                    user_id: user.id,
+                    email: user.email,
+                    name: user.display_name,
+                    role: user.role,
+                });
+            }
+        }
+    }
+
+    // 2. Try session cookie
+    if let Some(session_cookie) = jar.get(crate::middleware::SESSION_COOKIE_NAME) {
+        let session_id = session_cookie.value();
+        let session: Option<(String, String)> = sqlx::query_as(
+            "SELECT id, user_id FROM sessions WHERE id = ? AND expires_at > datetime('now')",
+        )
+        .bind(session_id)
+        .fetch_optional(&state.db)
+        .await?;
+
+        if let Some((_sid, user_id)) = session {
+            if let Ok(user) = crate::db::get_user(&state.db, &user_id).await {
+                return Ok(AuthUser {
+                    user_id: user.id,
+                    email: user.email,
+                    name: user.display_name,
+                    role: user.role,
+                });
+            }
+        }
+    }
+
+    Err(Error::Unauthenticated)
+}
+
+/// Redirect to OAuth provider for connecting an account (not logging in).
+///
+/// GET /auth/connect/:provider?token=fold_xxx
+///
+/// Handles its own authentication: accepts a `?token=` query parameter (for
+/// browser navigation from the frontend), a session cookie, or an Authorization
+/// header.  On completion the OAuth callback stores the provider token on the
+/// current user without creating a new session.
+#[axum::debug_handler]
+async fn connect_redirect(
+    State(app_state): State<AppState>,
+    jar: CookieJar,
+    Path(provider): Path<String>,
+    Query(query): Query<ConnectQuery>,
+) -> Result<Response> {
+    // Authenticate: try query ?token=, then session cookie
+    let user = resolve_connect_user(&app_state, &jar, query.token.as_deref()).await?;
+    let config = crate::config();
+
+    let provider_config = config
+        .auth
+        .providers
+        .get(&provider)
+        .ok_or_else(|| Error::NotFound(format!("Auth provider: {}", provider)))?;
+
+    if !provider_config.enabled {
+        return Err(Error::NotFound(format!("Auth provider: {}", provider)));
+    }
+
+    // Generate state for CSRF protection
+    let csrf_state = nanoid::nanoid!(32);
+
+    // Build authorization URL (same as login_redirect)
+    let auth_url = match provider_config.provider_type {
+        crate::config::AuthProviderType::GitHub => {
+            format!(
+                "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}/auth/callback/{}&scope={}&state={}",
+                provider_config.client_id,
+                config.server.public_url,
+                provider,
+                provider_config.scopes.join(" "),
+                csrf_state
+            )
+        }
+        crate::config::AuthProviderType::GitLab => {
+            let issuer = provider_config
+                .issuer
+                .as_deref()
+                .unwrap_or("https://gitlab.com");
+            format!(
+                "{}/oauth/authorize?client_id={}&redirect_uri={}/auth/callback/{}&response_type=code&scope={}&state={}",
+                issuer,
+                provider_config.client_id,
+                config.server.public_url,
+                provider,
+                provider_config.scopes.join(" "),
+                csrf_state
+            )
+        }
+        crate::config::AuthProviderType::Oidc => {
+            return Err(Error::InvalidInput(
+                "OIDC providers do not support account connection".into(),
+            ));
+        }
+    };
+
+    // Store state with connect_user_id to flag this as a connect flow
+    let state_id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now();
+    let expires = now + chrono::Duration::minutes(10);
+
+    sqlx::query(
+        r#"
+        INSERT INTO oauth_states (id, state, provider, connect_user_id, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        "#,
+    )
+    .bind(&state_id)
+    .bind(&csrf_state)
+    .bind(&provider)
+    .bind(&user.user_id)
+    .bind(now.to_rfc3339())
+    .bind(expires.to_rfc3339())
+    .execute(&app_state.db)
+    .await?;
+
+    Ok(Redirect::temporary(&auth_url).into_response())
+}
+
+/// Store a connected account after OAuth callback.
+async fn store_connected_account(
+    state: &AppState,
+    user_id: &str,
+    provider: &str,
+    user_info: &OAuthUserInfo,
+    access_token: &str,
+    provider_config: &crate::config::AuthProvider,
+) -> Result<()> {
+    let account_id = uuid::Uuid::new_v4().to_string();
+
+    db::create_or_update_connected_account(
+        &state.db,
+        db::CreateConnectedAccount {
+            id: account_id,
+            user_id: user_id.to_string(),
+            provider: provider.to_string(),
+            provider_user_id: user_info.provider_id.clone(),
+            provider_username: user_info.name.clone(),
+            access_token: access_token.to_string(),
+            scopes: Some(provider_config.scopes.join(" ")),
+        },
+    )
+    .await?;
+
+    Ok(())
 }
 
 // ============================================================================

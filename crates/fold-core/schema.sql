@@ -275,6 +275,7 @@ CREATE TABLE IF NOT EXISTS oauth_states (
     pkce_verifier TEXT,
     nonce TEXT,
     redirect_uri TEXT,
+    connect_user_id TEXT,               -- If set, this is a "connect account" flow (not login)
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     expires_at TEXT NOT NULL
 );
@@ -596,3 +597,23 @@ CREATE TABLE IF NOT EXISTS provider_oauth_states (
 
 CREATE INDEX IF NOT EXISTS idx_provider_oauth_states_state ON provider_oauth_states(state);
 CREATE INDEX IF NOT EXISTS idx_provider_oauth_states_expires ON provider_oauth_states(expires_at);
+
+-- ============================================================================
+-- Connected Accounts (OAuth tokens for GitHub/GitLab repo access)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS connected_accounts (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,             -- 'github' | 'gitlab'
+    provider_user_id TEXT NOT NULL,     -- Provider's user ID (e.g., GitHub numeric ID)
+    provider_username TEXT NOT NULL,    -- Provider's login name (e.g., 'octocat')
+    access_token TEXT NOT NULL,
+    scopes TEXT,                        -- Space-separated OAuth scopes granted
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+
+    UNIQUE(user_id, provider, provider_user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_connected_accounts_user ON connected_accounts(user_id);
+CREATE INDEX IF NOT EXISTS idx_connected_accounts_provider ON connected_accounts(user_id, provider);

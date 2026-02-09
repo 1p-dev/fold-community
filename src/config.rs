@@ -149,7 +149,24 @@ pub struct IndexingConfig {
 
 impl Config {
     pub fn from_env() -> Self {
-        dotenvy::dotenv().ok();
+        match dotenvy::dotenv() {
+            Ok(path) => {
+                tracing::info!("Loaded .env from {}", path.display());
+            }
+            Err(dotenvy::Error::LineParse(line, col)) => {
+                tracing::error!(
+                    ".env parse error at column {} near: {:?} — values with spaces must be quoted (e.g. KEY=\"value with spaces\")",
+                    col, line
+                );
+                tracing::warn!("Environment variables after the bad line were NOT loaded. Fix .env and restart.");
+            }
+            Err(dotenvy::Error::Io(_)) => {
+                // No .env file found — that's fine, rely on actual env vars
+            }
+            Err(e) => {
+                tracing::warn!(".env loading issue: {}", e);
+            }
+        }
 
         Self {
             server: ServerConfig {

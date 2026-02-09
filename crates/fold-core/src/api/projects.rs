@@ -105,8 +105,10 @@ pub struct CreateProjectRequest {
     pub remote_repo: Option<String>,
     /// Remote branch (default: main)
     pub remote_branch: Option<String>,
-    /// Access token for remote provider
+    /// Access token for remote provider (manual PAT entry)
     pub access_token: Option<String>,
+    /// ID of a connected account to use for auth (alternative to access_token)
+    pub connected_account_id: Option<String>,
 }
 
 /// Request to update a project.
@@ -555,6 +557,18 @@ async fn create_project(
         }
     }
 
+    // Resolve access token: manual PAT > connected account > none
+    let resolved_token = if request.access_token.is_some() {
+        request.access_token
+    } else if let Some(ref account_id) = request.connected_account_id {
+        // Look up the token from the user's connected account
+        crate::db::get_connected_account_token(&state.db, account_id, &auth.user_id)
+            .await
+            .unwrap_or(None)
+    } else {
+        None
+    };
+
     // Create project in database
     let input = crate::db::CreateProject {
         id: Uuid::new_v4().to_string(),
@@ -566,7 +580,7 @@ async fn create_project(
         remote_owner: request.remote_owner,
         remote_repo: request.remote_repo,
         remote_branch: request.remote_branch,
-        access_token: request.access_token,
+        access_token: resolved_token,
     };
 
     let project = crate::db::create_project(&state.db, input).await?;

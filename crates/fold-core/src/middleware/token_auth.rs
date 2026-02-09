@@ -199,7 +199,10 @@ pub async fn require_project_access(
 }
 
 /// Validate a token string and return the auth context.
-async fn validate_token(state: &AppState, token: &str) -> Result<AuthContext, Error> {
+///
+/// Public so other modules (e.g. the connect endpoint) can validate tokens
+/// outside of the middleware layer.
+pub async fn validate_token(state: &AppState, token: &str) -> Result<AuthContext, Error> {
     // Token format: fold_{prefix}_{secret}
     // Prefix is first 8 chars after "fold_", used for lookup
     // Full token is hashed and compared

@@ -527,17 +527,35 @@ async fn handle_tools_list(
         },
     ];
 
+    // Connected accounts tool (available to all authenticated users)
+    tools.push(ToolDefinition {
+        name: "list_connections".into(),
+        description: "List the user's connected GitHub/GitLab accounts. Use this to find available accounts before creating a project with github_project_create. Each connection has an id that can be passed as connected_account_id.".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "provider": {
+                    "type": "string",
+                    "enum": ["github", "gitlab"],
+                    "description": "Filter by provider type"
+                }
+            },
+            "required": []
+        }),
+    });
+
     // Admin-only tools
     if is_admin {
         tools.push(ToolDefinition {
             name: "github_project_create".into(),
-            description: "Create a new project from a GitHub repository".into(),
+            description: "Create a new project from a GitHub repository. If no access_token is provided, use list_connections first to find available GitHub accounts and pass the connected_account_id.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "repo_url": { "type": "string", "description": "GitHub repository URL (https://github.com/owner/repo)" },
                     "name": { "type": "string", "description": "Project name" },
-                    "description": { "type": "string", "description": "Project description" }
+                    "description": { "type": "string", "description": "Project description" },
+                    "connected_account_id": { "type": "string", "description": "ID of a connected GitHub account to use for authentication (from list_connections)" }
                 },
                 "required": ["repo_url", "name"]
             }),
@@ -638,7 +656,8 @@ async fn handle_tools_call(
 
     let result = match call_params.name.as_str() {
         "project_list" => execute_project_list(state).await,
-        "github_project_create" => execute_github_project_create(state, call_params.arguments).await,
+        "list_connections" => execute_list_connections(state, auth, call_params.arguments).await,
+        "github_project_create" => execute_github_project_create(state, auth, call_params.arguments).await,
         "project_stats" => execute_project_stats(state, call_params.arguments).await,
         "memory_add" => execute_memory_add(state, call_params.arguments).await,
         "memory_search" => execute_memory_search(state, call_params.arguments).await,
@@ -771,7 +790,48 @@ async fn execute_project_stats(state: &AppState, args: Value) -> Result<String> 
     }))?)
 }
 
-async fn execute_github_project_create(state: &AppState, args: Value) -> Result<String> {
+async fn execute_list_connections(
+    state: &AppState,
+    auth: &crate::middleware::AuthContext,
+    args: Value,
+) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Params {
+        provider: Option<String>,
+    }
+
+    let params: Params = serde_json::from_value(args).unwrap_or(Params { provider: None });
+
+    let accounts = if let Some(ref provider) = params.provider {
+        db::list_user_connected_accounts_by_provider(&state.db, &auth.user_id, provider).await?
+    } else {
+        db::list_user_connected_accounts(&state.db, &auth.user_id).await?
+    };
+
+    let connections: Vec<serde_json::Value> = accounts
+        .into_iter()
+        .map(|a| {
+            serde_json::json!({
+                "id": a.id,
+                "provider": a.provider,
+                "username": a.provider_username,
+                "scopes": a.scopes,
+                "created_at": a.created_at,
+            })
+        })
+        .collect();
+
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "count": connections.len(),
+        "connections": connections
+    }))?)
+}
+
+async fn execute_github_project_create(
+    state: &AppState,
+    auth: &crate::middleware::AuthContext,
+    args: Value,
+) -> Result<String> {
     #[derive(Deserialize)]
     struct Params {
         repo_url: String,
@@ -779,6 +839,7 @@ async fn execute_github_project_create(state: &AppState, args: Value) -> Result<
         description: Option<String>,
         local_path: Option<String>,
         access_token: Option<String>,
+        connected_account_id: Option<String>,
     }
 
     let params: Params = serde_json::from_value(args)?;
@@ -791,6 +852,17 @@ async fn execute_github_project_create(state: &AppState, args: Value) -> Result<
     }
     let owner = parts[parts.len() - 2].to_string();
     let repo_name = parts[parts.len() - 1].to_string();
+
+    // Resolve access token: manual PAT > connected account > none
+    let resolved_token = if params.access_token.is_some() {
+        params.access_token
+    } else if let Some(ref account_id) = params.connected_account_id {
+        db::get_connected_account_token(&state.db, account_id, &auth.user_id)
+            .await
+            .unwrap_or(None)
+    } else {
+        None
+    };
 
     // Create base slug from repo name
     let base_slug = repo_name
@@ -825,7 +897,7 @@ async fn execute_github_project_create(state: &AppState, args: Value) -> Result<
             remote_owner: Some(owner.clone()),
             remote_repo: Some(repo_name.clone()),
             remote_branch: Some("main".to_string()),
-            access_token: params.access_token,
+            access_token: resolved_token,
         },
     )
     .await?;

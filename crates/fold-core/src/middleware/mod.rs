@@ -14,7 +14,7 @@ pub use project_auth::{
     ProjectIdParams,
 };
 pub use session_auth::{require_session, SessionUser, SESSION_COOKIE_NAME};
-pub use token_auth::{require_token, AuthContext};
+pub use token_auth::{require_token, validate_token as validate_token_public, AuthContext};
 
 use crate::{error::Error, AppState};
 use axum::{
