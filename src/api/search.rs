@@ -59,10 +59,6 @@ pub struct SearchRequest {
     /// Minimum similarity score (0.0 - 1.0)
     #[serde(default = "default_min_score")]
     pub min_score: f32,
-
-    /// Include matched chunks (function/class/heading level) in results
-    #[serde(default)]
-    pub include_chunks: bool,
 }
 
 fn default_limit() -> u32 {
@@ -207,18 +203,11 @@ async fn search(
         return Err(Error::Validation("Query cannot be empty".into()));
     }
 
-    // Use MemoryService for search - with or without chunks
-    let search_results = if request.include_chunks {
-        state
-            .memory
-            .search_with_chunks(&project.id, &project.slug, &request.query, None, request.limit as usize * 2)
-            .await?
-    } else {
-        state
-            .memory
-            .search(&project.id, &project.slug, &request.query, request.limit as usize * 2)
-            .await?
-    };
+    // Always search both memory summaries and raw source chunks
+    let search_results = state
+        .memory
+        .search(&project.id, &project.slug, &request.query, request.limit as usize * 2)
+        .await?;
 
     // If no results, return empty
     if search_results.is_empty() {

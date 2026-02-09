@@ -800,7 +800,7 @@ async fn execute_memory_search(state: &AppState, args: Value) -> Result<String> 
     let results_json: Vec<_> = filtered_results
         .iter()
         .map(|r| {
-            serde_json::json!({
+            let mut result = serde_json::json!({
                 "id": r.memory.id,
                 "title": r.memory.title,
                 "content": r.memory.content.as_deref().unwrap_or("").chars().take(300).collect::<String>(),
@@ -809,7 +809,20 @@ async fn execute_memory_search(state: &AppState, args: Value) -> Result<String> 
                 "score": r.score,
                 "file_path": r.memory.file_path,
                 "created_at": r.memory.created_at.to_rfc3339()
-            })
+            });
+            if !r.matched_chunks.is_empty() {
+                result["matched_chunks"] = serde_json::json!(r.matched_chunks.iter().map(|c| {
+                    serde_json::json!({
+                        "node_type": c.node_type,
+                        "node_name": c.node_name,
+                        "start_line": c.start_line,
+                        "end_line": c.end_line,
+                        "score": c.score,
+                        "snippet": c.snippet
+                    })
+                }).collect::<Vec<_>>());
+            }
+            result
         })
         .collect();
 

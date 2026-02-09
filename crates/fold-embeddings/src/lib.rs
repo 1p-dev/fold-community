@@ -880,18 +880,29 @@ impl EmbeddingService {
         let auth_token = provider.auth_token().ok_or(Error::NoCredentials)?;
 
         let url = format!("{}/embeddings", provider.base_url);
+        let is_openrouter = provider.name == "openrouter";
 
-        let body = json!({
+        let mut body = json!({
             "model": provider.model,
             "input": text,
             "dimensions": 768
         });
 
-        let response = self
+        if is_openrouter {
+            body["provider"] = json!({ "require_parameters": true });
+        }
+
+        let mut request = self
             .inner
             .client
             .post(&url)
-            .header("Authorization", format!("Bearer {}", auth_token))
+            .header("Authorization", format!("Bearer {}", auth_token));
+
+        if is_openrouter {
+            request = request.header("HTTP-Referer", "https://fold.dev");
+        }
+
+        let response = request
             .json(&body)
             .send()
             .await
@@ -921,18 +932,29 @@ impl EmbeddingService {
         let auth_token = provider.auth_token().ok_or(Error::NoCredentials)?;
 
         let url = format!("{}/embeddings", provider.base_url);
+        let is_openrouter = provider.name == "openrouter";
 
-        let body = json!({
+        let mut body = json!({
             "model": provider.model,
             "input": texts,
             "dimensions": 768
         });
 
-        let response = self
+        if is_openrouter {
+            body["provider"] = json!({ "require_parameters": true });
+        }
+
+        let mut request = self
             .inner
             .client
             .post(&url)
-            .header("Authorization", format!("Bearer {}", auth_token))
+            .header("Authorization", format!("Bearer {}", auth_token));
+
+        if is_openrouter {
+            request = request.header("HTTP-Referer", "https://fold.dev");
+        }
+
+        let response = request
             .json(&body)
             .send()
             .await

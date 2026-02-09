@@ -87,6 +87,7 @@ pub struct Project {
     pub remote_repo: Option<String>,
     pub remote_branch: Option<String>,
     pub access_token: Option<String>,
+    pub connected_account_id: Option<String>,
     pub webhook_id: Option<String>,
     pub webhook_secret: Option<String>,
 
@@ -205,6 +206,7 @@ pub struct CreateProject {
     pub remote_repo: Option<String>,
     pub remote_branch: Option<String>,
     pub access_token: Option<String>,
+    pub connected_account_id: Option<String>,
 }
 
 /// Input for updating a project.
@@ -239,8 +241,8 @@ pub struct MetadataRepoConfig {
 pub async fn create_project(pool: &DbPool, input: CreateProject) -> Result<Project> {
     sqlx::query_as::<_, Project>(
         r#"
-        INSERT INTO projects (id, slug, name, description, provider, root_path, remote_owner, remote_repo, remote_branch, access_token)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO projects (id, slug, name, description, provider, root_path, remote_owner, remote_repo, remote_branch, access_token, connected_account_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         RETURNING *
         "#,
     )
@@ -254,6 +256,7 @@ pub async fn create_project(pool: &DbPool, input: CreateProject) -> Result<Proje
     .bind(&input.remote_repo)
     .bind(&input.remote_branch)
     .bind(&input.access_token)
+    .bind(&input.connected_account_id)
     .fetch_one(pool)
     .await
     .map_err(|e| match e {

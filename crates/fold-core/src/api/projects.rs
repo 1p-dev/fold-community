@@ -573,16 +573,23 @@ async fn create_project(
         format!("{}/{}/{}-{}", config.storage.repos_path, request.slug, owner, repo)
     });
 
-    // Resolve access token: manual PAT > connected account > none
-    let resolved_token = if request.access_token.is_some() {
-        request.access_token
+    // Resolve access token: manual PAT > connected account (with refresh) > none
+    let (resolved_token, resolved_account_id) = if request.access_token.is_some() {
+        (request.access_token, None)
     } else if let Some(ref account_id) = request.connected_account_id {
-        // Look up the token from the user's connected account
-        crate::db::get_connected_account_token(&state.db, account_id, &auth.user_id)
+        let account = crate::db::get_connected_account_for_user(&state.db, account_id, &auth.user_id)
             .await
-            .unwrap_or(None)
+            .unwrap_or(None);
+        if let Some(account) = account {
+            let token = crate::services::get_valid_token(&state.db, &account)
+                .await
+                .ok();
+            (token, Some(account_id.clone()))
+        } else {
+            (None, None)
+        }
     } else {
-        None
+        (None, None)
     };
 
     // Create project in database
@@ -597,6 +604,7 @@ async fn create_project(
         remote_repo: request.remote_repo,
         remote_branch: request.remote_branch,
         access_token: resolved_token,
+        connected_account_id: resolved_account_id,
     };
 
     let project = crate::db::create_project(&state.db, input).await?;

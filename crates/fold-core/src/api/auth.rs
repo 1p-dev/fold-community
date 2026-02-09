@@ -180,9 +180,10 @@ pub struct AuthProviderInfo {
     pub icon: Option<String>,
     #[serde(rename = "type")]
     pub provider_type: String,
-    /// OAuth client ID (public, not secret). Used by the frontend to build
-    /// links like GitHub's org-access management page.
+    /// OAuth client ID (public, not secret).
     pub client_id: Option<String>,
+    /// GitHub App slug (for building installation management links).
+    pub app_slug: Option<String>,
 }
 
 /// Response containing list of available providers.
@@ -198,6 +199,10 @@ pub struct OAuthCallbackQuery {
     pub state: Option<String>,
     pub error: Option<String>,
     pub error_description: Option<String>,
+    /// GitHub App installation ID (present when "Request user authorization during installation" is enabled)
+    pub installation_id: Option<i64>,
+    /// GitHub App setup action ("install" or "update")
+    pub setup_action: Option<String>,
 }
 
 /// Request body for bootstrap endpoint.
@@ -309,6 +314,7 @@ async fn list_providers(State(_state): State<AppState>) -> Result<Json<Providers
             icon: p.icon.clone(),
             provider_type: format!("{:?}", p.provider_type).to_lowercase(),
             client_id: Some(p.client_id.clone()),
+            app_slug: p.app_slug.clone(),
         })
         .collect();
 
@@ -344,14 +350,23 @@ async fn login_redirect(
     // Build authorization URL based on provider type
     let auth_url = match provider_config.provider_type {
         crate::config::AuthProviderType::GitHub => {
-            format!(
-                "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}/auth/callback/{}&scope={}&state={}",
-                provider_config.client_id,
-                config.server.public_url,
-                provider,
-                provider_config.scopes.join(" "),
-                state
-            )
+            if let Some(ref app_slug) = provider_config.app_slug {
+                // GitHub App: redirect to installation page (combined install + auth)
+                format!(
+                    "https://github.com/apps/{}/installations/new?state={}",
+                    app_slug, state
+                )
+            } else {
+                // Legacy OAuth App fallback
+                format!(
+                    "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}/auth/callback/{}&scope={}&state={}",
+                    provider_config.client_id,
+                    config.server.public_url,
+                    provider,
+                    provider_config.scopes.join(" "),
+                    state
+                )
+            }
         }
         crate::config::AuthProviderType::GitLab => {
             let issuer = provider_config
@@ -474,7 +489,7 @@ async fn oauth_callback(
         .ok_or_else(|| Error::NotFound(format!("Auth provider: {}", provider)))?;
 
     // Exchange code for tokens
-    let (access_token, _id_token) = exchange_code_for_tokens(
+    let token_result = exchange_code_for_tokens(
         provider_config,
         &code,
         &format!("{}/auth/callback/{}", config.server.public_url, provider),
@@ -482,7 +497,10 @@ async fn oauth_callback(
     .await?;
 
     // Fetch user info from provider
-    let user_info = fetch_user_info(provider_config, &access_token).await?;
+    let user_info = fetch_user_info(provider_config, &token_result.access_token).await?;
+
+    // GitHub App: installation_id comes from the callback query
+    let installation_id = query.installation_id;
 
     // Clean up OAuth state
     let connect_user_id = oauth_state.connect_user_id.clone();
@@ -499,7 +517,8 @@ async fn oauth_callback(
             target_user_id,
             &provider,
             &user_info,
-            &access_token,
+            &token_result,
+            installation_id,
             provider_config,
         )
         .await?;
@@ -532,7 +551,8 @@ async fn oauth_callback(
             &user_id,
             &provider,
             &user_info,
-            &access_token,
+            &token_result,
+            installation_id,
             provider_config,
         )
         .await?;
@@ -1122,15 +1142,32 @@ async fn list_connection_repos(
     Path(connection_id): Path<String>,
     Query(query): Query<ListReposQuery>,
 ) -> Result<Json<serde_json::Value>> {
-    // Get the connected account (verifies ownership)
-    let token = db::get_connected_account_token(&state.db, &connection_id, &user.user_id)
+    // Get the full connected account (for token refresh + installation_id)
+    let account = db::get_connected_account_for_user(&state.db, &connection_id, &user.user_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("Connection {}", connection_id)))?;
 
-    let repos = state
-        .github
-        .list_user_repos(query.per_page.min(100), query.page, &token)
-        .await?;
+    // Get a valid (possibly refreshed) token
+    let token = crate::services::get_valid_token(&state.db, &account).await?;
+
+    // Use installation-based listing for GitHub App accounts
+    let repos = if account.provider == "github" && account.installation_id.is_some() {
+        state
+            .github
+            .list_installation_repos(
+                account.installation_id.unwrap(),
+                query.per_page.min(100),
+                query.page,
+                &token,
+            )
+            .await?
+    } else {
+        // Fallback for GitLab or legacy OAuth App tokens
+        state
+            .github
+            .list_user_repos(query.per_page.min(100), query.page, &token)
+            .await?
+    };
 
     // Filter by search term if provided
     let filtered: Vec<_> = if let Some(ref search) = query.search {
@@ -1175,9 +1212,10 @@ async fn list_connection_repo_branches(
     Extension(user): Extension<AuthUser>,
     Path((connection_id, owner, repo)): Path<(String, String, String)>,
 ) -> Result<Json<serde_json::Value>> {
-    let token = db::get_connected_account_token(&state.db, &connection_id, &user.user_id)
+    let account = db::get_connected_account_for_user(&state.db, &connection_id, &user.user_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("Connection {}", connection_id)))?;
+    let token = crate::services::get_valid_token(&state.db, &account).await?;
 
     let branches = state
         .github
@@ -1291,14 +1329,23 @@ async fn connect_redirect(
     // Build authorization URL -- force account picker so user can connect a different account
     let auth_url = match provider_config.provider_type {
         crate::config::AuthProviderType::GitHub => {
-            format!(
-                "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}/auth/callback/{}&scope={}&state={}&prompt=select_account",
-                provider_config.client_id,
-                config.server.public_url,
-                provider,
-                provider_config.scopes.join(" "),
-                csrf_state
-            )
+            if let Some(ref app_slug) = provider_config.app_slug {
+                // GitHub App: redirect to installation page (combined install + auth)
+                format!(
+                    "https://github.com/apps/{}/installations/new?state={}",
+                    app_slug, csrf_state
+                )
+            } else {
+                // Legacy OAuth App fallback
+                format!(
+                    "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}/auth/callback/{}&scope={}&state={}&prompt=select_account",
+                    provider_config.client_id,
+                    config.server.public_url,
+                    provider,
+                    provider_config.scopes.join(" "),
+                    csrf_state
+                )
+            }
         }
         crate::config::AuthProviderType::GitLab => {
             let issuer = provider_config
@@ -1351,7 +1398,8 @@ async fn store_connected_account(
     user_id: &str,
     provider: &str,
     user_info: &OAuthUserInfo,
-    access_token: &str,
+    token_result: &TokenExchangeResult,
+    installation_id: Option<i64>,
     provider_config: &crate::config::AuthProvider,
 ) -> Result<()> {
     let account_id = uuid::Uuid::new_v4().to_string();
@@ -1364,7 +1412,11 @@ async fn store_connected_account(
             provider: provider.to_string(),
             provider_user_id: user_info.provider_id.clone(),
             provider_username: user_info.name.clone(),
-            access_token: access_token.to_string(),
+            access_token: token_result.access_token.clone(),
+            refresh_token: token_result.refresh_token.clone(),
+            token_expires_at: token_result.token_expires_at.map(|t| t.to_rfc3339()),
+            refresh_token_expires_at: token_result.refresh_token_expires_at.map(|t| t.to_rfc3339()),
+            installation_id,
             scopes: Some(provider_config.scopes.join(" ")),
         },
     )
@@ -1377,12 +1429,21 @@ async fn store_connected_account(
 // Helper Functions
 // ============================================================================
 
+/// Result of exchanging an authorization code for tokens.
+struct TokenExchangeResult {
+    access_token: String,
+    id_token: Option<String>,
+    refresh_token: Option<String>,
+    token_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    refresh_token_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// Exchange authorization code for access/ID tokens.
 async fn exchange_code_for_tokens(
     provider: &crate::config::AuthProvider,
     code: &str,
     redirect_uri: &str,
-) -> Result<(String, Option<String>)> {
+) -> Result<TokenExchangeResult> {
     let client = reqwest::Client::builder()
         .danger_accept_invalid_certs(true) // Allow self-signed certs for local dev
         .build()
@@ -1431,6 +1492,9 @@ async fn exchange_code_for_tokens(
     struct TokenResponse {
         access_token: Option<String>,
         id_token: Option<String>,
+        refresh_token: Option<String>,
+        expires_in: Option<i64>,
+        refresh_token_expires_in: Option<i64>,
         error: Option<String>,
         error_description: Option<String>,
     }
@@ -1448,7 +1512,19 @@ async fn exchange_code_for_tokens(
         Error::Internal("Token exchange returned no access_token".into())
     })?;
 
-    Ok((access_token, tokens.id_token))
+    let now = Utc::now();
+    let token_expires_at = tokens.expires_in
+        .map(|s| now + chrono::Duration::seconds(s));
+    let refresh_token_expires_at = tokens.refresh_token_expires_in
+        .map(|s| now + chrono::Duration::seconds(s));
+
+    Ok(TokenExchangeResult {
+        access_token,
+        id_token: tokens.id_token,
+        refresh_token: tokens.refresh_token,
+        token_expires_at,
+        refresh_token_expires_at,
+    })
 }
 
 /// Fetch user information from the OAuth provider.

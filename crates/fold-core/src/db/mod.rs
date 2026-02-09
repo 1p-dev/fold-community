@@ -126,6 +126,13 @@ async fn run_migrations(pool: &DbPool) {
     let migrations = [
         // Add connect_user_id to oauth_states for "connect account" flow
         "ALTER TABLE oauth_states ADD COLUMN connect_user_id TEXT",
+        // GitHub App: add refresh token and expiry to connected accounts
+        "ALTER TABLE connected_accounts ADD COLUMN refresh_token TEXT",
+        "ALTER TABLE connected_accounts ADD COLUMN token_expires_at TEXT",
+        "ALTER TABLE connected_accounts ADD COLUMN refresh_token_expires_at TEXT",
+        "ALTER TABLE connected_accounts ADD COLUMN installation_id INTEGER",
+        // Store connected_account_id on projects for token refresh
+        "ALTER TABLE projects ADD COLUMN connected_account_id TEXT",
     ];
 
     for sql in &migrations {

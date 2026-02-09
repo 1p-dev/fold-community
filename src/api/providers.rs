@@ -1203,7 +1203,8 @@ async fn test_openrouter_embedding(
     let body = json!({
         "model": model,
         "input": "Hello",
-        "dimensions": 768
+        "dimensions": 768,
+        "provider": { "require_parameters": true }
     });
 
     let response = client

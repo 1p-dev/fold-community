@@ -888,14 +888,27 @@ async fn execute_connect_account(
         provider_config.provider_type,
         crate::config::AuthProviderType::GitHub
     ) {
-        let org_access_url = format!(
-            "https://github.com/settings/connections/applications/{}",
-            provider_config.client_id
-        );
-        result["org_access_url"] = serde_json::Value::String(org_access_url);
-        result["org_access_hint"] = serde_json::Value::String(
-            "If repos from certain GitHub organisations are missing, open org_access_url to grant the Fold app access to those orgs. Then reconnect using connect_url to refresh permissions.".into()
-        );
+        if let Some(ref app_slug) = provider_config.app_slug {
+            // GitHub App: link to manage installations
+            let manage_url = format!(
+                "https://github.com/apps/{}/installations/new",
+                app_slug
+            );
+            result["manage_installations_url"] = serde_json::Value::String(manage_url);
+            result["manage_hint"] = serde_json::Value::String(
+                "If repos from certain GitHub organisations are missing, use manage_installations_url to install the Fold app on those orgs with 'All repositories' selected. Then reconnect using connect_url.".into()
+            );
+        } else {
+            // Legacy OAuth App: link to org access page
+            let org_access_url = format!(
+                "https://github.com/settings/connections/applications/{}",
+                provider_config.client_id
+            );
+            result["org_access_url"] = serde_json::Value::String(org_access_url);
+            result["org_access_hint"] = serde_json::Value::String(
+                "If repos from certain GitHub organisations are missing, open org_access_url to grant the Fold app access to those orgs. Then reconnect using connect_url to refresh permissions.".into()
+            );
+        }
     }
 
     Ok(serde_json::to_string_pretty(&result)?)
@@ -927,15 +940,23 @@ async fn execute_github_project_create(
     let owner = parts[parts.len() - 2].to_string();
     let repo_name = parts[parts.len() - 1].to_string();
 
-    // Resolve access token: manual PAT > connected account > none
-    let resolved_token = if params.access_token.is_some() {
-        params.access_token
+    // Resolve access token: manual PAT > connected account (with refresh) > none
+    let (resolved_token, resolved_account_id) = if params.access_token.is_some() {
+        (params.access_token, None)
     } else if let Some(ref account_id) = params.connected_account_id {
-        db::get_connected_account_token(&state.db, account_id, &auth.user_id)
+        let account = db::get_connected_account_for_user(&state.db, account_id, &auth.user_id)
             .await
-            .unwrap_or(None)
+            .unwrap_or(None);
+        if let Some(account) = account {
+            let token = crate::services::get_valid_token(&state.db, &account)
+                .await
+                .ok();
+            (token, Some(account_id.clone()))
+        } else {
+            (None, None)
+        }
     } else {
-        None
+        (None, None)
     };
 
     // Create base slug from repo name
@@ -972,6 +993,7 @@ async fn execute_github_project_create(
             remote_repo: Some(repo_name.clone()),
             remote_branch: Some("main".to_string()),
             access_token: resolved_token,
+            connected_account_id: resolved_account_id,
         },
     )
     .await?;

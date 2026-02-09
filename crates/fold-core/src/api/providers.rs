@@ -1318,7 +1318,9 @@ async fn test_openrouter_embedding(
 ) -> std::result::Result<(usize, ProviderTestUsage), (String, String)> {
     let body = json!({
         "model": model,
-        "input": "Hello"
+        "input": "Hello",
+        "dimensions": 768,
+        "provider": { "require_parameters": true }
     });
 
     let response = client

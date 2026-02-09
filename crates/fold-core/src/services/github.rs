@@ -618,6 +618,105 @@ impl GitHubService {
             .map_err(|e| Error::GitHub(format!("Failed to parse response: {}", e)))
     }
 
+    /// List GitHub App installations accessible to the authenticated user.
+    ///
+    /// Uses GET /user/installations which returns installations the user has access to
+    /// via the GitHub App user access token.
+    pub async fn list_user_installations(
+        &self,
+        token: &str,
+    ) -> Result<Vec<Installation>> {
+        let url = format!("{}/user/installations?per_page=100", GITHUB_API_URL);
+
+        let response = self
+            .client
+            .get(&url)
+            .headers(self.build_headers(token))
+            .send()
+            .await
+            .map_err(|e| Error::GitHub(format!("Request failed: {}", e)))?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(Error::GitHub(format!(
+                "GitHub API error {}: {}",
+                status, text
+            )));
+        }
+
+        #[derive(Deserialize)]
+        struct InstallationsResponse {
+            installations: Vec<Installation>,
+        }
+
+        let resp: InstallationsResponse = response
+            .json()
+            .await
+            .map_err(|e| Error::GitHub(format!("Failed to parse response: {}", e)))?;
+
+        Ok(resp.installations)
+    }
+
+    /// List repositories for a specific GitHub App installation visible to the user.
+    ///
+    /// Uses GET /user/installations/{installation_id}/repositories which returns
+    /// repos at the intersection of the user's access and the app's installation access.
+    pub async fn list_installation_repos(
+        &self,
+        installation_id: i64,
+        per_page: u32,
+        page: u32,
+        token: &str,
+    ) -> Result<Vec<RepoInfo>> {
+        let per_page = per_page.min(100);
+        let mut all_repos = Vec::new();
+        let max_pages = 10;
+
+        for p in page..=(page + max_pages - 1) {
+            let url = format!(
+                "{}/user/installations/{}/repositories?per_page={}&page={}",
+                GITHUB_API_URL, installation_id, per_page, p
+            );
+
+            let response = self
+                .client
+                .get(&url)
+                .headers(self.build_headers(token))
+                .send()
+                .await
+                .map_err(|e| Error::GitHub(format!("Request failed: {}", e)))?;
+
+            if !response.status().is_success() {
+                let status = response.status();
+                let text = response.text().await.unwrap_or_default();
+                return Err(Error::GitHub(format!(
+                    "GitHub API error {}: {}",
+                    status, text
+                )));
+            }
+
+            #[derive(Deserialize)]
+            struct ReposResponse {
+                repositories: Vec<RepoInfo>,
+            }
+
+            let resp: ReposResponse = response
+                .json()
+                .await
+                .map_err(|e| Error::GitHub(format!("Failed to parse response: {}", e)))?;
+
+            let count = resp.repositories.len();
+            all_repos.extend(resp.repositories);
+
+            if (count as u32) < per_page {
+                break;
+            }
+        }
+
+        Ok(all_repos)
+    }
+
     /// Verify webhook signature.
     pub fn verify_signature(&self, payload: &[u8], signature: &str, secret: &str) -> bool {
         use hmac::{Hmac, Mac};
@@ -645,4 +744,147 @@ impl Default for GitHubService {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// GitHub App installation info.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Installation {
+    pub id: i64,
+    pub account: InstallationAccount,
+    pub app_id: i64,
+    pub target_type: String,
+    pub repository_selection: Option<String>,
+}
+
+/// Account (user or org) that owns a GitHub App installation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallationAccount {
+    pub login: String,
+    pub id: i64,
+    pub avatar_url: Option<String>,
+}
+
+/// Result of a GitHub App token refresh.
+pub struct TokenRefreshResult {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub token_expires_at: chrono::DateTime<chrono::Utc>,
+    pub refresh_token_expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Refresh a GitHub App user access token using the refresh token.
+///
+/// Returns new tokens and their expiry times. The caller is responsible
+/// for persisting these to the database.
+pub async fn refresh_github_token(
+    client_id: &str,
+    client_secret: &str,
+    refresh_token: &str,
+) -> Result<TokenRefreshResult> {
+    let client = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent("Fold/1.0")
+        .build()
+        .map_err(|e| Error::GitHub(format!("Failed to create HTTP client: {}", e)))?;
+
+    let response = client
+        .post("https://github.com/login/oauth/access_token")
+        .header("Accept", "application/json")
+        .form(&[
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+        ])
+        .send()
+        .await
+        .map_err(|e| Error::GitHub(format!("Token refresh request failed: {}", e)))?;
+
+    #[derive(Deserialize)]
+    struct RefreshResponse {
+        access_token: Option<String>,
+        refresh_token: Option<String>,
+        expires_in: Option<i64>,
+        refresh_token_expires_in: Option<i64>,
+        error: Option<String>,
+        error_description: Option<String>,
+    }
+
+    let resp: RefreshResponse = response
+        .json()
+        .await
+        .map_err(|e| Error::GitHub(format!("Failed to parse refresh response: {}", e)))?;
+
+    if let Some(ref err) = resp.error {
+        let desc = resp.error_description.as_deref().unwrap_or("");
+        return Err(Error::GitHub(format!("Token refresh error: {} {}", err, desc)));
+    }
+
+    let access_token = resp.access_token
+        .ok_or_else(|| Error::GitHub("Refresh returned no access_token".into()))?;
+    let new_refresh = resp.refresh_token
+        .ok_or_else(|| Error::GitHub("Refresh returned no refresh_token".into()))?;
+
+    let now = chrono::Utc::now();
+    let expires_in = resp.expires_in.unwrap_or(28800); // default 8 hours
+    let refresh_expires_in = resp.refresh_token_expires_in.unwrap_or(15811200); // default ~6 months
+
+    Ok(TokenRefreshResult {
+        access_token,
+        refresh_token: new_refresh,
+        token_expires_at: now + chrono::Duration::seconds(expires_in),
+        refresh_token_expires_at: now + chrono::Duration::seconds(refresh_expires_in),
+    })
+}
+
+/// Get a valid GitHub token for a connected account, refreshing if expired.
+///
+/// For non-GitHub accounts or accounts without expiry (legacy OAuth App tokens),
+/// returns the stored token as-is.
+pub async fn get_valid_token(
+    pool: &crate::db::DbPool,
+    account: &crate::db::ConnectedAccount,
+) -> Result<String> {
+    // For non-GitHub accounts, or accounts without expiry tracking, return as-is
+    if account.provider != "github" || account.token_expires_at.is_none() {
+        return Ok(account.access_token.clone());
+    }
+
+    let expires_at_str = account.token_expires_at.as_ref().unwrap();
+    let expires_at = chrono::DateTime::parse_from_rfc3339(expires_at_str)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .map_err(|e| Error::Internal(format!("Invalid token_expires_at: {}", e)))?;
+
+    // If token is still valid (with 5 min buffer), return it
+    let buffer = chrono::Duration::minutes(5);
+    if chrono::Utc::now() + buffer < expires_at {
+        return Ok(account.access_token.clone());
+    }
+
+    // Need to refresh
+    let refresh_token = account.refresh_token.as_ref()
+        .ok_or_else(|| Error::Internal("GitHub token expired but no refresh token available".into()))?;
+
+    let config = crate::config();
+    let github_provider = config.auth.providers.values()
+        .find(|p| matches!(p.provider_type, crate::config::AuthProviderType::GitHub))
+        .ok_or_else(|| Error::Internal("GitHub auth provider not configured".into()))?;
+
+    let result = refresh_github_token(
+        &github_provider.client_id,
+        &github_provider.client_secret,
+        refresh_token,
+    ).await?;
+
+    // Persist new tokens to DB
+    crate::db::update_connected_account_tokens(
+        pool,
+        &account.id,
+        &result.access_token,
+        &result.refresh_token,
+        &result.token_expires_at.to_rfc3339(),
+        &result.refresh_token_expires_at.to_rfc3339(),
+    ).await?;
+
+    Ok(result.access_token)
 }

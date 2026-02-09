@@ -90,6 +90,10 @@ pub struct AuthProvider {
     pub scopes: Vec<String>,
     pub icon: Option<String>,
     pub enabled: bool,
+    /// GitHub App slug (e.g. "fold-g1") -- used to build install URLs.
+    pub app_slug: Option<String>,
+    /// GitHub App webhook secret for signature verification.
+    pub webhook_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,6 +282,9 @@ impl Config {
                 .map(|v| v.to_lowercase() != "false")
                 .unwrap_or(true);
 
+            let app_slug = env::var(format!("{}APP_SLUG", prefix)).ok();
+            let webhook_secret = env::var(format!("{}WEBHOOK_SECRET", prefix)).ok();
+
             providers.insert(
                 name.clone(),
                 AuthProvider {
@@ -290,6 +297,8 @@ impl Config {
                     scopes,
                     icon,
                     enabled,
+                    app_slug,
+                    webhook_secret,
                 },
             );
         }

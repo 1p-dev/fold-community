@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS projects (
     remote_repo TEXT,
     remote_branch TEXT DEFAULT 'main',
     access_token TEXT,
+    connected_account_id TEXT,          -- linked connected account for token refresh
     webhook_id TEXT,
     webhook_secret TEXT,
 
@@ -608,6 +609,10 @@ CREATE TABLE IF NOT EXISTS connected_accounts (
     provider_user_id TEXT NOT NULL,     -- Provider's user ID (e.g., GitHub numeric ID)
     provider_username TEXT NOT NULL,    -- Provider's login name (e.g., 'octocat')
     access_token TEXT NOT NULL,
+    refresh_token TEXT,                 -- GitHub App refresh token (ghr_)
+    token_expires_at TEXT,              -- ISO 8601 datetime when access_token expires
+    refresh_token_expires_at TEXT,      -- ISO 8601 datetime when refresh_token expires
+    installation_id INTEGER,           -- GitHub App installation ID
     scopes TEXT,                        -- Space-separated OAuth scopes granted
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),

@@ -1025,7 +1025,8 @@ Return JSON:
 
     /// Simple search without memory type filter.
     ///
-    /// Convenience method for API compatibility.
+    /// Always searches both memory summaries and raw source chunks,
+    /// so results include matches against actual file content.
     pub async fn search(
         &self,
         project_id: &str,
@@ -1033,7 +1034,7 @@ Return JSON:
         query: &str,
         limit: usize,
     ) -> Result<Vec<MemorySearchResult>> {
-        self.search_with_type(project_id, project_slug, query, None, limit).await
+        self.search_with_chunks(project_id, project_slug, query, None, limit).await
     }
 
     /// Search memories using semantic similarity with optional type filter.

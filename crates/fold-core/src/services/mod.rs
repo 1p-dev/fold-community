@@ -67,7 +67,7 @@ pub use fold_storage::{
 pub use git::GitService;
 pub use git_local::GitLocalService;
 pub use git_sync::GitSyncService;
-pub use github::GitHubService;
+pub use github::{GitHubService, get_valid_token, refresh_github_token};
 pub use gitlab::GitLabService;
 pub use graph::GraphService;
 pub use indexer::IndexerService;

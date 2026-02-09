@@ -22,6 +22,10 @@ pub struct ConnectedAccount {
     pub provider_user_id: String,
     pub provider_username: String,
     pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub token_expires_at: Option<String>,
+    pub refresh_token_expires_at: Option<String>,
+    pub installation_id: Option<i64>,
     pub scopes: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -36,6 +40,10 @@ pub struct CreateConnectedAccount {
     pub provider_user_id: String,
     pub provider_username: String,
     pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub token_expires_at: Option<String>,
+    pub refresh_token_expires_at: Option<String>,
+    pub installation_id: Option<i64>,
     pub scopes: Option<String>,
 }
 
@@ -77,10 +85,14 @@ pub async fn create_or_update_connected_account(
 ) -> Result<ConnectedAccount> {
     sqlx::query_as::<_, ConnectedAccount>(
         r#"
-        INSERT INTO connected_accounts (id, user_id, provider, provider_user_id, provider_username, access_token, scopes)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO connected_accounts (id, user_id, provider, provider_user_id, provider_username, access_token, refresh_token, token_expires_at, refresh_token_expires_at, installation_id, scopes)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (user_id, provider, provider_user_id) DO UPDATE SET
             access_token = excluded.access_token,
+            refresh_token = excluded.refresh_token,
+            token_expires_at = excluded.token_expires_at,
+            refresh_token_expires_at = excluded.refresh_token_expires_at,
+            installation_id = COALESCE(excluded.installation_id, connected_accounts.installation_id),
             provider_username = excluded.provider_username,
             scopes = excluded.scopes,
             updated_at = datetime('now')
@@ -93,6 +105,10 @@ pub async fn create_or_update_connected_account(
     .bind(&input.provider_user_id)
     .bind(&input.provider_username)
     .bind(&input.access_token)
+    .bind(&input.refresh_token)
+    .bind(&input.token_expires_at)
+    .bind(&input.refresh_token_expires_at)
+    .bind(&input.installation_id)
     .bind(&input.scopes)
     .fetch_one(pool)
     .await
@@ -151,6 +167,28 @@ pub async fn get_connected_account(
         .map_err(Error::Database)
 }
 
+/// Get a connected account by ID, verifying user ownership.
+///
+/// Returns the full account (including refresh token, expiry, installation_id)
+/// so callers can handle token refresh.
+pub async fn get_connected_account_for_user(
+    pool: &DbPool,
+    account_id: &str,
+    user_id: &str,
+) -> Result<Option<ConnectedAccount>> {
+    sqlx::query_as::<_, ConnectedAccount>(
+        r#"
+        SELECT * FROM connected_accounts
+        WHERE id = ? AND user_id = ?
+        "#,
+    )
+    .bind(account_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(Error::Database)
+}
+
 /// Get the access token from a connected account, verifying user ownership.
 ///
 /// Returns None if the account doesn't exist or doesn't belong to the user.
@@ -171,6 +209,34 @@ pub async fn get_connected_account_token(
     .await?;
 
     Ok(result.map(|(token,)| token))
+}
+
+/// Update access token and refresh token after a token refresh.
+pub async fn update_connected_account_tokens(
+    pool: &DbPool,
+    account_id: &str,
+    access_token: &str,
+    refresh_token: &str,
+    token_expires_at: &str,
+    refresh_token_expires_at: &str,
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE connected_accounts
+        SET access_token = ?, refresh_token = ?,
+            token_expires_at = ?, refresh_token_expires_at = ?,
+            updated_at = datetime('now')
+        WHERE id = ?
+        "#,
+    )
+    .bind(access_token)
+    .bind(refresh_token)
+    .bind(token_expires_at)
+    .bind(refresh_token_expires_at)
+    .bind(account_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Delete a connected account.
