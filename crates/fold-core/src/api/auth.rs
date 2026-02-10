@@ -1326,26 +1326,18 @@ async fn connect_redirect(
     // Generate state for CSRF protection
     let csrf_state = nanoid::nanoid!(32);
 
-    // Build authorization URL -- force account picker so user can connect a different account
+    // Build authorization URL -- force account picker so user can connect a different account.
+    // For the connect flow we always use the OAuth authorize URL (not /installations/new)
+    // because the App is already installed and we just need a fresh user token.
     let auth_url = match provider_config.provider_type {
         crate::config::AuthProviderType::GitHub => {
-            if let Some(ref app_slug) = provider_config.app_slug {
-                // GitHub App: redirect to installation page (combined install + auth)
-                format!(
-                    "https://github.com/apps/{}/installations/new?state={}",
-                    app_slug, csrf_state
-                )
-            } else {
-                // Legacy OAuth App fallback
-                format!(
-                    "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}/auth/callback/{}&scope={}&state={}&prompt=select_account",
-                    provider_config.client_id,
-                    config.server.public_url,
-                    provider,
-                    provider_config.scopes.join(" "),
-                    csrf_state
-                )
-            }
+            format!(
+                "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}/auth/callback/{}&state={}",
+                provider_config.client_id,
+                config.server.public_url,
+                provider,
+                csrf_state
+            )
         }
         crate::config::AuthProviderType::GitLab => {
             let issuer = provider_config
