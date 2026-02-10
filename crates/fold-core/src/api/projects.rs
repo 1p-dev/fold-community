@@ -1146,12 +1146,9 @@ async fn get_project_status(
     if !collection_exists {
         issues.push("Vector collection not found in Qdrant".to_string());
     }
-    if !vector_db_stats.sync_status.in_sync {
-        issues.push(format!(
-            "Vector sync mismatch: {} memories, {} vectors",
-            total_memories, total_vectors
-        ));
-    }
+    // Vector sync mismatch is not an issue — it just means embedding is in progress.
+    // The sync_status fields (expected_count, vector_count, difference) are already
+    // exposed in the API response for the UI to show as a percentage.
     if job_stats_raw.failed_24h > 0 {
         issues.push(format!("{} failed jobs in last 24h", job_stats_raw.failed_24h));
     }

@@ -1,25 +1,45 @@
 # Fold
 
-Fold makes knowledge searchable, connected, and persistent:
-
-```
-Search: "How do we handle authentication?"
-
-Fold returns:
-  - Auth code patterns across the codebase
-  - Decision: "Use JWT for stateless auth"
-  - Session notes from when it was built
-  - Related security specs
-  - Who implemented it and when
-
-Result: Complete understanding in seconds
-```
-
 **Holographic memory for development teams and AI agents.**
 
 Fold captures, organises, and retrieves project knowledge across your codebase. Any fragment reconstructs full context, like a hologram. Ask natural language questions and get code, decisions, and history back instantly.
 
 > **Official UI:** [fold-ui](https://github.com/1p-dev/fold-community-ui) — React web interface for Fold (separate repository)
+
+---
+
+## See It In Action
+
+### From question to complete answer in seconds
+
+A developer asks: *"If I need to create a new LLM provider, what has to be done?"*
+
+Without Fold, this means manually reading through multiple crates, tracing call paths, and piecing together the full picture — easily 30+ minutes of exploration and thousands of tokens spent on file reads.
+
+With Fold, the agent calls `memory_search`, retrieves the indexed architecture in seconds, and produces a complete checklist with exact file paths and line numbers:
+
+<p>
+<img src="docs/assets/ex1a.png" width="360" alt="Fold memory_search retrieves relevant architecture files" />
+<img src="docs/assets/ex1b.png" width="360" alt="Claude produces a step-by-step LLM provider checklist" />
+</p>
+<p>
+<img src="docs/assets/ex1c.png" width="360" alt="Checklist continues with auth headers, response parsing, and validation" />
+<img src="docs/assets/ex1d.png" width="360" alt="Summary table of all files to change" />
+</p>
+
+Two semantic searches replaced what would have been dozens of file reads. The agent understood the full provider architecture — models enum, endpoint defaults, request builders, auth headers, response parsing, API validation, test endpoints, and bridge layers — without manually traversing the codebase.
+
+### How much did Fold actually help?
+
+When asked directly, the agent breaks down exactly what Fold's indexed memories contributed versus what it had to discover on its own:
+
+<img src="docs/assets/ex2.png" width="400" alt="Claude explains how Fold memory contributed to its understanding" />
+
+Fold provided the *understanding* — what each piece does, why it was built that way, historical decisions. Direct file exploration provided the *structure* — what exists where. The two complemented each other, but Fold eliminated the expensive reverse-engineering step entirely.
+
+### The dashboard
+
+<img src="docs/assets/fold-ui.png" width="700" alt="Fold UI dashboard showing system overview, vector points, and job queue" />
 
 ---
 
