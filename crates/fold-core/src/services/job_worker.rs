@@ -1025,6 +1025,12 @@ impl JobWorker {
         // Create memory for the file
         let title = file_path.split('/').last().unwrap_or(file_path).to_string();
 
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert(
+            "content_hash".to_string(),
+            serde_json::Value::String(content_hash.clone()),
+        );
+
         self.inner
             .memory
             .add(
@@ -1045,7 +1051,7 @@ impl JobWorker {
                     language: Some(lang),
                     status: None,
                     assignee: None,
-                    metadata: std::collections::HashMap::new(),
+                    metadata,
                     created_at: None,
                     updated_at: None,
                 },

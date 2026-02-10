@@ -910,13 +910,17 @@ Return JSON:
     ///
     /// Returns None if the memory doesn't exist or has no content hash.
     /// This is a lightweight check used by the indexer to skip unchanged files.
+    ///
+    /// Note: The DB `content_hash` column stores a hash of the *summary* content,
+    /// not the original file content. The original file content hash is stored in
+    /// `metadata.content_hash` (JSON). We read from metadata for accurate comparison.
     pub async fn get_content_hash(
         &self,
         project_id: &str,
         memory_id: &str,
     ) -> Result<Option<String>> {
         let row: Option<(Option<String>,)> = sqlx::query_as(
-            "SELECT content_hash FROM memories WHERE id = ? AND project_id = ?",
+            "SELECT json_extract(metadata, '$.content_hash') FROM memories WHERE id = ? AND project_id = ?",
         )
         .bind(memory_id)
         .bind(project_id)

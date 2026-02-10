@@ -667,20 +667,34 @@ impl IndexerService {
 
         // Check if memory already exists in database with the same content hash.
         // This survives server restarts (unlike the in-memory cache above).
-        if let Ok(Some(existing_hash)) = self
+        match self
             .memory_service
             .get_content_hash(&project.id, &memory_id)
             .await
         {
-            if existing_hash == content_hash_value {
-                debug!(file = %rel_path, "Skipping unchanged file (db hit)");
-                // Populate the in-memory cache so subsequent checks are faster
-                let mut hashes = self.file_hashes.write().await;
-                let project_hashes = hashes
-                    .entry(project.slug.clone())
-                    .or_insert_with(HashMap::new);
-                project_hashes.insert(rel_path, content_hash_value);
-                return Ok(false);
+            Ok(Some(existing_hash)) => {
+                if existing_hash == content_hash_value {
+                    debug!(file = %rel_path, "Skipping unchanged file (db hit)");
+                    // Populate the in-memory cache so subsequent checks are faster
+                    let mut hashes = self.file_hashes.write().await;
+                    let project_hashes = hashes
+                        .entry(project.slug.clone())
+                        .or_insert_with(HashMap::new);
+                    project_hashes.insert(rel_path, content_hash_value);
+                    return Ok(false);
+                } else {
+                    debug!(file = %rel_path, "Content hash changed, re-indexing file");
+                }
+            }
+            Ok(None) => {
+                debug!(file = %rel_path, "New file, no existing memory in DB");
+            }
+            Err(e) => {
+                warn!(
+                    file = %rel_path,
+                    error = %e,
+                    "Error checking content hash, proceeding with indexing"
+                );
             }
         }
 
