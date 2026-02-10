@@ -499,6 +499,13 @@ async fn create_memory(
     // Resolve project by ID or slug
     let db_project = db::get_project_by_id_or_slug(&state.db, &path.project_id).await?;
 
+    // Git-sourced projects do not allow agent memory writes
+    if db_project.is_remote() {
+        return Err(Error::Validation(
+            "Cannot add memories to git-sourced projects. Memories are managed by the indexer.".into(),
+        ));
+    }
+
     // Validate content
     if request.content.trim().is_empty() {
         return Err(Error::Validation("Content cannot be empty".into()));
@@ -581,6 +588,13 @@ async fn update_memory(
     // Resolve project (to validate it exists and user has access)
     let project = db::get_project_by_id_or_slug(&state.db, &path.project_id).await?;
 
+    // Git-sourced projects do not allow agent memory writes
+    if project.is_remote() {
+        return Err(Error::Validation(
+            "Cannot update memories on git-sourced projects. Memories are managed by the indexer.".into(),
+        ));
+    }
+
     // Build update struct
     let update = MemoryUpdate {
         title: request.title,
@@ -612,6 +626,13 @@ async fn delete_memory(
 ) -> Result<Json<serde_json::Value>> {
     // Resolve project (to validate it exists and user has access)
     let project = db::get_project_by_id_or_slug(&state.db, &path.project_id).await?;
+
+    // Git-sourced projects do not allow agent memory writes
+    if project.is_remote() {
+        return Err(Error::Validation(
+            "Cannot delete memories on git-sourced projects. Memories are managed by the indexer.".into(),
+        ));
+    }
 
     // Delete memory from database
     db::delete_memory(&state.db, &path.memory_id.to_string()).await?;

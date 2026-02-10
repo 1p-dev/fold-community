@@ -375,6 +375,7 @@ fn handle_initialize(id: Option<Value>) -> JsonRpcResponse {
 /// - Admin only: github_project_create
 ///
 /// Permission checks on specific projects happen at execution time.
+/// Git-sourced projects block memory_add/update/delete at execution time.
 async fn handle_tools_list(
     _state: &AppState,
     auth: &crate::middleware::AuthContext,
@@ -639,6 +640,16 @@ async fn handle_tools_call(
                     );
                 }
             };
+
+            // Git-sourced projects do not allow agent memory writes
+            if write_tools.contains(&call_params.name.as_str()) && project.is_remote() {
+                return JsonRpcResponse::error(
+                    id,
+                    INVALID_PARAMS,
+                    "Cannot add, update, or delete memories on git-sourced projects. Memories are managed by the indexer.".into(),
+                    None,
+                );
+            }
 
             // Admin has access to everything
             if !auth.is_admin {
