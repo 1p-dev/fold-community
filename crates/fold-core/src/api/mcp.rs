@@ -40,6 +40,7 @@ use crate::{AppState, Error, Result};
 /// An active MCP session with a broadcast channel for SSE events.
 struct McpSession {
     created_at: Instant,
+    last_active: Instant,
     #[allow(dead_code)]
     tx: broadcast::Sender<String>,
 }
@@ -48,13 +49,13 @@ struct McpSession {
 static MCP_SESSIONS: Lazy<RwLock<HashMap<String, McpSession>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 
-/// Session expiry time (1 hour).
-const SESSION_TTL_SECS: u64 = 3600;
+/// Session idle timeout (4 hours). Sessions expire after this long without activity.
+const SESSION_IDLE_TIMEOUT_SECS: u64 = 4 * 3600;
 
 /// Cleanup interval (5 minutes).
 const CLEANUP_INTERVAL_SECS: u64 = 300;
 
-/// Start background task to clean up expired sessions.
+/// Start background task to clean up idle sessions.
 pub fn start_session_cleanup() {
     tokio::spawn(async {
         loop {
@@ -64,20 +65,40 @@ pub fn start_session_cleanup() {
             let now = Instant::now();
             let before = sessions.len();
 
-            sessions.retain(|_, session| {
-                now.duration_since(session.created_at) < Duration::from_secs(SESSION_TTL_SECS)
+            sessions.retain(|id, session| {
+                let idle = now.duration_since(session.last_active);
+                let keep = idle < Duration::from_secs(SESSION_IDLE_TIMEOUT_SECS);
+                if !keep {
+                    tracing::debug!(
+                        session_id = %id,
+                        idle_secs = idle.as_secs(),
+                        "Expiring idle MCP session"
+                    );
+                }
+                keep
             });
 
             let removed = before - sessions.len();
             if removed > 0 {
-                tracing::debug!(
+                tracing::info!(
                     removed,
                     remaining = sessions.len(),
-                    "Cleaned up MCP sessions"
+                    "Cleaned up idle MCP sessions"
                 );
             }
         }
     });
+}
+
+/// Touch a session to reset its idle timer. Returns false if the session does not exist.
+async fn touch_session(session_id: &str) -> bool {
+    let mut sessions = MCP_SESSIONS.write().await;
+    if let Some(session) = sessions.get_mut(session_id) {
+        session.last_active = Instant::now();
+        true
+    } else {
+        false
+    }
 }
 
 /// Build MCP routes.
@@ -229,20 +250,21 @@ async fn handle_mcp_sse(
                 .into_response()
         })?;
 
-    // Get session's broadcast receiver
-    let sessions = MCP_SESSIONS.read().await;
-    let session = sessions.get(session_id).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
-                "error": "Session not found"
-            })),
-        )
-            .into_response()
-    })?;
-
-    let rx = session.tx.subscribe();
-    drop(sessions); // Release the read lock
+    // Touch session to reset idle timer and get broadcast receiver
+    let rx = {
+        let mut sessions = MCP_SESSIONS.write().await;
+        let session = sessions.get_mut(session_id).ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({
+                    "error": "Session not found or expired"
+                })),
+            )
+                .into_response()
+        })?;
+        session.last_active = Instant::now();
+        session.tx.subscribe()
+    };
 
     // Convert broadcast receiver to SSE stream
     let stream = BroadcastStream::new(rx).filter_map(|result| async {
@@ -290,8 +312,10 @@ async fn handle_mcp_post(
             let session_id = uuid::Uuid::new_v4().to_string();
             let (tx, _) = broadcast::channel(100);
 
+            let now = Instant::now();
             let session = McpSession {
-                created_at: Instant::now(),
+                created_at: now,
+                last_active: now,
                 tx,
             };
 
@@ -314,18 +338,34 @@ async fn handle_mcp_post(
         }
         "notifications/initialized" | "initialized" => {
             // Acknowledge notification - no response body needed
+            // Touch session if present
+            if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+                touch_session(sid).await;
+            }
             StatusCode::ACCEPTED.into_response()
         }
+        "ping" => {
+            // MCP ping - respond with empty result to confirm liveness
+            // Touch session if present
+            if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+                touch_session(sid).await;
+            }
+            Json(JsonRpcResponse::success(request.id, serde_json::json!({}))).into_response()
+        }
         _ => {
-            // Validate session ID for all other methods (optional but recommended)
+            // Validate session ID and touch to reset idle timer
             let session_id = headers.get("mcp-session-id").and_then(|v| v.to_str().ok());
 
             if let Some(sid) = session_id {
-                if !MCP_SESSIONS.read().await.contains_key(sid) {
+                if !touch_session(sid).await {
                     return (
                         StatusCode::NOT_FOUND,
                         Json(serde_json::json!({
-                            "error": "Session not found or expired"
+                            "jsonrpc": "2.0",
+                            "error": {
+                                "code": -32000,
+                                "message": "Session not found or expired. Send a new initialize request to create a fresh session."
+                            }
                         })),
                     )
                         .into_response();
