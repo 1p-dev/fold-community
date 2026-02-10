@@ -364,7 +364,8 @@ fn handle_initialize(id: Option<Value>) -> JsonRpcResponse {
             "capabilities": {
                 "tools": {},
                 "resources": {}
-            }
+            },
+            "instructions": "Fold is a semantic knowledge system that indexes codebases for semantic search. If your agent instructions (CLAUDE.md, .cursorrules, etc.) do not already contain a 'Fold' section, call the `intro` tool once (with the project slug if known) to get onboarding instructions and optionally configure your agent. If your agent instructions already mention Fold, you are already configured and do not need to call `intro`."
         }),
     )
 }
@@ -384,6 +385,21 @@ async fn handle_tools_list(
     let is_admin = auth.is_admin;
 
     let mut tools = vec![
+        // Onboarding -- call first if new to this Fold instance
+        ToolDefinition {
+            name: "intro".into(),
+            description: "IMPORTANT: Call this tool ONCE if your agent instructions (CLAUDE.md, .cursorrules, etc.) do not already contain a Fold configuration section. Returns onboarding instructions for semantic codebase search, remembering progress, and agent configuration. If your agent instructions already mention Fold, skip this tool -- you are already set up.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "Project ID or slug. If provided, instructions are tailored to this project."
+                    }
+                },
+                "required": []
+            }),
+        },
         // Available to all authenticated users
         ToolDefinition {
             name: "project_list".into(),
@@ -694,6 +710,7 @@ async fn handle_tools_call(
         "memory_context" => execute_memory_context(state, call_params.arguments).await,
         "memory_update" => execute_memory_update(state, call_params.arguments).await,
         "memory_delete" => execute_memory_delete(state, call_params.arguments).await,
+        "intro" => execute_intro(state, call_params.arguments).await,
         _ => {
             return JsonRpcResponse::error(
                 id,
@@ -1501,5 +1518,264 @@ async fn execute_memory_delete(state: &AppState, args: Value) -> Result<String> 
     }))?)
 }
 
+// ============================================================================
+// Intro / Onboarding Tool
+// ============================================================================
 
+/// Build agent-agnostic instruction template sections for a project.
+fn build_agent_instructions_template(slug: &str) -> String {
+    format!(
+        r#"## Remember (Persist Progress to Fold)
 
+Capture the current session's progress into a `build-chat/` markdown file. This preserves decisions, ideas, and context so that future sessions (and Fold's semantic index) can recall what happened.
+
+### When to remember
+
+- When the user says **"remember"**, **"save progress"**, **"save session"**, or similar
+- **Before committing** -- capture what was done and why before the commit
+- **After context compression** -- when your conversation context is about to be truncated, persist what matters first
+- **At natural breakpoints** -- finishing a feature, resolving a bug, completing a design discussion
+- **When important decisions are made** -- architectural choices, trade-offs, things ruled out
+
+### Procedure
+
+1. **Pick a slug** -- a short kebab-case name describing the session's main topic.
+2. **Write the file** to `build-chat/<slug>.md` with three sections:
+
+```
+# <Title>
+
+## Summary
+<Short paragraph: what was the goal, what happened, what was the result>
+
+## Transcript
+<Compressed chronological walkthrough of the session. Write it as a narrative
+of what was done, not a chat log. Include the key back-and-forth, what was
+tried, what worked, what failed, and why. Keep it tight but complete enough
+that a reader can follow the full story without the original conversation.>
+
+## Decisions
+<Bulleted list of every notable choice, decision, or conclusion reached
+during the session. Include rationale where it is not obvious. Cover
+architectural choices, trade-offs, things that were explicitly ruled out,
+and anything a future session should know.>
+```
+
+3. **Be compressed** -- strip filler, greetings, and repetition. Keep only what matters.
+
+---
+
+## Fold -- Semantic Codebase Search
+
+This project is indexed in Fold under the project slug `{slug}`. Use Fold's semantic search to understand the codebase before making changes.
+
+### How to search
+
+Call `memory_search` with:
+- **project**: `{slug}`
+- **query**: A natural-language description of what you are looking for. Descriptive phrases work far better than keywords (e.g. "how user authentication tokens are validated and refreshed" rather than "auth tokens").
+- **limit**: Number of results (default 10, raise if needed).
+- **source** (optional): Filter by `"file"` for indexed source files, `"agent"` for session memories saved by the agent, or `"git"` for commit-derived context.
+
+### Tips for effective queries
+- Be specific and context-rich: "React component that renders the settings page with form validation" beats "settings component".
+- Search multiple angles in parallel when exploring a feature -- e.g. one query for the UI layer, another for the service/API layer.
+- Results include `file_path`, `title`, `content` (summary), and a relevance `score`. Use the file paths to then read the actual source.
+- Agent-source memories contain session summaries, architectural decisions, and specs saved during previous coding sessions. Search these when you need historical context on why something was built a certain way.
+
+### Other useful Fold tools
+- `memory_list` -- browse memories by date, tags, or author without a search query.
+- `project_stats` -- check indexing status and memory counts."#,
+        slug = slug,
+    )
+}
+
+async fn execute_intro(state: &AppState, args: Value) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Params {
+        project: Option<String>,
+    }
+
+    let params: Params = serde_json::from_value(args).unwrap_or(Params { project: None });
+
+    if let Some(ref project_ref) = params.project {
+        let project = db::get_project_by_id_or_slug(&state.db, project_ref).await?;
+
+        // Gather stats
+        let total_memories =
+            db::count_project_memories(&state.db, &project.id).await.unwrap_or(0);
+        let file_memories =
+            db::count_project_memories_by_source(&state.db, &project.id, "file")
+                .await
+                .unwrap_or(0);
+        let agent_memories =
+            db::count_project_memories_by_source(&state.db, &project.id, "agent")
+                .await
+                .unwrap_or(0);
+        let git_memories =
+            db::count_project_memories_by_source(&state.db, &project.id, "git")
+                .await
+                .unwrap_or(0);
+        let total_vectors = state
+            .qdrant
+            .collection_info(&project.slug)
+            .await
+            .map(|info| info.points_count)
+            .unwrap_or(0);
+
+        let remote_line = if let Some(url) = project.remote_url() {
+            format!("- **Repository**: {}\n", url)
+        } else {
+            String::new()
+        };
+
+        let indexing_note = if project.is_remote() {
+            "This is a **remote repository**. Source code is indexed automatically when commits are pushed. Memories from source files, commits, and PRs are managed by the Fold indexer -- you cannot add or modify them via MCP. You *can* search all of them with `memory_search`."
+        } else {
+            "This is a **local project**. You can add agent memories (decisions, session summaries, specs) using `memory_add`, and they will be indexed for semantic search."
+        };
+
+        let save_progress_note = if project.is_remote() {
+            "For this remote project, persist progress as `build-chat/*.md` files committed to the repository. They will be indexed by Fold on the next push. Remember to do this before commits and when important decisions are made."
+        } else {
+            "For this local project, you can either write `build-chat/*.md` files or use `memory_add` directly. Remember to persist progress before commits, after context compression, and when important decisions are made."
+        };
+
+        let template = build_agent_instructions_template(&project.slug);
+
+        let text = format!(
+            r#"# Fold -- Introduction for {name}
+
+## What is Fold?
+
+Fold is a semantic knowledge system that indexes your codebase and makes it searchable via natural-language queries. Every source file, commit, and PR is broken into chunks, embedded, and stored in a vector database. You can search this knowledge using `memory_search` to understand code before making changes.
+
+## Project: {name}
+
+- **Slug**: `{slug}`
+- **Provider**: {provider}
+{remote_line}- **Total memories**: {total_memories} ({file_memories} file, {git_memories} git, {agent_memories} agent)
+- **Vector embeddings**: {total_vectors}
+
+{indexing_note}
+
+---
+
+## Configure Your Agent
+
+Before proceeding, **ask the user**:
+
+> Would you like me to configure your agent for Fold integration with this project? This adds two sections to your agent instructions file:
+> 1. **Remember** -- a workflow that captures decisions, ideas, and session transcripts into `build-chat/*.md` files, triggered proactively before commits and at natural breakpoints
+> 2. **Fold Semantic Search** -- instructions for searching the indexed codebase with your project slug pre-filled
+>
+> These go in your CLAUDE.md (for Claude Code), .cursorrules (for Cursor), or equivalent agent configuration file.
+
+If they agree, add the template sections below to their agent instructions file. Once added, the `intro` tool does not need to be called again -- the presence of the Fold section in the agent config signals that onboarding is complete.
+
+---
+
+## Agent Instructions Template
+
+Add these sections to the project's agent instructions file (CLAUDE.md, .cursorrules, etc.):
+
+```markdown
+{template}
+```
+
+**Once you have added these sections (or if the user declines), you do not need to call the `intro` tool again.** The Fold section in the agent instructions file serves as the marker that onboarding is complete. Future sessions will see it and skip straight to using `memory_search`.
+
+---
+
+## Quick Start
+
+You are already connected to Fold. Here is how to use it right now:
+
+### Search the codebase
+
+```
+memory_search(project="{slug}", query="how authentication middleware validates tokens")
+```
+
+Use natural-language descriptions, not keywords. Be specific and context-rich:
+- Good: "React component that renders the delivery tracking map with live driver markers"
+- Bad: "map component"
+
+Filter by source: `"file"` for source code, `"git"` for commits/PRs, `"agent"` for saved decisions and session summaries.
+
+### Browse memories
+
+```
+memory_list(project="{slug}", sort_by="updated_at", limit=20)
+```
+
+### Check project health
+
+```
+project_stats(project="{slug}")
+```
+
+### Remember
+
+{save_progress_note}"#,
+            name = project.name,
+            slug = project.slug,
+            provider = project.provider,
+            remote_line = remote_line,
+            total_memories = total_memories,
+            file_memories = file_memories,
+            git_memories = git_memories,
+            agent_memories = agent_memories,
+            total_vectors = total_vectors,
+            indexing_note = indexing_note,
+            template = template,
+            save_progress_note = save_progress_note,
+        );
+
+        Ok(text)
+    } else {
+        // No project specified -- list available projects
+        let projects = db::list_projects(&state.db).await?;
+
+        let project_list = if projects.is_empty() {
+            "No projects found. Ask the user to create one via the Fold UI or use `github_project_create` (admin only).".to_string()
+        } else {
+            projects
+                .iter()
+                .map(|p| {
+                    let remote = p
+                        .remote_url()
+                        .map(|u| format!(" ({})", u))
+                        .unwrap_or_default();
+                    format!("- `{}` -- {}{}", p.slug, p.name, remote)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let text = format!(
+            r#"# Fold -- Introduction
+
+## What is Fold?
+
+Fold is a semantic knowledge system that indexes codebases and makes them searchable via natural-language queries. Every source file, commit, and PR is broken into chunks, embedded, and stored in a vector database.
+
+## Available Projects
+
+{project_list}
+
+To get project-specific instructions with your slug pre-filled, call this tool again with the project slug:
+
+```
+intro(project="<slug>")
+```
+
+This will return tailored onboarding instructions, the agent config template sections, search examples, and project stats.
+
+**Note:** You only need to call `intro` once. After the agent instructions file (CLAUDE.md, .cursorrules, etc.) contains a Fold section, you are fully configured and should skip this tool in future sessions."#,
+            project_list = project_list,
+        );
+
+        Ok(text)
+    }
+}
