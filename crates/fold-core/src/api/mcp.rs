@@ -1523,12 +1523,24 @@ async fn execute_memory_delete(state: &AppState, args: Value) -> Result<String> 
 // ============================================================================
 
 /// Build agent-agnostic instruction template sections for a project.
-fn build_agent_instructions_template(slug: &str) -> String {
+fn build_agent_instructions_template(slug: &str, is_remote: bool) -> String {
+    let memory_api_warning = if is_remote {
+        "\n\n**IMPORTANT: This is a git-indexed Fold project. Do NOT call `memory_add`, `memory_update`, or `memory_delete` -- these MCP tools only work for local projects and will fail with a session error. Instead, write `build-chat/*.md` files and commit them. Fold indexes them automatically on push.**"
+    } else {
+        ""
+    };
+
+    let build_chat_note = if is_remote {
+        "\n\n### Build-chat directory\n\nWrite session files to `build-chat/` at the repository root. This directory is tracked in the git repository and indexed by Fold automatically on push. If your workspace has multiple repos or subdirectories, adjust the path to point to the correct repo root."
+    } else {
+        ""
+    };
+
     format!(
         r#"## Remember (Persist Progress to Fold)
-
+{memory_api_warning}
 Capture the current session's progress into a `build-chat/` markdown file. This preserves decisions, ideas, and context so that future sessions (and Fold's semantic index) can recall what happened.
-
+{build_chat_note}
 ### When to remember
 
 - When the user says **"remember"**, **"save progress"**, **"save session"**, or similar
@@ -1587,6 +1599,8 @@ Call `memory_search` with:
 - `memory_list` -- browse memories by date, tags, or author without a search query.
 - `project_stats` -- check indexing status and memory counts."#,
         slug = slug,
+        memory_api_warning = memory_api_warning,
+        build_chat_note = build_chat_note,
     )
 }
 
@@ -1641,7 +1655,7 @@ async fn execute_intro(state: &AppState, args: Value) -> Result<String> {
             "For this local project, you can either write `build-chat/*.md` files or use `memory_add` directly. Remember to persist progress before commits, after context compression, and when important decisions are made."
         };
 
-        let template = build_agent_instructions_template(&project.slug);
+        let template = build_agent_instructions_template(&project.slug, project.is_remote());
 
         let text = format!(
             r#"# Fold -- Introduction for {name}
