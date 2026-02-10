@@ -617,9 +617,28 @@ impl IndexerService {
             let hashes = self.file_hashes.read().await;
             if let Some(project_hashes) = hashes.get(&project.slug) {
                 if project_hashes.get(&rel_path) == Some(&content_hash_value) {
-                    debug!(file = %rel_path, "Skipping unchanged file");
+                    debug!(file = %rel_path, "Skipping unchanged file (cache hit)");
                     return Ok(false);
                 }
+            }
+        }
+
+        // Check if memory already exists in database with the same content hash.
+        // This survives server restarts (unlike the in-memory cache above).
+        if let Ok(Some(existing_hash)) = self
+            .memory_service
+            .get_content_hash(&project.id, &memory_id)
+            .await
+        {
+            if existing_hash == content_hash_value {
+                debug!(file = %rel_path, "Skipping unchanged file (db hit)");
+                // Populate the in-memory cache so subsequent checks are faster
+                let mut hashes = self.file_hashes.write().await;
+                let project_hashes = hashes
+                    .entry(project.slug.clone())
+                    .or_insert_with(HashMap::new);
+                project_hashes.insert(rel_path, content_hash_value);
+                return Ok(false);
             }
         }
 

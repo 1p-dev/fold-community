@@ -963,6 +963,7 @@ impl JobWorker {
         file_path: &str,
     ) -> Result<()> {
         use crate::services::IndexerService;
+        use sha2::{Digest, Sha256};
 
         // Skip non-code files
         let lang = IndexerService::detect_language(file_path);
@@ -988,11 +989,30 @@ impl JobWorker {
             return Ok(());
         }
 
-        // Create memory for the file
-        let title = file_path.split('/').last().unwrap_or(file_path).to_string();
-
         // Generate stable memory ID from path
         let memory_id = IndexerService::path_hash(&project.slug, file_path);
+
+        // Check if memory already exists with the same content hash (skip unchanged files)
+        let content_hash = {
+            let mut hasher = Sha256::new();
+            hasher.update(content.as_bytes());
+            hex::encode(hasher.finalize())
+        };
+
+        if let Ok(Some(existing_hash)) = self
+            .inner
+            .memory
+            .get_content_hash(&project.id, &memory_id)
+            .await
+        {
+            if existing_hash == content_hash {
+                debug!(file = %file_path, "Skipping unchanged file (db hit)");
+                return Ok(());
+            }
+        }
+
+        // Create memory for the file
+        let title = file_path.split('/').last().unwrap_or(file_path).to_string();
 
         self.inner
             .memory

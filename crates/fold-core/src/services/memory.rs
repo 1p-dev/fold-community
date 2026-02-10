@@ -905,6 +905,26 @@ Return JSON:
         Ok(Some(memory))
     }
 
+    /// Get the content hash for a memory by ID, without updating access tracking.
+    ///
+    /// Returns None if the memory doesn't exist or has no content hash.
+    /// This is a lightweight check used by the indexer to skip unchanged files.
+    pub async fn get_content_hash(
+        &self,
+        project_id: &str,
+        memory_id: &str,
+    ) -> Result<Option<String>> {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT content_hash FROM memories WHERE id = ? AND project_id = ?",
+        )
+        .bind(memory_id)
+        .bind(project_id)
+        .fetch_optional(&self.db)
+        .await?;
+
+        Ok(row.and_then(|(hash,)| hash))
+    }
+
     /// Get a memory without updating access tracking (for internal use).
     async fn get_without_tracking(
         &self,
