@@ -404,26 +404,54 @@ async fn process_github_push(
         return Ok(None);
     }
 
-    // Collect changed files
+    // Collect changed files, filtering out bot commits and .fold/ paths
     let mut changed_files: Vec<String> = Vec::new();
     if let Some(commits) = &payload.commits {
         for commit in commits {
+            // Skip commits from fold-meta-bot to prevent feedback loops
+            if commit.author.name == "fold-meta-bot"
+                || commit.author.email == "fold-meta-bot@noreply.fold.dev"
+            {
+                tracing::debug!(
+                    commit_id = %commit.id,
+                    author = %commit.author.name,
+                    "Skipping fold-meta-bot commit"
+                );
+                continue;
+            }
+
             if let Some(added) = &commit.added {
-                changed_files.extend(added.clone());
+                changed_files.extend(added.iter().filter(|f| !f.starts_with(".fold/")).cloned());
             }
             if let Some(modified) = &commit.modified {
-                changed_files.extend(modified.clone());
+                changed_files.extend(modified.iter().filter(|f| !f.starts_with(".fold/")).cloned());
             }
         }
     }
 
-    // Create indexing job in database
+    // Deduplicate file paths (same file may appear in multiple commits)
+    changed_files.sort();
+    changed_files.dedup();
+
+    if changed_files.is_empty() {
+        tracing::debug!(
+            project_id = %project_id,
+            "No indexable files in push (all filtered)"
+        );
+        return Ok(None);
+    }
+
+    // Create indexing job with files in the payload
     let job_id = crate::models::new_id();
+    let payload_json = serde_json::json!({
+        "files": changed_files,
+    });
     let job = db::create_job(
         &state.db,
         db::CreateJob::new(job_id.clone(), db::JobType::IndexRepo)
             .with_project(project.id.clone())
-            .with_total_items(changed_files.len() as i32),
+            .with_total_items(changed_files.len() as i32)
+            .with_payload(payload_json),
     )
     .await?;
 
@@ -677,26 +705,54 @@ async fn process_gitlab_push(
         return Ok(None);
     }
 
-    // Collect changed files
+    // Collect changed files, filtering out bot commits and .fold/ paths
     let mut changed_files: Vec<String> = Vec::new();
     if let Some(commits) = &payload.commits {
         for commit in commits {
+            // Skip commits from fold-meta-bot to prevent feedback loops
+            if commit.author.name == "fold-meta-bot"
+                || commit.author.email == "fold-meta-bot@noreply.fold.dev"
+            {
+                tracing::debug!(
+                    commit_id = %commit.id,
+                    author = %commit.author.name,
+                    "Skipping fold-meta-bot commit"
+                );
+                continue;
+            }
+
             if let Some(added) = &commit.added {
-                changed_files.extend(added.clone());
+                changed_files.extend(added.iter().filter(|f| !f.starts_with(".fold/")).cloned());
             }
             if let Some(modified) = &commit.modified {
-                changed_files.extend(modified.clone());
+                changed_files.extend(modified.iter().filter(|f| !f.starts_with(".fold/")).cloned());
             }
         }
     }
 
-    // Create indexing job in database
+    // Deduplicate file paths
+    changed_files.sort();
+    changed_files.dedup();
+
+    if changed_files.is_empty() {
+        tracing::debug!(
+            project_id = %project_id,
+            "No indexable files in push (all filtered)"
+        );
+        return Ok(None);
+    }
+
+    // Create indexing job with files in the payload
     let job_id = crate::models::new_id();
+    let payload_json = serde_json::json!({
+        "files": changed_files,
+    });
     let job = db::create_job(
         &state.db,
         db::CreateJob::new(job_id.clone(), db::JobType::IndexRepo)
             .with_project(project.id.clone())
-            .with_total_items(changed_files.len() as i32),
+            .with_total_items(changed_files.len() as i32)
+            .with_payload(payload_json),
     )
     .await?;
 

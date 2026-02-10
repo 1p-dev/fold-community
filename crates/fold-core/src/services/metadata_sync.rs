@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
 use git2::{Cred, PushOptions, RemoteCallbacks, Repository as Git2Repo, Signature};
 use tracing::{debug, info};
 
@@ -383,10 +382,7 @@ impl MetadataSyncService {
 
         // Metadata footer
         md.push_str("---\n\n");
-        md.push_str(&format!(
-            "*Last indexed: {} by [Fold](https://fold.dev)*\n",
-            Utc::now().format("%Y-%m-%dT%H:%M:%SZ")
-        ));
+        md.push_str("*Indexed by [Fold](https://fold.dev)*\n");
 
         md
     }
@@ -410,11 +406,7 @@ impl MetadataSyncService {
 
         md.push_str("## Statistics\n\n");
         md.push_str(&format!("- **Files indexed**: {}\n", file_count));
-        md.push_str(&format!("- **Total memories**: {}\n", memories.len()));
-        md.push_str(&format!(
-            "- **Last sync**: {}\n\n",
-            Utc::now().format("%Y-%m-%dT%H:%M:%SZ")
-        ));
+        md.push_str(&format!("- **Total memories**: {}\n\n", memories.len()));
 
         // Structure
         md.push_str("## Structure\n\n");

@@ -595,6 +595,11 @@ impl IndexerService {
                 continue;
             }
 
+            // Always skip the .fold/ metadata directory to prevent feedback loops
+            if rel_path == ".fold" || rel_path.starts_with(".fold/") {
+                continue;
+            }
+
             if path.is_dir() {
                 Box::pin(self.walk_dir(root, &path, include, exclude, files)).await?;
             } else if path.is_file() && Self::matches_patterns(&rel_path, include) {

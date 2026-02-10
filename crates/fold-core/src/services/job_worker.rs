@@ -388,24 +388,42 @@ impl JobWorker {
             .await
             .map_err(|e| Error::Internal(format!("Failed to fetch commits: {}", e)))?;
 
-        let new_commit_count = commits.len();
+        let total_commit_count = commits.len();
 
         // Update last_sync time regardless of whether we found commits
         db::update_project_sync(&self.inner.db, &project.id, None, None).await?;
 
-        if new_commit_count == 0 {
+        if total_commit_count == 0 {
             return Ok(0);
         }
 
-        // Update last_commit_sha to the newest commit
+        // Always advance last_commit_sha to the newest commit (even if all are from bot)
         if let Some(newest) = commits.first() {
             db::update_project_sync(&self.inner.db, &project.id, Some(&newest.sha), None).await?;
         }
 
-        // Create a sync job to process the commits
+        // Filter out fold-meta-bot commits to prevent feedback loops
+        let user_commits: Vec<_> = commits
+            .iter()
+            .filter(|c| {
+                c.commit.author.name != "fold-meta-bot"
+                    && c.commit.author.email != "fold-meta-bot@noreply.fold.dev"
+            })
+            .collect();
+
+        if user_commits.is_empty() {
+            debug!(
+                project = %project.full_name(),
+                total = total_commit_count,
+                "All new commits are from fold-meta-bot, skipping sync"
+            );
+            return Ok(0);
+        }
+
+        // Create a sync job to process only user commits
         let job_id = crate::models::new_id();
         let payload = serde_json::json!({
-            "commits": commits.iter().map(|c| &c.sha).collect::<Vec<_>>(),
+            "commits": user_commits.iter().map(|c| &c.sha).collect::<Vec<_>>(),
         });
 
         db::create_job(
@@ -416,7 +434,7 @@ impl JobWorker {
         )
         .await?;
 
-        Ok(new_commit_count)
+        Ok(user_commits.len())
     }
 
     /// Atomically claim a job and process it.
@@ -975,6 +993,11 @@ impl JobWorker {
     ) -> Result<()> {
         use crate::services::IndexerService;
         use sha2::{Digest, Sha256};
+
+        // Skip .fold/ metadata files to prevent feedback loops
+        if file_path.starts_with(".fold/") || file_path.starts_with(".fold\\") {
+            return Ok(());
+        }
 
         // Skip non-code files
         let lang = IndexerService::detect_language(file_path);
