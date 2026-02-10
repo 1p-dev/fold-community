@@ -8,11 +8,16 @@ Fold captures, organises, and retrieves project knowledge across your codebase. 
 
 ---
 
-## See It In Action
+## My use cases
 
-### From question to complete answer in seconds
+I use Fold to give my [OpenClaw](https://github.com/1p-dev/openclaw) assistant full memory of all my work and knowledge base. I pair it with Claude Code to increase the speed and accuracy with which my agent understands context. I moved from Augment a while back — Fold is what replaced it.
 
-A developer asks: *"If I need to create a new LLM provider, what has to be done?"*
+---
+
+## Complete context in <10s
+
+Claude Code Q:
+*"If I need to create a new LLM provider, what has to be done?"*
 
 Without Fold, this means manually reading through multiple crates, tracing call paths, and piecing together the full picture — easily 30+ minutes of exploration and thousands of tokens spent on file reads.
 
