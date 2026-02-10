@@ -1001,11 +1001,29 @@ async fn execute_github_project_create(
     // Generate project ID
     let project_id = crate::models::new_id();
 
-    // For GitHub projects, we need a local path where the repo will be cloned
+    // For GitHub projects, we need a local path where the repo will be cloned.
+    // Always resolve to an absolute path so it doesn't break when the server's
+    // working directory changes (see #12).
     let root_path = params.local_path.unwrap_or_else(|| {
-        // Default to a temp directory based on slug
-        format!("./repos/{}", slug)
+        let config = crate::config();
+        let base = std::path::Path::new(&config.storage.repos_path);
+        let abs_base = if base.is_absolute() {
+            base.to_path_buf()
+        } else {
+            std::env::current_dir().unwrap_or_default().join(base)
+        };
+        format!("{}/{}/{}-{}", abs_base.display(), slug, owner, repo_name)
     });
+
+    // Ensure root_path directory exists so the health check won't report
+    // "root path does not exist" before the first clone (see #11).
+    if let Err(e) = tokio::fs::create_dir_all(&root_path).await {
+        tracing::warn!(
+            error = %e,
+            path = %root_path,
+            "Failed to create project root directory"
+        );
+    }
 
     // Create project with repository info merged in
     let project = db::create_project(
