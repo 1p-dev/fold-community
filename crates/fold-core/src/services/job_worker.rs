@@ -420,21 +420,11 @@ impl JobWorker {
             return Ok(0);
         }
 
-        // Create a metadata sync job for user commits
-        let job_id = crate::models::new_id();
-        let payload = serde_json::json!({
-            "commits": user_commits.iter().map(|c| &c.sha).collect::<Vec<_>>(),
-        });
+        // NOTE: No SyncMetadata job here. The poller only runs for remote
+        // projects (github/gitlab), and metadata sync would push .fold/ files
+        // back to the source repo -- which we never want for remote projects.
 
-        db::create_job(
-            &self.inner.db,
-            db::CreateJob::new(job_id, db::JobType::SyncMetadata)
-                .with_project(project.id.clone())
-                .with_payload(payload),
-        )
-        .await?;
-
-        // Also create a commit memory sync job so new commits get indexed as memories
+        // Create a commit memory sync job so new commits get indexed as memories
         let commit_job_id = crate::models::new_id();
         let commit_payload = serde_json::json!({
             "limit": user_commits.len(),
@@ -1187,6 +1177,11 @@ impl JobWorker {
         indexed_project.id = project.id.clone();
         indexed_project.slug = project.slug.clone();
         indexed_project.root_path = Some(local_path.to_string());
+        // Disable auto-commit for remote projects to prevent pushing fold/
+        // changes back to source repos (GitHub/GitLab).
+        if project.is_remote() {
+            indexed_project.auto_commit_enabled = Some(false);
+        }
 
         self.log_job(job_id, LogLevel::Info, "Scanning files and generating embeddings...")
             .await?;
@@ -1473,6 +1468,23 @@ impl JobWorker {
 
         // Get project (project IS the repository now)
         let project = db::get_project(&self.inner.db, project_id).await?;
+
+        // Never sync metadata back to remote repositories. Metadata sync writes
+        // .fold/ files and pushes them, which is only appropriate for local projects.
+        if project.is_remote() {
+            info!(
+                job_id,
+                project = %project.full_name(),
+                "Skipping metadata sync for remote project"
+            );
+            self.log_job(
+                job_id,
+                LogLevel::Info,
+                &format!("Skipped metadata sync for remote project {}", project.full_name()),
+            )
+            .await?;
+            return Ok(());
+        }
 
         info!(
             job_id,

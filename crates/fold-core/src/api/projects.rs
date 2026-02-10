@@ -610,6 +610,17 @@ async fn create_project(
 
     let project = crate::db::create_project(&state.db, input).await?;
 
+    // Ensure root_path directory exists. For remote projects the clone hasn't
+    // happened yet, but creating the directory now means the health check won't
+    // report "root path does not exist" and the path is always valid on disk.
+    if let Err(e) = tokio::fs::create_dir_all(&project.root_path).await {
+        warn!(
+            error = %e,
+            path = %project.root_path,
+            "Failed to create project root directory"
+        );
+    }
+
     // Add the creating user as a member with write access
     let _ = crate::db::add_project_member(
         &state.db,
@@ -1141,7 +1152,17 @@ async fn get_project_status(
     let accessible = std::path::Path::new(&project.root_path).exists();
 
     if !accessible {
-        issues.push("Project root path does not exist".to_string());
+        if project.is_remote() {
+            issues.push(format!(
+                "Local clone does not exist yet at {} (will be created on first index)",
+                project.root_path
+            ));
+        } else {
+            issues.push(format!(
+                "Project root path does not exist: {}",
+                project.root_path
+            ));
+        }
     }
     if !collection_exists {
         issues.push("Vector collection not found in Qdrant".to_string());

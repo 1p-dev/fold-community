@@ -1049,37 +1049,59 @@ async fn sync_repository(
         .await?;
     }
 
-    // Create a sync job to process the commits
-    let job_id = crate::models::new_id();
-    let payload = serde_json::json!({
-        "commits": commits.iter().map(|c| &c.sha).collect::<Vec<_>>(),
-    });
+    // Only create metadata sync job for local projects. For remote projects
+    // (github/gitlab), metadata sync would push .fold/ files back to the
+    // source repo, which we never want.
+    let project = db::get_project(&state.db, &repo.project_id).await?;
 
-    let job = db::create_job(
-        &state.db,
-        db::CreateJob::new(job_id.clone(), db::JobType::SyncMetadata)
-            .with_project(repo.project_id)
-            .with_repository(repo_id)
-            .with_payload(payload),
-    )
-    .await?;
+    if project.is_local() {
+        let job_id = crate::models::new_id();
+        let payload = serde_json::json!({
+            "commits": commits.iter().map(|c| &c.sha).collect::<Vec<_>>(),
+        });
 
-    info!(
-        repo = %full_name,
-        new_commits = new_commit_count,
-        job_id = %job.id,
-        "Sync found new commits"
-    );
+        let job = db::create_job(
+            &state.db,
+            db::CreateJob::new(job_id.clone(), db::JobType::SyncMetadata)
+                .with_project(repo.project_id)
+                .with_repository(repo_id)
+                .with_payload(payload),
+        )
+        .await?;
 
-    Ok(Json(SyncResponse {
-        repository_id: path.repo_id,
-        new_commits: new_commit_count,
-        job_id: Some(Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4())),
-        message: format!(
-            "Found {} new commits in {}, queued for indexing",
-            new_commit_count, full_name
-        ),
-    }))
+        info!(
+            repo = %full_name,
+            new_commits = new_commit_count,
+            job_id = %job.id,
+            "Sync found new commits, queued metadata sync"
+        );
+
+        Ok(Json(SyncResponse {
+            repository_id: path.repo_id,
+            new_commits: new_commit_count,
+            job_id: Some(Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4())),
+            message: format!(
+                "Found {} new commits in {}, queued for indexing",
+                new_commit_count, full_name
+            ),
+        }))
+    } else {
+        info!(
+            repo = %full_name,
+            new_commits = new_commit_count,
+            "Sync found new commits (metadata sync skipped for remote project)"
+        );
+
+        Ok(Json(SyncResponse {
+            repository_id: path.repo_id,
+            new_commits: new_commit_count,
+            job_id: None,
+            message: format!(
+                "Found {} new commits in {} (metadata sync skipped for remote project)",
+                new_commit_count, full_name
+            ),
+        }))
+    }
 }
 
 /// Sync memories from the fold/ directory.
