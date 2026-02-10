@@ -141,12 +141,12 @@ impl LinkerService {
         let mut links_created = 0;
         debug!(
             suggestions_count = filtered_suggestions.len(),
-            threshold = 0.55,
+            threshold = 0.70,
             "Creating links for suggestions above threshold"
         );
 
         for suggestion in &filtered_suggestions {
-            if suggestion.confidence >= 0.55 {
+            if suggestion.confidence >= 0.70 {
                 debug!(
                     source = %suggestion.source_id,
                     target = %suggestion.target_id,
@@ -233,7 +233,7 @@ impl LinkerService {
         // Use chunk-aware search for more precise linking
         let search_results = self
             .memory
-            .search_with_chunks(project_id, project_slug, &search_text, None, 15)
+            .search_with_chunks(project_id, project_slug, &search_text, None, 10)
             .await?;
 
         debug!(
@@ -366,7 +366,7 @@ impl LinkerService {
                         source_id: memory.id.clone(),
                         target_id: sibling.id.clone(),
                         link_type: LinkType::Related.as_str().to_string(),
-                        confidence: 0.6,
+                        confidence: 0.65,
                         reason: format!("Same directory: {}", parent_dir),
                         source: "path".to_string(),
                     });
@@ -427,7 +427,7 @@ impl LinkerService {
         // Get candidate memories
         let candidates = self
             .memory
-            .search(project_id, project_slug, &memory.to_search_text(), 15)
+            .search(project_id, project_slug, &memory.to_search_text(), 10)
             .await?;
 
         let candidate_memories: Vec<Memory> = candidates
