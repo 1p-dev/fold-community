@@ -566,12 +566,20 @@ async fn create_project(
         ));
     }
 
-    // Resolve root_path: use provided value, or auto-generate for remote providers
+    // Resolve root_path: use provided value, or auto-generate for remote providers.
+    // Always resolve to an absolute path so it doesn't break when the server's
+    // working directory changes (fixes #12).
     let root_path = request.root_path.unwrap_or_else(|| {
         let config = crate::config();
         let owner = request.remote_owner.as_deref().unwrap_or("unknown");
         let repo = request.remote_repo.as_deref().unwrap_or("unknown");
-        format!("{}/{}/{}-{}", config.storage.repos_path, request.slug, owner, repo)
+        let base = std::path::Path::new(&config.storage.repos_path);
+        let abs_base = if base.is_absolute() {
+            base.to_path_buf()
+        } else {
+            std::env::current_dir().unwrap_or_default().join(base)
+        };
+        format!("{}/{}/{}-{}", abs_base.display(), request.slug, owner, repo)
     });
 
     // Resolve access token: manual PAT > connected account (with refresh) > none
