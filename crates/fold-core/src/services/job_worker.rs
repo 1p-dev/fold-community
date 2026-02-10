@@ -116,6 +116,18 @@ impl JobWorker {
         // Set running flag
         *worker.inner.running.write().await = true;
 
+        // Reset any jobs left in 'running' state from a previous server instance.
+        // These are orphaned — the worker that claimed them no longer exists.
+        match db::reset_running_jobs(&self.inner.db).await {
+            Ok(count) if count > 0 => {
+                warn!(count, "Reset orphaned running jobs to pending after restart");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                error!(error = %e, "Failed to reset orphaned running jobs");
+            }
+        }
+
         // Check initial provider status
         let initial_available = self.check_providers_available().await;
         *self.inner.providers_available.write().await = initial_available;

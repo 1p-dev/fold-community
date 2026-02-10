@@ -579,6 +579,29 @@ pub async fn retry_job(pool: &DbPool, job_id: &str, error: &str) -> Result<Optio
     Ok(job)
 }
 
+/// Reset all running jobs back to pending on server startup.
+///
+/// When the server restarts, any jobs left in 'running' status are orphaned
+/// because the worker that claimed them no longer exists. This must be called
+/// before the job worker starts polling to prevent jobs getting stuck as
+/// 'running' indefinitely.
+pub async fn reset_running_jobs(pool: &DbPool) -> Result<u64> {
+    let result = sqlx::query(
+        r#"
+        UPDATE jobs SET
+            status = 'pending',
+            locked_at = NULL,
+            locked_by = NULL,
+            last_error = 'Server restarted - job reset to pending'
+        WHERE status = 'running'
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    Ok(result.rows_affected())
+}
+
 /// Recover stale jobs that have been locked too long.
 /// Returns number of jobs recovered.
 pub async fn recover_stale_jobs(pool: &DbPool, timeout_secs: Option<i64>) -> Result<u64> {
