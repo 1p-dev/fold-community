@@ -895,6 +895,40 @@ impl JobWorker {
             })
             .unwrap_or_default();
 
+        // Get files to delete from payload (removed in the push)
+        let removed: Vec<String> = payload
+            .get("removed")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Delete memories for removed files first
+        let mut deleted = 0i32;
+        for file_path in &removed {
+            let memory_id = IndexerService::path_hash(&project.slug, file_path);
+            match self
+                .inner
+                .memory
+                .delete(&project.id, &project.slug, &memory_id)
+                .await
+            {
+                Ok(()) => {
+                    deleted += 1;
+                    info!(job_id, file = %file_path, memory_id = %memory_id, "Deleted memory for removed file");
+                }
+                Err(Error::NotFound(_)) => {
+                    debug!(job_id, file = %file_path, memory_id = %memory_id, "No memory found for removed file (may not have been indexed)");
+                }
+                Err(e) => {
+                    warn!(job_id, file = %file_path, memory_id = %memory_id, error = %e, "Failed to delete memory for removed file");
+                }
+            }
+        }
+
         let total = files.len();
         let mut indexed = 0i32;
         let mut failed = 0i32;
@@ -950,7 +984,10 @@ impl JobWorker {
         self.log_job(
             job_id,
             LogLevel::Info,
-            &format!("Indexed {} files from {}", total, project.full_name()),
+            &format!(
+                "Indexed {} files, deleted {} memories from {}",
+                total, deleted, project.full_name()
+            ),
         )
         .await?;
 

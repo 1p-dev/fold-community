@@ -404,8 +404,9 @@ async fn process_github_push(
         return Ok(None);
     }
 
-    // Collect changed files, filtering out bot commits and .fold/ paths
+    // Collect changed and removed files, filtering out bot commits and .fold/ paths
     let mut changed_files: Vec<String> = Vec::new();
+    let mut removed_files: Vec<String> = Vec::new();
     if let Some(commits) = &payload.commits {
         for commit in commits {
             // Skip commits from fold-meta-bot to prevent feedback loops
@@ -426,14 +427,22 @@ async fn process_github_push(
             if let Some(modified) = &commit.modified {
                 changed_files.extend(modified.iter().filter(|f| !f.starts_with(".fold/")).cloned());
             }
+            if let Some(removed) = &commit.removed {
+                removed_files.extend(removed.iter().filter(|f| !f.starts_with(".fold/")).cloned());
+            }
         }
     }
 
     // Deduplicate file paths (same file may appear in multiple commits)
     changed_files.sort();
     changed_files.dedup();
+    removed_files.sort();
+    removed_files.dedup();
 
-    if changed_files.is_empty() {
+    // Don't include files in removed if they were re-added/modified in the same push
+    removed_files.retain(|f| !changed_files.contains(f));
+
+    if changed_files.is_empty() && removed_files.is_empty() {
         tracing::debug!(
             project_id = %project_id,
             "No indexable files in push (all filtered)"
@@ -442,15 +451,17 @@ async fn process_github_push(
     }
 
     // Create indexing job with files in the payload
+    let total_items = changed_files.len() + removed_files.len();
     let job_id = crate::models::new_id();
     let payload_json = serde_json::json!({
         "files": changed_files,
+        "removed": removed_files,
     });
     let job = db::create_job(
         &state.db,
         db::CreateJob::new(job_id.clone(), db::JobType::IndexRepo)
             .with_project(project.id.clone())
-            .with_total_items(changed_files.len() as i32)
+            .with_total_items(total_items as i32)
             .with_payload(payload_json),
     )
     .await?;
@@ -458,6 +469,7 @@ async fn process_github_push(
     tracing::info!(
         job_id = %job.id,
         files = changed_files.len(),
+        removed = removed_files.len(),
         "Created indexing job"
     );
 
@@ -705,8 +717,9 @@ async fn process_gitlab_push(
         return Ok(None);
     }
 
-    // Collect changed files, filtering out bot commits and .fold/ paths
+    // Collect changed and removed files, filtering out bot commits and .fold/ paths
     let mut changed_files: Vec<String> = Vec::new();
+    let mut removed_files: Vec<String> = Vec::new();
     if let Some(commits) = &payload.commits {
         for commit in commits {
             // Skip commits from fold-meta-bot to prevent feedback loops
@@ -727,14 +740,22 @@ async fn process_gitlab_push(
             if let Some(modified) = &commit.modified {
                 changed_files.extend(modified.iter().filter(|f| !f.starts_with(".fold/")).cloned());
             }
+            if let Some(removed) = &commit.removed {
+                removed_files.extend(removed.iter().filter(|f| !f.starts_with(".fold/")).cloned());
+            }
         }
     }
 
     // Deduplicate file paths
     changed_files.sort();
     changed_files.dedup();
+    removed_files.sort();
+    removed_files.dedup();
 
-    if changed_files.is_empty() {
+    // Don't include files in removed if they were re-added/modified in the same push
+    removed_files.retain(|f| !changed_files.contains(f));
+
+    if changed_files.is_empty() && removed_files.is_empty() {
         tracing::debug!(
             project_id = %project_id,
             "No indexable files in push (all filtered)"
@@ -743,15 +764,17 @@ async fn process_gitlab_push(
     }
 
     // Create indexing job with files in the payload
+    let total_items = changed_files.len() + removed_files.len();
     let job_id = crate::models::new_id();
     let payload_json = serde_json::json!({
         "files": changed_files,
+        "removed": removed_files,
     });
     let job = db::create_job(
         &state.db,
         db::CreateJob::new(job_id.clone(), db::JobType::IndexRepo)
             .with_project(project.id.clone())
-            .with_total_items(changed_files.len() as i32)
+            .with_total_items(total_items as i32)
             .with_payload(payload_json),
     )
     .await?;
