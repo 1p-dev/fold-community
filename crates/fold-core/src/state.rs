@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::db::DbPool;
 use crate::services::{
     AuthService, ContentResolverService, EmbeddingService, EventBroadcaster, FoldStorageService,
-    GitHubService, GitLabService, GitLocalService, GitService, GitSyncService, GraphService,
+    GitHubService, GitLabService, GitLocalService, GitService, GraphService,
     IndexerService, LinkerService, LlmService, MemoryService, MetaStorageService, ProjectService,
     ProviderRegistry, QdrantService,
 };
@@ -37,8 +37,6 @@ pub struct AppState {
     pub project: ProjectService,
     /// Codebase indexer service.
     pub indexer: IndexerService,
-    /// Git sync service for webhooks.
-    pub git_sync: GitSyncService,
     /// Knowledge graph service.
     pub graph: GraphService,
     /// Auto-linking service.
@@ -115,15 +113,6 @@ impl AppState {
         let indexer =
             IndexerService::with_git_service(memory.clone(), llm.clone(), git_service.clone());
 
-        let git_sync = GitSyncService::new(
-            db.clone(),
-            github.clone(),
-            gitlab.clone(),
-            memory.clone(),
-            llm.clone(),
-            indexer.clone(),
-        );
-
         let graph = GraphService::new(db.clone());
 
         let linker = Arc::new(LinkerService::new(
@@ -160,7 +149,6 @@ impl AppState {
             memory,
             project,
             indexer,
-            git_sync,
             graph,
             linker,
             auth,
@@ -228,15 +216,6 @@ impl AppState {
         let indexer =
             IndexerService::with_git_service(memory.clone(), llm.clone(), git_service.clone());
 
-        let git_sync = GitSyncService::new(
-            db.clone(),
-            github.clone(),
-            gitlab.clone(),
-            memory.clone(),
-            llm.clone(),
-            indexer.clone(),
-        );
-
         let graph = GraphService::new(db.clone());
 
         let linker = Arc::new(LinkerService::new(
@@ -270,7 +249,6 @@ impl AppState {
             memory,
             project,
             indexer,
-            git_sync,
             graph,
             linker,
             auth,

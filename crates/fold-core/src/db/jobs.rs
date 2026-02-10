@@ -36,6 +36,7 @@ pub enum JobType {
     SyncMetadata,
     ProcessWebhook,
     GenerateSummary,
+    SyncCommits,
     Custom,
 }
 
@@ -48,6 +49,7 @@ impl JobType {
             Self::SyncMetadata => "sync_metadata",
             Self::ProcessWebhook => "process_webhook",
             Self::GenerateSummary => "generate_summary",
+            Self::SyncCommits => "sync_commits",
             Self::Custom => "custom",
         }
     }
@@ -60,6 +62,7 @@ impl JobType {
             "sync_metadata" => Some(Self::SyncMetadata),
             "process_webhook" => Some(Self::ProcessWebhook),
             "generate_summary" => Some(Self::GenerateSummary),
+            "sync_commits" => Some(Self::SyncCommits),
             "custom" => Some(Self::Custom),
             _ => None,
         }

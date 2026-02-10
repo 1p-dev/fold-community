@@ -33,6 +33,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/:id/status", get(get_project_status))
         .route("/:id/reindex", post(reindex_project))
         .route("/:id/sync", post(sync_project))
+        .route("/:id/sync-commits", post(sync_commits))
         .layer(axum::middleware::from_fn_with_state(
             state,
             crate::middleware::require_auth,
@@ -628,6 +629,23 @@ async fn create_project(
         Ok(()) => info!(slug = %project.slug, "Created Qdrant collection"),
         Err(e) => {
             warn!(error = %e, slug = %project.slug, "Failed to create Qdrant collection, search unavailable")
+        }
+    }
+
+    // Auto-sync commits for remote projects (non-blocking)
+    if project.is_remote() {
+        let job_id = crate::models::new_id();
+        let payload = serde_json::json!({ "limit": 100 });
+        match crate::db::create_job(
+            &state.db,
+            crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::SyncCommits)
+                .with_project(&project.id)
+                .with_payload(payload),
+        )
+        .await
+        {
+            Ok(_) => info!(project_slug = %project.slug, job_id, "Queued auto commit sync for new project"),
+            Err(e) => warn!(error = %e, project_slug = %project.slug, "Failed to queue commit sync job"),
         }
     }
 
@@ -1816,4 +1834,61 @@ async fn sync_project(
             project.provider
         ))),
     }
+}
+
+/// Query parameters for sync-commits.
+#[derive(Debug, Deserialize, Default)]
+pub struct SyncCommitsQuery {
+    /// Maximum number of commits to sync (default 100).
+    pub limit: Option<usize>,
+}
+
+/// Sync commit history as memories for a remote project.
+///
+/// POST /projects/:id/sync-commits?limit=100
+///
+/// Queues a background job that fetches commits from the remote
+/// and indexes each as a searchable memory. Deduplicates automatically.
+#[axum::debug_handler]
+async fn sync_commits(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<SyncCommitsQuery>,
+) -> Result<Json<ReindexResponse>> {
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
+
+    if !project.is_remote() {
+        return Err(Error::Validation(
+            "sync-commits only works with remote (git-backed) projects".into(),
+        ));
+    }
+
+    let limit = query.limit.unwrap_or(100);
+
+    let job_id = crate::models::new_id();
+    let payload = serde_json::json!({ "limit": limit });
+    let job = crate::db::create_job(
+        &state.db,
+        crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::SyncCommits)
+            .with_project(&project.id)
+            .with_payload(payload),
+    )
+    .await?;
+
+    info!(
+        project_id = %project.id,
+        project_slug = %project.slug,
+        job_id = %job.id,
+        limit,
+        "Queued commit sync job for project"
+    );
+
+    Ok(Json(ReindexResponse {
+        job_id: Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4()),
+        status: job.status,
+        message: format!(
+            "Commit sync job queued for {} (limit: {})",
+            project.slug, limit
+        ),
+    }))
 }

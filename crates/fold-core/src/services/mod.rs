@@ -14,7 +14,7 @@
 //! - ContentResolver (resolve memory content from external storage)
 //! - FileSource (abstraction for file providers)
 //! - GitHub/GitLab (git provider APIs)
-//! - GitSync (webhook processing)
+//! - CommitIndexer (git commit → memory indexing)
 //! - Graph (relationship queries)
 //! - Linker (auto-linking)
 //! - Auth (OIDC flows)
@@ -32,7 +32,7 @@ pub mod file_source;
 pub mod fold_storage;
 mod git;
 mod git_local;
-mod git_sync;
+mod commit_indexer;
 mod github;
 mod gitlab;
 pub mod graph;
@@ -66,7 +66,7 @@ pub use fold_storage::{
 };
 pub use git::GitService;
 pub use git_local::GitLocalService;
-pub use git_sync::GitSyncService;
+pub use commit_indexer::CommitIndexerService;
 pub use github::{GitHubService, get_valid_token, refresh_github_token};
 pub use gitlab::GitLabService;
 pub use graph::GraphService;

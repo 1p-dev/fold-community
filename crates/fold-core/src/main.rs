@@ -55,10 +55,14 @@ async fn main() -> Result<()> {
     api::status::init_startup_time();
 
     // Start background job worker
+    let commit_indexer = services::CommitIndexerService::new(
+        state.db.clone(),
+        state.memory.clone(),
+    );
     let job_worker = services::JobWorker::new(
         state.db.clone(),
         state.memory.clone(),
-        state.git_sync.clone(),
+        commit_indexer,
         state.github.clone(),
         state.git_local.clone(),
         state.indexer.clone(),

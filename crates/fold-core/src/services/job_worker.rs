@@ -19,7 +19,7 @@ use tracing::{debug, error, info, warn};
 use crate::db::{self, DbPool, JobType, LogLevel};
 use crate::error::{Error, Result};
 use crate::services::{
-    EmbeddingService, EventBroadcaster, GitHubService, GitLocalService, GitSyncService,
+    CommitIndexerService, EmbeddingService, EventBroadcaster, GitHubService, GitLocalService,
     IndexerService, LlmService, MemoryService, MetadataSyncService,
 };
 
@@ -50,7 +50,7 @@ pub struct JobWorker {
 struct JobWorkerInner {
     db: DbPool,
     memory: MemoryService,
-    git_sync: GitSyncService,
+    commit_indexer: CommitIndexerService,
     github: Arc<GitHubService>,
     git_local: Arc<GitLocalService>,
     indexer: IndexerService,
@@ -71,7 +71,7 @@ impl JobWorker {
     pub fn new(
         db: DbPool,
         memory: MemoryService,
-        git_sync: GitSyncService,
+        commit_indexer: CommitIndexerService,
         github: Arc<GitHubService>,
         git_local: Arc<GitLocalService>,
         indexer: IndexerService,
@@ -87,7 +87,7 @@ impl JobWorker {
             inner: Arc::new(JobWorkerInner {
                 db,
                 memory,
-                git_sync,
+                commit_indexer,
                 github,
                 git_local,
                 indexer,
@@ -420,7 +420,7 @@ impl JobWorker {
             return Ok(0);
         }
 
-        // Create a sync job to process only user commits
+        // Create a metadata sync job for user commits
         let job_id = crate::models::new_id();
         let payload = serde_json::json!({
             "commits": user_commits.iter().map(|c| &c.sha).collect::<Vec<_>>(),
@@ -431,6 +431,21 @@ impl JobWorker {
             db::CreateJob::new(job_id, db::JobType::SyncMetadata)
                 .with_project(project.id.clone())
                 .with_payload(payload),
+        )
+        .await?;
+
+        // Also create a commit memory sync job so new commits get indexed as memories
+        let commit_job_id = crate::models::new_id();
+        let commit_payload = serde_json::json!({
+            "limit": user_commits.len(),
+            "since": project.last_commit_sha,
+        });
+
+        db::create_job(
+            &self.inner.db,
+            db::CreateJob::new(commit_job_id, db::JobType::SyncCommits)
+                .with_project(project.id.clone())
+                .with_payload(commit_payload),
         )
         .await?;
 
@@ -602,6 +617,7 @@ impl JobWorker {
             JobType::IndexRepo
                 | JobType::ReindexRepo
                 | JobType::IndexHistory
+                | JobType::SyncCommits
                 | JobType::GenerateSummary
         )
     }
@@ -654,6 +670,7 @@ impl JobWorker {
             Some(JobType::ReindexRepo) => self.process_reindex_repo(job_id).await,
             Some(JobType::IndexHistory) => self.process_index_history(job_id).await,
             Some(JobType::SyncMetadata) => self.process_sync_metadata(job_id).await,
+            Some(JobType::SyncCommits) => self.process_sync_commits(job_id).await,
             Some(JobType::ProcessWebhook) => self.process_webhook(job_id).await,
             Some(JobType::GenerateSummary) => self.process_generate_summary(job_id).await,
             Some(JobType::Custom) => self.process_custom(job_id).await,
@@ -671,61 +688,15 @@ impl JobWorker {
         result
     }
 
-    /// Process webhook job.
+    /// Process webhook job (legacy — webhooks now create IndexRepo jobs directly).
     async fn process_webhook(&self, job_id: &str) -> Result<()> {
-        let job = db::get_job(&self.inner.db, job_id).await?;
-
-        // Get payload from job
-        let payload: serde_json::Value = job
-            .payload
-            .as_ref()
-            .and_then(|p| serde_json::from_str(p).ok())
-            .unwrap_or_default();
-
-        info!(job_id, payload = ?payload, "Processing webhook job");
-
-        // Route webhook to appropriate handler based on event type
-        let event_type = payload
-            .get("event_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
-
-        match event_type {
-            "push" => {
-                // Process push event - index changed files
-                if let Err(e) = self.inner.git_sync.process_push_webhook(&payload).await {
-                    warn!(error = %e, job_id, "Failed to process push webhook");
-                    return Err(Error::Internal(format!(
-                        "Push webhook processing failed: {}",
-                        e
-                    )));
-                }
-                self.log_job(job_id, LogLevel::Info, "Processed push webhook")
-                    .await?;
-            }
-            "pull_request" | "merge_request" => {
-                // Process PR/MR event
-                if let Err(e) = self.inner.git_sync.process_pr_webhook(&payload).await {
-                    warn!(error = %e, job_id, "Failed to process PR webhook");
-                    return Err(Error::Internal(format!(
-                        "PR webhook processing failed: {}",
-                        e
-                    )));
-                }
-                self.log_job(job_id, LogLevel::Info, "Processed PR webhook")
-                    .await?;
-            }
-            other => {
-                // Unknown event type - log and continue
-                self.log_job(
-                    job_id,
-                    LogLevel::Warn,
-                    &format!("Unknown webhook event type: {}", other),
-                )
-                .await?;
-            }
-        }
-
+        warn!(job_id, "Legacy ProcessWebhook job type — webhooks now create IndexRepo jobs directly");
+        self.log_job(
+            job_id,
+            LogLevel::Warn,
+            "Legacy ProcessWebhook job type, no action taken",
+        )
+        .await?;
         Ok(())
     }
 
@@ -1370,6 +1341,118 @@ impl JobWorker {
             job_id,
             LogLevel::Info,
             &format!("Indexed {} commits from {}", total, project.full_name()),
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    /// Process sync_commits job - index commits as memories.
+    async fn process_sync_commits(&self, job_id: &str) -> Result<()> {
+        let job = db::get_job(&self.inner.db, job_id).await?;
+
+        let project_id = job
+            .project_id
+            .as_ref()
+            .ok_or_else(|| Error::Internal("Job missing project_id".to_string()))?;
+
+        let project = db::get_project(&self.inner.db, project_id).await?;
+
+        // Only works with remote (git-backed) projects
+        if !project.is_remote() {
+            self.log_job(
+                job_id,
+                LogLevel::Warn,
+                "SyncCommits only works with remote (git-backed) projects",
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let owner = project.remote_owner.as_deref().ok_or_else(|| {
+            Error::Internal("Project has no remote_owner configured".into())
+        })?;
+        let repo = project.remote_repo.as_deref().ok_or_else(|| {
+            Error::Internal("Project has no remote_repo configured".into())
+        })?;
+        let branch = project.remote_branch.as_deref().unwrap_or("main");
+        let access_token = project.access_token.as_deref().unwrap_or("");
+
+        // Read limit from payload (default 100)
+        let payload: serde_json::Value = job
+            .payload
+            .as_ref()
+            .and_then(|p| serde_json::from_str(p).ok())
+            .unwrap_or_default();
+
+        let limit = payload
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(100) as u32;
+
+        let since = payload
+            .get("since")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        info!(
+            job_id,
+            project = %project.full_name(),
+            limit,
+            "Syncing commits as memories"
+        );
+
+        self.log_job(
+            job_id,
+            LogLevel::Info,
+            &format!("Fetching up to {} commits from {}", limit, project.full_name()),
+        )
+        .await?;
+
+        // Fetch commits from GitHub
+        let commits = self
+            .inner
+            .github
+            .get_commits(
+                owner,
+                repo,
+                Some(branch),
+                since.as_deref(),
+                limit,
+                access_token,
+            )
+            .await
+            .map_err(|e| Error::Internal(format!("Failed to fetch commits: {}", e)))?;
+
+        if commits.is_empty() {
+            self.log_job(job_id, LogLevel::Info, "No commits found")
+                .await?;
+            return Ok(());
+        }
+
+        db::update_job_progress(&self.inner.db, job_id, 0, 0).await?;
+
+        // Index commits as memories
+        let result = self
+            .inner
+            .commit_indexer
+            .index_commits(&project, &commits)
+            .await?;
+
+        // Update last_commit_sha to the newest commit
+        if let Some(newest) = commits.first() {
+            db::update_project_sync(&self.inner.db, &project.id, Some(&newest.sha), None).await?;
+        }
+
+        db::update_job_progress(&self.inner.db, job_id, result.indexed as i32, 0).await?;
+
+        self.log_job(
+            job_id,
+            LogLevel::Info,
+            &format!(
+                "Commit sync complete: {} indexed, {} skipped (existing), {} filtered (bots/merges) out of {} total",
+                result.indexed, result.skipped, result.filtered, result.total
+            ),
         )
         .await?;
 
