@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::db::DbPool;
 use crate::error::{Error, Result};
@@ -175,6 +175,14 @@ impl LinkerService {
                             source = %suggestion.source_id,
                             target = %suggestion.target_id,
                             "Successfully created link"
+                        );
+                    }
+                    Err(Error::NotFound(_)) => {
+                        // Memory was deleted between search and link creation - expected
+                        debug!(
+                            source = %suggestion.source_id,
+                            target = %suggestion.target_id,
+                            "Skipped link - memory no longer exists"
                         );
                     }
                     Err(e) => {
@@ -508,6 +516,26 @@ impl LinkerService {
         context: Option<&str>,
         created_by: &str,
     ) -> Result<MemoryLink> {
+        // Verify both memories exist to avoid FK constraint failures.
+        // This can happen when Qdrant returns a memory ID that has already
+        // been deleted from SQLite (vectors lag behind row deletion).
+        let exists: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM memories WHERE id = ?), (SELECT COUNT(*) FROM memories WHERE id = ?)",
+        )
+        .bind(source_id)
+        .bind(target_id)
+        .fetch_one(&self.db)
+        .await?;
+
+        if exists.0 == 0 {
+            warn!(source_id = %source_id, "Skipping link - source memory not found (likely deleted)");
+            return Err(Error::NotFound(format!("Source memory {}", source_id)));
+        }
+        if exists.1 == 0 {
+            warn!(target_id = %target_id, "Skipping link - target memory not found (likely deleted)");
+            return Err(Error::NotFound(format!("Target memory {}", target_id)));
+        }
+
         let link = MemoryLink {
             id: crate::models::new_id(),
             project_id: project_id.to_string(),
