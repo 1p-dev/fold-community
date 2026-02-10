@@ -252,10 +252,15 @@ pub struct MemoryCreate {
     pub metadata: HashMap<String, serde_json::Value>,
 
     /// Optional creation timestamp. If provided, used as the memory's created_at.
-    /// For codebase files, this should be the earliest known date (from filesystem
-    /// metadata or dates extracted from the file content by the LLM).
+    /// For codebase files, this should be the earliest known date (from git history,
+    /// filesystem metadata, or dates extracted from the file content by the LLM).
     #[serde(default)]
     pub created_at: Option<DateTime<Utc>>,
+
+    /// Optional updated timestamp. If provided, used as the memory's updated_at.
+    /// For codebase files, this should be the most recent commit date from git.
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 impl Default for MemoryCreate {
@@ -277,6 +282,7 @@ impl Default for MemoryCreate {
             assignee: None,
             metadata: HashMap::new(),
             created_at: None,
+            updated_at: None,
         }
     }
 }

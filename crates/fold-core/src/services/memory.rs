@@ -660,6 +660,7 @@ Return JSON:
         // Create memory object
         let now = Utc::now();
         let created_at = data.created_at.unwrap_or(now);
+        let updated_at = data.updated_at.unwrap_or(now);
 
         // Compute content hash for deduplication and change detection
         let content_hash = {
@@ -746,7 +747,7 @@ Return JSON:
                 Some(serde_json::to_string(&data.metadata).unwrap())
             },
             created_at,
-            updated_at: now,
+            updated_at,
             retrieval_count: 0,
             last_accessed: None,
         };

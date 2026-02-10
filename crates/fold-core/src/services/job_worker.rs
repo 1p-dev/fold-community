@@ -1047,6 +1047,7 @@ impl JobWorker {
                     assignee: None,
                     metadata: std::collections::HashMap::new(),
                     created_at: None,
+                    updated_at: None,
                 },
                 true, // auto_metadata
             )

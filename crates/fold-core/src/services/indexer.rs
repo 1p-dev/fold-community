@@ -174,6 +174,12 @@ pub struct IndexResult {
     pub duration_seconds: f64,
 }
 
+/// Resolved dates for a file from git, LLM, and filesystem sources.
+struct ResolvedDates {
+    created_at: Option<DateTime<Utc>>,
+    updated_at: Option<DateTime<Utc>>,
+}
+
 impl IndexerService {
     /// Create a new indexer service.
     pub fn new(memory_service: MemoryService, llm: Arc<LlmService>) -> Self {
@@ -480,41 +486,66 @@ impl IndexerService {
         Ok(stats)
     }
 
-    /// Resolve the creation date for a file.
+    /// Resolve created and updated dates for a file.
     ///
-    /// Picks the earliest date from:
-    /// 1. LLM-extracted date from file content (YYYY-MM-DD)
-    /// 2. Filesystem created timestamp
-    /// 3. Filesystem modified timestamp
+    /// For `created_at`, picks the earliest date from:
+    /// 1. Git first-commit date (most reliable for cloned repos)
+    /// 2. LLM-extracted date from file content (YYYY-MM-DD)
+    /// 3. Filesystem created timestamp
+    /// 4. Filesystem modified timestamp
     ///
-    /// Returns None if no date could be determined.
-    async fn resolve_creation_date(
+    /// For `updated_at`, uses:
+    /// 1. Git last-commit date
+    /// 2. Filesystem modified timestamp (fallback)
+    async fn resolve_file_dates(
         file_path: &Path,
+        repo_root: &Path,
         llm_date: Option<&str>,
-    ) -> Option<DateTime<Utc>> {
-        let mut candidates: Vec<DateTime<Utc>> = Vec::new();
+    ) -> ResolvedDates {
+        let mut created_candidates: Vec<DateTime<Utc>> = Vec::new();
+        let mut updated_at: Option<DateTime<Utc>> = None;
 
-        // 1. Parse LLM-extracted date
+        // 1. Git history (most reliable for cloned repos where filesystem dates are meaningless)
+        if let Some(git_dates) = fold_git::get_file_dates_async(
+            repo_root.to_path_buf(),
+            file_path.to_path_buf(),
+        )
+        .await
+        {
+            if let Some(first) = git_dates.first_commit {
+                created_candidates.push(first);
+            }
+            if let Some(last) = git_dates.last_commit {
+                updated_at = Some(last);
+            }
+        }
+
+        // 2. Parse LLM-extracted date
         if let Some(date_str) = llm_date {
             if let Ok(naive) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
                 if let Some(dt) = naive.and_hms_opt(0, 0, 0) {
-                    candidates.push(DateTime::from_naive_utc_and_offset(dt, Utc));
+                    created_candidates.push(DateTime::from_naive_utc_and_offset(dt, Utc));
                 }
             }
         }
 
-        // 2. Get filesystem metadata timestamps
+        // 3. Filesystem metadata timestamps
         if let Ok(metadata) = fs::metadata(file_path).await {
             if let Ok(created) = metadata.created() {
-                candidates.push(DateTime::from(created));
+                created_candidates.push(DateTime::from(created));
             }
             if let Ok(modified) = metadata.modified() {
-                candidates.push(DateTime::from(modified));
+                created_candidates.push(DateTime::from(modified));
+                if updated_at.is_none() {
+                    updated_at = Some(DateTime::from(modified));
+                }
             }
         }
 
-        // Return the earliest date found
-        candidates.into_iter().min()
+        ResolvedDates {
+            created_at: created_candidates.into_iter().min(),
+            updated_at,
+        }
     }
 
     /// Find all files matching the patterns.
@@ -699,9 +730,10 @@ impl IndexerService {
             );
         }
 
-        // Resolve creation date from LLM-extracted date and filesystem timestamps
-        let resolved_date = Self::resolve_creation_date(
+        // Resolve dates from git history, LLM-extracted date, and filesystem timestamps
+        let resolved = Self::resolve_file_dates(
             file_path,
+            root,
             created_date.as_deref(),
         )
         .await;
@@ -723,7 +755,8 @@ impl IndexerService {
             },
             source: Some(MemorySource::File),
             metadata,
-            created_at: resolved_date,
+            created_at: resolved.created_at,
+            updated_at: resolved.updated_at,
             ..Default::default()
         };
 
@@ -739,7 +772,7 @@ impl IndexerService {
         if let Some(ref linker) = self.linker {
             info!(memory_id = %memory.id, "Starting auto-link for memory");
             match linker
-                .auto_link(&project.id, &project.slug, &memory.id, 0.55)
+                .auto_link(&project.id, &project.slug, &memory.id, 0.70)
                 .await
             {
                 Ok(result) => {
@@ -993,7 +1026,7 @@ impl IndexerService {
         if let Some(ref linker) = self.linker {
             info!(memory_id = %memory.id, "Starting auto-link for memory");
             match linker
-                .auto_link(&project.id, &project.slug, &memory.id, 0.55)
+                .auto_link(&project.id, &project.slug, &memory.id, 0.70)
                 .await
             {
                 Ok(result) => {
