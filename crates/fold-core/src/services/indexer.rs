@@ -161,6 +161,9 @@ pub struct IndexerService {
 /// Progress callback for indexing
 pub type ProgressCallback = Box<dyn Fn(usize, usize, &str) + Send + Sync>;
 
+/// Cancellation flag — set to `true` to stop indexing early.
+pub type CancellationFlag = Arc<std::sync::atomic::AtomicBool>;
+
 /// Result of indexing operation
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct IndexResult {
@@ -329,6 +332,7 @@ impl IndexerService {
         project: &Project,
         author: Option<&str>,
         progress: Option<ProgressCallback>,
+        cancel: Option<CancellationFlag>,
     ) -> Result<IndexResult> {
         let root_path = project
             .root_path
@@ -376,6 +380,7 @@ impl IndexerService {
 
         let total_files = files.len();
         let progress = Arc::new(progress);
+        let cancel = cancel.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
 
         // Process files in parallel with concurrency limit
         stream::iter(files.into_iter().enumerate())
@@ -385,11 +390,17 @@ impl IndexerService {
                 let error_count = Arc::clone(&error_count);
                 let processed_count = Arc::clone(&processed_count);
                 let progress = Arc::clone(&progress);
+                let cancel = Arc::clone(&cancel);
                 let project = project.clone();
                 let root = root.clone();
                 let author = author.map(String::from);
 
                 async move {
+                    // Check cancellation before processing each file
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+
                     match self
                         .index_file(&file_path, &project, &root, author.as_deref())
                         .await

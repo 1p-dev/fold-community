@@ -752,6 +752,20 @@ pub async fn cancel_job(pool: &DbPool, id: &str) -> Result<Job> {
     .ok_or_else(|| Error::NotFound(format!("Job not found or not cancellable: {}", id)))
 }
 
+/// Check whether a job has been cancelled (cooperative cancellation).
+/// Running jobs call this periodically to know when to stop.
+pub async fn is_job_cancelled(pool: &DbPool, job_id: &str) -> Result<bool> {
+    let result: Option<(String,)> = sqlx::query_as(
+        "SELECT status FROM jobs WHERE id = ?",
+    )
+    .bind(job_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(Error::Database)?;
+
+    Ok(result.map(|(s,)| s == "cancelled").unwrap_or(false))
+}
+
 /// Cancel all pending/running/retry jobs for a project.
 ///
 /// Returns the number of jobs cancelled.

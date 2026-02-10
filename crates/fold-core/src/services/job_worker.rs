@@ -487,6 +487,7 @@ impl JobWorker {
                 let (status, error) = match &result {
                     Ok(()) => ("success", None),
                     Err(ref e) if e.to_string().starts_with("PAUSED:") => ("paused", None),
+                    Err(ref e) if e.to_string() == "CANCELLED" => ("cancelled", None),
                     Err(e) => ("failed", Some(e.to_string())),
                 };
                 let _ = db::complete_job_execution(
@@ -521,6 +522,10 @@ impl JobWorker {
                         project_id.as_deref(),
                         project_name.as_deref(),
                     );
+                }
+                Err(ref e) if e.to_string() == "CANCELLED" => {
+                    // Job was cancelled by user, don't retry
+                    info!(job_id = %job_id, duration_ms, "Job cancelled by user");
                 }
                 Err(e) => {
                     error!(job_id = %job_id, error = %e, "Job processing failed, scheduling retry");
@@ -904,6 +909,12 @@ impl JobWorker {
         let mut failed = 0i32;
 
         for (i, file_path) in files.iter().enumerate() {
+            // Check cancellation every 10 files
+            if i % 10 == 0 && db::is_job_cancelled(&self.inner.db, job_id).await.unwrap_or(false) {
+                self.log_job(job_id, LogLevel::Info, "Job cancelled by user").await?;
+                return Err(Error::Internal("CANCELLED".to_string()));
+            }
+
             match self
                 .index_file_from_local(&local_path, &project, file_path)
                 .await
@@ -1179,16 +1190,42 @@ impl JobWorker {
         self.log_job(job_id, LogLevel::Info, "Scanning files and generating embeddings...")
             .await?;
 
+        // Set up cooperative cancellation: poll DB status every 2 seconds
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_flag_writer = cancel_flag.clone();
+        let cancel_db = self.inner.db.clone();
+        let cancel_job_id = job_id.to_string();
+        let cancel_handle = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if db::is_job_cancelled(&cancel_db, &cancel_job_id).await.unwrap_or(false) {
+                    cancel_flag_writer.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+            }
+        });
+
         // Use the indexer service for local file indexing
-        match self
+        let result = self
             .inner
             .indexer
             .index_project(
                 &indexed_project,
                 Some("system"),
-                None, // No progress callback
+                None,
+                Some(cancel_flag.clone()),
             )
-            .await
+            .await;
+
+        cancel_handle.abort();
+
+        // Check if we were cancelled
+        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            self.log_job(job_id, LogLevel::Info, "Job cancelled by user").await?;
+            return Err(Error::Internal("CANCELLED".to_string()));
+        }
+
+        match result
         {
             Ok(result) => {
                 self.log_job(
@@ -1271,6 +1308,12 @@ impl JobWorker {
         let total = commits.len();
 
         for (i, commit) in commits.iter().enumerate() {
+            // Check cancellation every 10 commits
+            if i % 10 == 0 && db::is_job_cancelled(&self.inner.db, job_id).await.unwrap_or(false) {
+                self.log_job(job_id, LogLevel::Info, "Job cancelled by user").await?;
+                return Err(Error::Internal("CANCELLED".to_string()));
+            }
+
             // Store commit in database
             // GitHubCommit has: sha, commit (GitHubCommitDetails), author (Option<GitHubUser>)
             let _ = db::create_git_commit(
