@@ -24,12 +24,16 @@ use crate::error::{Error, Result};
 use crate::models::{ChunkCreate, Memory, MemoryCreate, MemorySource, MemoryType, Project};
 
 use super::{
-    ChunkerService, EmbeddingService, FoldStorageService, GitService, LinkerService, LlmService,
-    MemoryService, QdrantService,
+    ChunkerService, CodeChunk, EmbeddingService, FoldStorageService, LinkerService,
+    LlmService, MemoryService, QdrantService,
 };
 
-/// Maximum file size to index (100KB)
-const MAX_FILE_SIZE: usize = 100_000;
+/// Maximum file size to index (2MB)
+const MAX_FILE_SIZE: usize = 2_000_000;
+
+/// Files above this threshold use the large-file indexing path
+/// (chunk-first, per-chunk LLM summarisation)
+const LARGE_FILE_THRESHOLD: usize = 100_000;
 
 /// Language detection by extension
 const LANGUAGE_MAP: &[(&str, &str)] = &[
@@ -143,7 +147,6 @@ pub struct IndexerService {
     memory_service: MemoryService,
     llm: Arc<LlmService>,
     fold_storage: Arc<FoldStorageService>,
-    git_service: Option<Arc<GitService>>,
     linker: Option<Arc<LinkerService>>,
     file_hashes: Arc<tokio::sync::RwLock<HashMap<String, HashMap<String, String>>>>,
     /// Maximum number of files to index in parallel
@@ -187,7 +190,6 @@ impl IndexerService {
             memory_service,
             llm,
             fold_storage: Arc::new(FoldStorageService::new()),
-            git_service: None,
             linker: None,
             file_hashes: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             concurrency_limit: DEFAULT_CONCURRENCY,
@@ -208,7 +210,6 @@ impl IndexerService {
             memory_service,
             llm,
             fold_storage,
-            git_service: None,
             linker: None,
             file_hashes: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             concurrency_limit: DEFAULT_CONCURRENCY,
@@ -217,32 +218,6 @@ impl IndexerService {
             qdrant: None,
             db: None,
         }
-    }
-
-    /// Create a new indexer service with git integration for auto-commit.
-    pub fn with_git_service(
-        memory_service: MemoryService,
-        llm: Arc<LlmService>,
-        git_service: Arc<GitService>,
-    ) -> Self {
-        Self {
-            memory_service,
-            llm,
-            fold_storage: Arc::new(FoldStorageService::new()),
-            git_service: Some(git_service),
-            linker: None,
-            file_hashes: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            concurrency_limit: DEFAULT_CONCURRENCY,
-            chunker: Arc::new(ChunkerService::new()),
-            embedding: None,
-            qdrant: None,
-            db: None,
-        }
-    }
-
-    /// Set the git service for auto-commit functionality.
-    pub fn set_git_service(&mut self, git_service: Arc<GitService>) {
-        self.git_service = Some(git_service);
     }
 
     /// Set the linker service for auto-linking memories.
@@ -453,36 +428,6 @@ impl IndexerService {
             "Indexing completed"
         );
 
-        // Auto-commit fold/ changes if git service is available and files were indexed
-        if stats.indexed_files > 0 {
-            if let Some(ref git_service) = self.git_service {
-                if project.auto_commit_enabled() {
-                    let commit_message = format!(
-                        "fold: Index {} files from {}",
-                        stats.indexed_files, project.slug
-                    );
-                    match git_service.auto_commit_fold(&root, &commit_message).await {
-                        Ok(result) => {
-                            if result.committed {
-                                info!(
-                                    project = %project.slug,
-                                    sha = ?result.sha,
-                                    "Auto-committed fold/ changes"
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            warn!(
-                                project = %project.slug,
-                                error = %e,
-                                "Failed to auto-commit fold/ changes"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
         Ok(stats)
     }
 
@@ -632,11 +577,13 @@ impl IndexerService {
             return Ok(false);
         }
 
-        // Skip large files
+        // Skip files that exceed the hard limit
         if content.len() > MAX_FILE_SIZE {
-            debug!(file = %file_path.display(), "Skipping large file");
+            debug!(file = %file_path.display(), size = content.len(), "Skipping file over 2MB");
             return Ok(false);
         }
+
+        let is_large_file = content.len() > LARGE_FILE_THRESHOLD;
 
         let rel_path = file_path
             .strip_prefix(root)
@@ -708,6 +655,23 @@ impl IndexerService {
             return Err(Error::Llm(
                 "LLM service is unavailable - cannot index without summarization".to_string(),
             ));
+        }
+
+        // Branch: large files get chunk-first indexing
+        if is_large_file {
+            return self
+                .index_large_file(
+                    &content,
+                    &rel_path,
+                    &language,
+                    &memory_id,
+                    &content_hash_value,
+                    file_path,
+                    root,
+                    project,
+                    author,
+                )
+                .await;
         }
 
         let code_summary = self
@@ -846,6 +810,239 @@ impl IndexerService {
                 .entry(project.slug.clone())
                 .or_insert_with(HashMap::new);
             project_hashes.insert(rel_path, content_hash_value);
+        }
+
+        Ok(true)
+    }
+
+    /// Index a large file using the chunk-first approach.
+    ///
+    /// 1. Chunk the content using the chunker service
+    /// 2. LLM summarises each chunk individually (title + summary)
+    /// 3. LLM produces an overall file summary from the chunk summaries
+    /// 4. Create the Memory record with the file-level summary
+    /// 5. Store chunks (with LLM-generated titles) and embed everything
+    #[allow(clippy::too_many_arguments)]
+    async fn index_large_file(
+        &self,
+        content: &str,
+        rel_path: &str,
+        language: &str,
+        memory_id: &str,
+        content_hash_value: &str,
+        file_path: &Path,
+        root: &Path,
+        project: &Project,
+        author: Option<&str>,
+    ) -> Result<bool> {
+        info!(
+            file = %rel_path,
+            size = content.len(),
+            "Indexing large file via chunk-first path"
+        );
+
+        // Step 1: Chunk the content
+        let mut code_chunks = self.chunker.chunk(content, language);
+        if code_chunks.is_empty() {
+            warn!(file = %rel_path, "Large file produced no chunks");
+            return Ok(false);
+        }
+
+        let total_chunks = code_chunks.len();
+        info!(file = %rel_path, chunks = total_chunks, "Chunked large file");
+
+        // Step 2: LLM summarises each chunk
+        let mut chunk_summaries: Vec<(String, String)> = Vec::with_capacity(total_chunks);
+        for (i, chunk) in code_chunks.iter().enumerate() {
+            match self
+                .llm
+                .summarize_chunk(&chunk.content, i, total_chunks, rel_path)
+                .await
+            {
+                Ok((title, summary)) => {
+                    debug!(
+                        file = %rel_path,
+                        chunk = i + 1,
+                        title = %title,
+                        "Summarised chunk"
+                    );
+                    chunk_summaries.push((title, summary));
+                }
+                Err(e) => {
+                    warn!(
+                        file = %rel_path,
+                        chunk = i + 1,
+                        error = %e,
+                        "Failed to summarise chunk, using fallback"
+                    );
+                    // Fallback: use the first line as title, empty summary
+                    let fallback_title = chunk
+                        .node_name
+                        .clone()
+                        .unwrap_or_else(|| format!("Section {}", i + 1));
+                    chunk_summaries.push((fallback_title, String::new()));
+                }
+            }
+        }
+
+        // Step 3: Update chunk node_names with LLM-generated titles
+        for (i, chunk) in code_chunks.iter_mut().enumerate() {
+            if let Some((title, _)) = chunk_summaries.get(i) {
+                if !title.is_empty() {
+                    chunk.node_name = Some(title.clone());
+                }
+            }
+        }
+
+        // Step 4: LLM produces overall file summary from chunk summaries
+        let code_summary = self
+            .llm
+            .summarize_large_file(
+                rel_path,
+                language,
+                &chunk_summaries,
+                content.len(),
+                total_chunks,
+            )
+            .await?;
+
+        let title = code_summary.title;
+        let summary_content = code_summary.summary;
+        let keywords = code_summary.keywords;
+        let tags = code_summary.tags;
+        let created_date = code_summary.created_date;
+
+        if summary_content.trim().is_empty() {
+            return Err(Error::Llm(
+                "LLM returned empty summary for large file".to_string(),
+            ));
+        }
+
+        // Step 5: Build metadata
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "content_hash".to_string(),
+            serde_json::Value::String(content_hash_value.to_string()),
+        );
+        metadata.insert(
+            "file_size".to_string(),
+            serde_json::Value::Number(content.len().into()),
+        );
+        metadata.insert(
+            "line_count".to_string(),
+            serde_json::Value::Number((content.lines().count()).into()),
+        );
+        metadata.insert(
+            "large_file".to_string(),
+            serde_json::Value::Bool(true),
+        );
+        metadata.insert(
+            "section_count".to_string(),
+            serde_json::Value::Number(total_chunks.into()),
+        );
+        if let Some(ref date) = created_date {
+            metadata.insert(
+                "original_date".to_string(),
+                serde_json::Value::String(date.clone()),
+            );
+        }
+
+        let resolved = Self::resolve_file_dates(
+            file_path,
+            root,
+            created_date.as_deref(),
+        )
+        .await;
+
+        let create = MemoryCreate {
+            id: Some(memory_id.to_string()),
+            memory_type: MemoryType::Codebase,
+            content: summary_content,
+            author: author.map(String::from),
+            title: Some(title),
+            keywords,
+            tags,
+            context: Some(format!("Source file: {} ({} sections, {} bytes)", rel_path, total_chunks, content.len())),
+            file_path: Some(rel_path.to_string()),
+            language: if language.is_empty() {
+                None
+            } else {
+                Some(language.to_string())
+            },
+            source: Some(MemorySource::File),
+            metadata,
+            created_at: resolved.created_at,
+            updated_at: resolved.updated_at,
+            ..Default::default()
+        };
+
+        // Step 6: Store memory
+        let memory = self
+            .memory_service
+            .add(&project.id, &project.slug, create, false)
+            .await?;
+
+        info!(
+            memory_id = %memory.id,
+            file = %rel_path,
+            "Created memory for large file"
+        );
+
+        // Auto-link
+        if let Some(ref linker) = self.linker {
+            match linker
+                .auto_link(&project.id, &project.slug, &memory.id, 0.70)
+                .await
+            {
+                Ok(result) => {
+                    info!(
+                        memory_id = %memory.id,
+                        links_created = result.links_created,
+                        "Auto-link completed for large file"
+                    );
+                }
+                Err(e) => {
+                    warn!(memory_id = %memory.id, error = %e, "Auto-linking failed");
+                }
+            }
+        }
+
+        // Step 7: Store chunks in DB and embed them
+        if self.chunking_enabled() {
+            match self
+                .process_chunks_from_precomputed(
+                    &memory.id,
+                    &project.id,
+                    &project.slug,
+                    code_chunks,
+                    language,
+                )
+                .await
+            {
+                Ok(chunk_count) => {
+                    info!(
+                        memory_id = %memory.id,
+                        chunks = chunk_count,
+                        "Stored chunks for large file"
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        memory_id = %memory.id,
+                        error = %e,
+                        "Failed to process chunks for large file (non-fatal)"
+                    );
+                }
+            }
+        }
+
+        // Update hash cache
+        {
+            let mut hashes = self.file_hashes.write().await;
+            let project_hashes = hashes
+                .entry(project.slug.clone())
+                .or_insert_with(HashMap::new);
+            project_hashes.insert(rel_path.to_string(), content_hash_value.to_string());
         }
 
         Ok(true)
@@ -1232,6 +1429,146 @@ impl IndexerService {
                 "Failed to store chunk vectors in Qdrant"
             );
             // Don't fail - DB storage succeeded
+        } else {
+            info!(
+                memory_id = %memory_id,
+                chunks = chunk_count,
+                "Stored chunk vectors in Qdrant"
+            );
+        }
+
+        Ok(chunk_count)
+    }
+
+    /// Store pre-computed chunks in DB + Qdrant.
+    ///
+    /// Like `process_chunks()` but takes already-computed `CodeChunk` structs
+    /// (e.g. from the large-file path where chunks have LLM-generated titles).
+    async fn process_chunks_from_precomputed(
+        &self,
+        memory_id: &str,
+        project_id: &str,
+        project_slug: &str,
+        code_chunks: Vec<CodeChunk>,
+        language: &str,
+    ) -> Result<usize> {
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| Error::Internal("Database not configured for chunking".to_string()))?;
+        let embedding = self.embedding.as_ref().ok_or_else(|| {
+            Error::Internal("Embedding service not configured for chunking".to_string())
+        })?;
+        let qdrant = self.qdrant.as_ref().ok_or_else(|| {
+            Error::Internal("Qdrant service not configured for chunking".to_string())
+        })?;
+
+        if code_chunks.is_empty() {
+            return Ok(0);
+        }
+
+        // Delete any existing chunks for this memory
+        let deleted = db::delete_chunks_for_memory(db, memory_id).await?;
+        if deleted > 0 {
+            debug!(memory_id = %memory_id, deleted = deleted, "Deleted existing chunks");
+        }
+
+        // Convert to ChunkCreate structs
+        let creates: Vec<ChunkCreate> = code_chunks
+            .iter()
+            .map(|c| ChunkCreate {
+                memory_id: memory_id.to_string(),
+                project_id: project_id.to_string(),
+                content: c.content.clone(),
+                start_line: c.start_line as i32,
+                end_line: c.end_line as i32,
+                start_byte: c.start_byte as i32,
+                end_byte: c.end_byte as i32,
+                node_type: c.node_type.clone(),
+                node_name: c.node_name.clone(),
+                language: language.to_string(),
+            })
+            .collect();
+
+        // Insert into SQLite
+        let chunks = db::insert_chunks(db, creates).await?;
+        let chunk_count = chunks.len();
+
+        // Generate embeddings in batches for large chunk counts
+        let batch_size = 20;
+        let mut all_embeddings = Vec::with_capacity(chunk_count);
+
+        for batch in chunks.chunks(batch_size) {
+            let texts: Vec<String> = batch.iter().map(|c| c.content.clone()).collect();
+            match embedding.embed(texts).await {
+                Ok(embs) => all_embeddings.extend(embs),
+                Err(e) => {
+                    warn!(
+                        memory_id = %memory_id,
+                        error = %e,
+                        "Failed to generate chunk embeddings for batch"
+                    );
+                    // Fill with empty vecs so we don't lose alignment
+                    for _ in 0..batch.len() {
+                        all_embeddings.push(Vec::new());
+                    }
+                }
+            }
+        }
+
+        // Prepare Qdrant points (skip chunks with empty embeddings)
+        let points: Vec<(String, Vec<f32>, HashMap<String, serde_json::Value>)> = chunks
+            .iter()
+            .zip(all_embeddings.into_iter())
+            .filter(|(_, emb)| !emb.is_empty())
+            .map(|(chunk, vector)| {
+                let mut payload = HashMap::new();
+                payload.insert(
+                    "type".to_string(),
+                    serde_json::Value::String("chunk".to_string()),
+                );
+                payload.insert(
+                    "parent_memory_id".to_string(),
+                    serde_json::Value::String(chunk.memory_id.clone()),
+                );
+                payload.insert(
+                    "project_id".to_string(),
+                    serde_json::Value::String(chunk.project_id.clone()),
+                );
+                payload.insert(
+                    "node_type".to_string(),
+                    serde_json::Value::String(chunk.node_type.clone()),
+                );
+                if let Some(ref name) = chunk.node_name {
+                    payload.insert(
+                        "node_name".to_string(),
+                        serde_json::Value::String(name.clone()),
+                    );
+                }
+                payload.insert(
+                    "start_line".to_string(),
+                    serde_json::Value::Number(chunk.start_line.into()),
+                );
+                payload.insert(
+                    "end_line".to_string(),
+                    serde_json::Value::Number(chunk.end_line.into()),
+                );
+                payload.insert(
+                    "language".to_string(),
+                    serde_json::Value::String(chunk.language.clone()),
+                );
+
+                (chunk.id.clone(), vector, payload)
+            })
+            .collect();
+
+        // Store in Qdrant
+        if let Err(e) = qdrant.upsert_batch(project_slug, points).await {
+            warn!(
+                memory_id = %memory_id,
+                error = %e,
+                "Failed to store chunk vectors in Qdrant"
+            );
         } else {
             info!(
                 memory_id = %memory_id,

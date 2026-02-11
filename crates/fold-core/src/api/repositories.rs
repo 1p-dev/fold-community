@@ -1104,14 +1104,13 @@ async fn sync_repository(
     }
 }
 
-/// Sync memories from the fold/ directory.
+/// Sync memories from the fold/ directory (disabled).
 ///
 /// POST /projects/:project_id/repositories/:repo_id/sync-fold
 ///
-/// Pulls the latest changes from the remote repository and imports
-/// any new memory files from the fold/ directory that don't exist
-/// in the local database. This is useful when fold/ files are added
-/// by other team members or from another machine.
+/// This endpoint is no longer active. The fold/ directory is only used
+/// for local file-source projects via memory_add with slug. Returns
+/// zeroes for backwards compatibility.
 #[axum::debug_handler]
 async fn sync_fold(
     State(state): State<AppState>,

@@ -172,9 +172,9 @@ impl Project {
     }
 
     /// Check if auto-commit is enabled for fold/ directory.
-    /// Always returns true (auto-commit is enabled by default in simplified schema).
+    /// Always returns false — fold/ auto-commit has been disabled.
     pub fn auto_commit_enabled(&self) -> bool {
-        true
+        false
     }
 
     /// Get the full name of the project's repository (e.g., "owner/repo" or slug for local).

@@ -100,7 +100,7 @@ impl AppState {
 
         let project = ProjectService::new(db.clone(), qdrant.clone(), embeddings.clone());
 
-        // Initialize git service for auto-commit and sync
+        // Initialize git service (fold/ auto-commit disabled, kept for API compatibility)
         let git_service = Arc::new(GitService::new(
             db.clone(),
             memory.clone(),
@@ -109,9 +109,8 @@ impl AppState {
             embeddings.clone(),
         ));
 
-        // Initialize indexer with git service for auto-commit
-        let indexer =
-            IndexerService::with_git_service(memory.clone(), llm.clone(), git_service.clone());
+        // Initialize indexer (no longer wired to git service)
+        let indexer = IndexerService::new(memory.clone(), llm.clone());
 
         let graph = GraphService::new(db.clone());
 
@@ -203,7 +202,7 @@ impl AppState {
 
         let project = ProjectService::new(db.clone(), qdrant.clone(), embeddings.clone());
 
-        // Initialize git service for auto-commit and sync
+        // Initialize git service (fold/ auto-commit disabled, kept for API compatibility)
         let git_service = Arc::new(GitService::new(
             db.clone(),
             memory.clone(),
@@ -212,9 +211,8 @@ impl AppState {
             embeddings.clone(),
         ));
 
-        // Initialize indexer with git service for auto-commit
-        let indexer =
-            IndexerService::with_git_service(memory.clone(), llm.clone(), git_service.clone());
+        // Initialize indexer (no longer wired to git service)
+        let indexer = IndexerService::new(memory.clone(), llm.clone());
 
         let graph = GraphService::new(db.clone());
 

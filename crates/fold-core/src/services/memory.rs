@@ -429,19 +429,18 @@ Return JSON:
                 continue; // Skip self
             }
 
-            if let Ok(Some(neighbour)) = self.get_without_tracking(project_id, &result.id).await {
+            if let Ok(Some(mut neighbour)) = self.get_without_tracking(project_id, &result.id).await
+            {
                 neighbour_ids.push(result.id.clone());
 
-                // Try to get content from fold storage
-                let neighbour_content = if let Ok((_, nc)) = self
-                    .fold_storage
-                    .read_memory(project_root, &result.id)
-                    .await
-                {
-                    nc[..floor_char_boundary(&nc, nc.len().min(200))].to_string()
-                } else {
-                    String::new()
-                };
+                // Resolve content (fold/ for local projects, SQLite for remote)
+                if let Ok(proj) = crate::db::get_project(&self.db, project_id).await {
+                    self.resolve_memory_content(&mut neighbour, &proj, project_root)
+                        .await;
+                }
+                let nc = neighbour.content.as_deref().unwrap_or("");
+                let neighbour_content =
+                    nc[..floor_char_boundary(nc, nc.len().min(200))].to_string();
 
                 neighbour_text.push_str(&format!(
                     "memory_id:{}\tcontent:{}\tcontext:{}\tkeywords:{:?}\ttags:{:?}\n",
@@ -565,18 +564,65 @@ Return JSON:
             }
         }
 
-        // Update fold file with wiki-style links if any were created
+        // Update fold file with wiki-style links if any were created (local projects only)
         if !created_links.is_empty() {
-            if let Err(e) = self
-                .fold_storage
-                .update_memory_links(project_root, memory_id, &created_links)
-                .await
-            {
-                warn!(error = %e, memory_id = %memory_id, "Failed to update fold file with links");
+            if let Ok(proj) = crate::db::get_project(&self.db, project_id).await {
+                if proj.is_local() {
+                    if let Err(e) = self
+                        .fold_storage
+                        .update_memory_links(project_root, memory_id, &created_links)
+                        .await
+                    {
+                        warn!(error = %e, memory_id = %memory_id, "Failed to update fold file with links");
+                    }
+                }
             }
         }
 
         Ok(())
+    }
+
+    // =========================================================================
+    // Content Resolution
+    // =========================================================================
+
+    /// Resolve content for a memory, reading from fold/ only for local projects.
+    ///
+    /// Skips if content is already populated. For remote (github/gitlab) projects,
+    /// agent memory content lives in SQLite — no fold/ directory exists.
+    async fn resolve_memory_content(
+        &self,
+        memory: &mut Memory,
+        project: &db::Project,
+        project_root: &Path,
+    ) {
+        // Content already populated — nothing to do
+        if memory.content.is_some() && !memory.content.as_ref().unwrap().is_empty() {
+            return;
+        }
+
+        // Only read fold/ for local projects
+        if !project.is_local() {
+            return;
+        }
+
+        match self
+            .fold_storage
+            .read_memory(project_root, &memory.id)
+            .await
+        {
+            Ok((_, content)) => {
+                memory.content = Some(content);
+            }
+            Err(e) => {
+                debug!(
+                    memory_id = %memory.id,
+                    project_root = %project_root.display(),
+                    error = %e,
+                    "Failed to read memory content from fold/"
+                );
+            }
+        }
     }
 
     // =========================================================================
@@ -669,11 +715,15 @@ Return JSON:
             hex::encode(hasher.finalize())
         };
 
-        // Determine if this is an agent memory (writes to fold/) or indexed memory (stores in SQLite)
+        // Determine if this is an agent memory or indexed memory
         let is_agent_memory = match data.source {
             Some(MemorySource::File) | Some(MemorySource::Git) => false,
             Some(MemorySource::Agent) | None => true,
         };
+
+        // Only use fold/ directory for agent memories on local (file-source) projects.
+        // Remote (github/gitlab) agent memories store content directly in SQLite.
+        let uses_fold_storage = is_agent_memory && project.is_local();
 
         // Generate title if not provided (for agent memories, use LLM)
         let title = if data.title.is_some() {
@@ -708,16 +758,15 @@ Return JSON:
             slug: memory_slug,
             memory_type: data.memory_type.as_str().to_string(),
             source: data.source.map(|s| s.as_str().to_string()),
-            // For agent memories: content stored in fold/, SQLite content is NULL
-            // For file/git memories: content (summary) stored in SQLite
-            content: if is_agent_memory {
+            // For local agent memories: content stored in fold/, SQLite content is NULL
+            // For remote agent memories and file/git memories: content stored in SQLite
+            content: if uses_fold_storage {
                 None
             } else {
                 Some(data.content.clone())
             },
             content_hash: Some(content_hash),
-            // Deprecated field - kept for backwards compatibility
-            content_storage: if is_agent_memory {
+            content_storage: if uses_fold_storage {
                 Some("fold".to_string())
             } else {
                 None
@@ -752,8 +801,8 @@ Return JSON:
             last_accessed: None,
         };
 
-        // Only write to fold/ directory for agent memories
-        if is_agent_memory {
+        // Only write to fold/ directory for agent memories on local projects
+        if uses_fold_storage {
             // Ensure fold directory is initialised
             if !self.fold_storage.is_initialised(&project_root).await {
                 info!(
@@ -866,41 +915,11 @@ Return JSON:
         .execute(&self.db)
         .await;
 
-        // Resolve content based on source
-        // - File/Git memories: content already in SQLite (summary from LLM)
-        // - Agent memories: content stored in fold/ directory
-        let source = memory.source.as_deref().unwrap_or("agent");
-        let needs_fold_content = match source {
-            "file" | "git" => {
-                // Content should be in SQLite, but check if it's missing (legacy records)
-                memory.content.is_none() || memory.content.as_ref().is_some_and(|c| c.is_empty())
-            }
-            _ => true, // Agent memories always read from fold/
-        };
-
-        if needs_fold_content {
-            if let Ok(project) = crate::db::get_project(&self.db, project_id).await {
-                let project_root = std::path::PathBuf::from(&project.root_path);
-
-                match self
-                    .fold_storage
-                    .read_memory(&project_root, memory_id)
-                    .await
-                {
-                    Ok((_, content)) => {
-                        memory.content = Some(content);
-                    }
-                    Err(e) => {
-                        debug!(
-                            memory_id = %memory_id,
-                            source = %source,
-                            project_root = %project_root.display(),
-                            error = %e,
-                            "Failed to read memory content from fold/"
-                        );
-                    }
-                }
-            }
+        // Resolve content — for local agent memories, read from fold/
+        if let Ok(project) = crate::db::get_project(&self.db, project_id).await {
+            let project_root = std::path::PathBuf::from(&project.root_path);
+            self.resolve_memory_content(&mut memory, &project, &project_root)
+                .await;
         }
 
         Ok(Some(memory))
@@ -1009,23 +1028,12 @@ Return JSON:
             .list(project_id, memory_type, author, limit, offset)
             .await?;
 
-        // Resolve content for memories that need it (agent memories without content)
+        // Resolve content for memories that need it (local agent memories from fold/)
         if let Ok(project) = crate::db::get_project(&self.db, project_id).await {
             let project_root = std::path::PathBuf::from(&project.root_path);
-
             for memory in &mut memories {
-                // Only read from fold/ if content is missing
-                // File/Git memories already have content in SQLite
-                if memory.content.is_none() || memory.content.as_ref().is_some_and(|c| c.is_empty())
-                {
-                    if let Ok((_, content)) = self
-                        .fold_storage
-                        .read_memory(&project_root, &memory.id)
-                        .await
-                    {
-                        memory.content = Some(content);
-                    }
-                }
+                self.resolve_memory_content(memory, &project, &project_root)
+                    .await;
             }
         }
 
@@ -1053,20 +1061,21 @@ Return JSON:
         let project = crate::db::get_project(&self.db, project_id).await?;
         let project_root = std::path::PathBuf::from(&project.root_path);
 
-        // Determine if this is an agent memory (stored in fold/)
+        // Determine if this is an agent memory and whether it uses fold/ storage
         let source = existing.source.as_deref().unwrap_or("agent");
         let is_agent_memory = !matches!(source, "file" | "git");
+        let uses_fold_storage = is_agent_memory && project.is_local();
 
-        // Get current content based on source
-        let current_content = if is_agent_memory {
-            // Agent memories: read from fold/
+        // Get current content based on storage location
+        let current_content = if uses_fold_storage {
+            // Local agent memories: read from fold/
             self.fold_storage
                 .read_memory(&project_root, memory_id)
                 .await
                 .map(|(_, c)| c)
                 .unwrap_or_default()
         } else {
-            // File/Git memories: content already in existing.content from SQLite
+            // Remote agent memories and file/git memories: content in SQLite
             existing.content.clone().unwrap_or_default()
         };
 
@@ -1092,8 +1101,9 @@ Return JSON:
             .map(|m| serde_json::to_string(&m).unwrap())
             .or(existing.metadata.clone());
 
-        // For file/git memories, also update content in SQLite
-        let content_for_db = if is_agent_memory {
+        // For fold/-backed memories, content stays in fold/ (not SQLite)
+        // For everything else (remote agent + file/git), content goes to SQLite
+        let content_for_db = if uses_fold_storage {
             None
         } else {
             Some(new_content.clone())
@@ -1143,8 +1153,8 @@ Return JSON:
             ..existing
         };
 
-        // Only update fold/ file for agent memories
-        if is_agent_memory {
+        // Only update fold/ file for local agent memories
+        if uses_fold_storage {
             self.fold_storage
                 .write_memory(&project_root, &updated, &new_content)
                 .await?;
@@ -1210,13 +1220,15 @@ Return JSON:
         // Delete from Qdrant
         self.qdrant.delete(project_slug, memory_id).await?;
 
-        // Delete from fold/
-        if let Err(e) = self
-            .fold_storage
-            .delete_memory(&project_root, memory_id)
-            .await
-        {
-            warn!(error = %e, memory_id = %memory_id, "Failed to delete memory file (may not exist)");
+        // Delete from fold/ (only for local projects)
+        if project.is_local() {
+            if let Err(e) = self
+                .fold_storage
+                .delete_memory(&project_root, memory_id)
+                .await
+            {
+                warn!(error = %e, memory_id = %memory_id, "Failed to delete memory file (may not exist)");
+            }
         }
 
         // Delete related links
@@ -1297,24 +1309,9 @@ Return JSON:
                 None => continue,
             };
 
-            // Resolve content based on source
-            // File/Git memories: content already in SQLite
-            // Agent memories: read from fold/
-            if memory.content.is_none() || memory.content.as_ref().is_some_and(|c| c.is_empty()) {
-                match self.fold_storage.read_memory(&project_root, &vr.id).await {
-                    Ok((_, content)) => {
-                        memory.content = Some(content);
-                    }
-                    Err(e) => {
-                        debug!(
-                            memory_id = %vr.id,
-                            project_root = %project_root.display(),
-                            error = %e,
-                            "Failed to read memory content from fold/"
-                        );
-                    }
-                }
-            }
+            // Resolve content (fold/ for local agent memories, SQLite for everything else)
+            self.resolve_memory_content(&mut memory, &project, &project_root)
+                .await;
 
             // Calculate decay-adjusted strength
             let strength = calculate_strength(
@@ -1455,13 +1452,9 @@ Return JSON:
                 None => continue,
             };
 
-            // Resolve content if not already in SQLite (agent memories)
-            if memory.content.is_none() || memory.content.as_ref().is_some_and(|c| c.is_empty()) {
-                if let Ok((_, content)) = self.fold_storage.read_memory(&project_root, &vr.id).await
-                {
-                    memory.content = Some(content);
-                }
-            }
+            // Resolve content (fold/ for local agent memories only)
+            self.resolve_memory_content(&mut memory, &project, &project_root)
+                .await;
 
             let strength = calculate_strength(
                 memory.updated_at,
@@ -1498,16 +1491,9 @@ Return JSON:
                 None => continue,
             };
 
-            // Resolve content if not already in SQLite (agent memories)
-            if memory.content.is_none() || memory.content.as_ref().is_some_and(|c| c.is_empty()) {
-                if let Ok((_, content)) = self
-                    .fold_storage
-                    .read_memory(&project_root, &memory_id)
-                    .await
-                {
-                    memory.content = Some(content);
-                }
-            }
+            // Resolve content (fold/ for local agent memories only)
+            self.resolve_memory_content(&mut memory, &project, &project_root)
+                .await;
 
             let strength = calculate_strength(
                 memory.updated_at,
@@ -1578,17 +1564,14 @@ Return JSON:
                 continue;
             }
 
-            let memory = match self.get_without_tracking(project_id, &result.id).await? {
+            let mut memory = match self.get_without_tracking(project_id, &result.id).await? {
                 Some(m) => m,
                 None => continue,
             };
 
-            let content = self
-                .fold_storage
-                .read_memory(&project_root, &result.id)
-                .await
-                .map(|(_, c)| c)
-                .unwrap_or_default();
+            self.resolve_memory_content(&mut memory, &project, &project_root)
+                .await;
+            let content = memory.content.clone().unwrap_or_default();
 
             seen_ids.insert(result.id.clone());
             results.push(AgenticSearchResult {
@@ -1605,18 +1588,19 @@ Return JSON:
                     continue;
                 }
 
-                if let Ok(Some(neighbour)) = self.get_without_tracking(project_id, &link_id).await {
-                    if let Ok((_, neighbour_content)) =
-                        self.fold_storage.read_memory(&project_root, &link_id).await
-                    {
-                        seen_ids.insert(link_id.clone());
-                        results.push(AgenticSearchResult {
-                            memory: neighbour,
-                            content: neighbour_content,
-                            score: result.score * 0.8, // Slightly lower score for neighbours
-                            is_neighbour: true,
-                        });
-                    }
+                if let Ok(Some(mut neighbour)) =
+                    self.get_without_tracking(project_id, &link_id).await
+                {
+                    self.resolve_memory_content(&mut neighbour, &project, &project_root)
+                        .await;
+                    let neighbour_content = neighbour.content.clone().unwrap_or_default();
+                    seen_ids.insert(link_id.clone());
+                    results.push(AgenticSearchResult {
+                        memory: neighbour,
+                        content: neighbour_content,
+                        score: result.score * 0.8, // Slightly lower score for neighbours
+                        is_neighbour: true,
+                    });
                 }
             }
         }
@@ -1708,25 +1692,25 @@ Return JSON:
             }
             visited.insert(id.clone());
 
-            if let Ok(Some(related_memory)) = self.get_without_tracking(project_id, &id).await {
-                if let Ok((_, related_content)) =
-                    self.fold_storage.read_memory(&project_root, &id).await
-                {
-                    // Add links to queue for next depth
-                    if current_depth < depth {
-                        let next_links = self.get_linked_memory_ids(&id).await?;
-                        for link_id in next_links {
-                            if !visited.contains(&link_id) {
-                                queue.push((link_id, current_depth + 1));
-                            }
+            if let Ok(Some(mut related_memory)) = self.get_without_tracking(project_id, &id).await {
+                self.resolve_memory_content(&mut related_memory, &project, &project_root)
+                    .await;
+                let related_content = related_memory.content.clone().unwrap_or_default();
+
+                // Add links to queue for next depth
+                if current_depth < depth {
+                    let next_links = self.get_linked_memory_ids(&id).await?;
+                    for link_id in next_links {
+                        if !visited.contains(&link_id) {
+                            queue.push((link_id, current_depth + 1));
                         }
                     }
-
-                    related.push(MemoryWithContent {
-                        memory: related_memory,
-                        content: related_content,
-                    });
                 }
+
+                related.push(MemoryWithContent {
+                    memory: related_memory,
+                    content: related_content,
+                });
             }
         }
 
@@ -1739,19 +1723,16 @@ Return JSON:
 
         for result in similar {
             if !visited.contains(&result.id) {
-                if let Ok(Some(sim_memory)) =
+                if let Ok(Some(mut sim_memory)) =
                     self.get_without_tracking(project_id, &result.id).await
                 {
-                    if let Ok((_, sim_content)) = self
-                        .fold_storage
-                        .read_memory(&project_root, &result.id)
-                        .await
-                    {
-                        related.push(MemoryWithContent {
-                            memory: sim_memory,
-                            content: sim_content,
-                        });
-                    }
+                    self.resolve_memory_content(&mut sim_memory, &project, &project_root)
+                        .await;
+                    let sim_content = sim_memory.content.clone().unwrap_or_default();
+                    related.push(MemoryWithContent {
+                        memory: sim_memory,
+                        content: sim_content,
+                    });
                 }
             }
         }
@@ -1954,17 +1935,8 @@ Return JSON:
             if let Ok(project) = crate::db::get_project(&self.db, &first.project_id).await {
                 let project_root = std::path::PathBuf::from(&project.root_path);
                 for memory in &mut memories {
-                    if memory.content.is_none()
-                        || memory.content.as_ref().is_some_and(|c| c.is_empty())
-                    {
-                        if let Ok((_, content)) = self
-                            .fold_storage
-                            .read_memory(&project_root, &memory.id)
-                            .await
-                        {
-                            memory.content = Some(content);
-                        }
-                    }
+                    self.resolve_memory_content(memory, &project, &project_root)
+                        .await;
                 }
             }
         }
