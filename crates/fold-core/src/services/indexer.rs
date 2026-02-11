@@ -133,10 +133,9 @@ const LANGUAGE_MAP: &[(&str, &str)] = &[
     (".properties", "properties"),
 ];
 
-/// Default concurrency limit for indexing.
-/// Kept conservative (2) to avoid OOM in memory-constrained environments.
+/// Default concurrency limit for indexing (files processed in parallel within a job).
 /// Override with the INDEXING_CONCURRENCY environment variable.
-const DEFAULT_CONCURRENCY: usize = 2;
+const DEFAULT_CONCURRENCY: usize = 3;
 
 /// Service for indexing codebases into memories.
 #[derive(Clone)]

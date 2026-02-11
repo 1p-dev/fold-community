@@ -496,6 +496,39 @@ pub async fn claim_job(pool: &DbPool, worker_id: &str) -> Result<Option<Job>> {
     Ok(job)
 }
 
+/// Atomically claim the next available non-indexing job.
+///
+/// Same as `claim_job` but excludes memory-heavy indexing job types
+/// (index_repo, reindex_repo). Used when the indexing slot is full
+/// to keep processing lightweight jobs without blocking.
+pub async fn claim_non_indexing_job(pool: &DbPool, worker_id: &str) -> Result<Option<Job>> {
+    let job = sqlx::query_as::<_, Job>(
+        r#"
+        UPDATE jobs SET
+            status = 'running',
+            started_at = datetime('now'),
+            locked_at = datetime('now'),
+            locked_by = ?
+        WHERE id = (
+            SELECT id FROM jobs
+            WHERE status IN ('pending', 'retry')
+            AND type NOT IN ('index_repo', 'reindex_repo')
+            AND (scheduled_at IS NULL OR datetime(scheduled_at) <= datetime('now'))
+            ORDER BY priority DESC, created_at ASC
+            LIMIT 1
+        )
+        AND status IN ('pending', 'retry')
+        RETURNING *
+        "#,
+    )
+    .bind(worker_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(Error::Database)?;
+
+    Ok(job)
+}
+
 /// Atomically claim a specific job by ID.
 pub async fn claim_job_by_id(pool: &DbPool, job_id: &str, worker_id: &str) -> Result<Option<Job>> {
     let job = sqlx::query_as::<_, Job>(

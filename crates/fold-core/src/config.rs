@@ -214,7 +214,7 @@ impl Config {
                 repos_path: env_or("REPOS_PATH", "/data/repos"),
             },
             indexing: IndexingConfig {
-                concurrency_limit: env_or("INDEXING_CONCURRENCY", "2").parse().unwrap_or(2),
+                concurrency_limit: env_or("INDEXING_CONCURRENCY", "3").parse().unwrap_or(3),
             },
         }
     }

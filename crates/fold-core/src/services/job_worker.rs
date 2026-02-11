@@ -9,6 +9,7 @@
 //! - Heartbeat to prevent job timeouts
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,11 @@ const REPO_POLL_INTERVAL_SECS: u64 = 300;
 /// How often to check for provider availability and resume paused jobs (seconds)
 const PROVIDER_CHECK_INTERVAL_SECS: u64 = 30;
 
+/// Maximum indexing jobs to run concurrently across all projects.
+/// Indexing jobs (IndexRepo, ReindexRepo) are memory-intensive, so they are
+/// serialised to prevent OOM when multiple projects trigger indexing at once.
+const MAX_CONCURRENT_INDEXING_JOBS: usize = 1;
+
 /// Background job worker service.
 #[derive(Clone)]
 pub struct JobWorker {
@@ -59,6 +65,8 @@ struct JobWorkerInner {
     events: Arc<EventBroadcaster>,
     running: RwLock<bool>,
     active_jobs: RwLock<usize>,
+    /// Number of memory-heavy indexing jobs currently running
+    active_indexing_jobs: AtomicUsize,
     worker_id: String,
     /// Tracks whether providers are currently available
     providers_available: RwLock<bool>,
@@ -96,6 +104,7 @@ impl JobWorker {
                 events,
                 running: RwLock::new(false),
                 active_jobs: RwLock::new(0),
+                active_indexing_jobs: AtomicUsize::new(0),
                 worker_id,
                 providers_available: RwLock::new(true),
                 repos_path,
@@ -106,6 +115,26 @@ impl JobWorker {
     /// Get the worker ID.
     pub fn worker_id(&self) -> &str {
         &self.inner.worker_id
+    }
+
+    /// Resolve a valid access token for a project.
+    ///
+    /// If the project has a `connected_account_id`, looks up the connected
+    /// account and refreshes the GitHub App token if it has expired.
+    /// Falls back to the project's stored `access_token` for legacy tokens
+    /// or projects without a connected account.
+    async fn resolve_project_token(&self, project: &db::Project) -> Result<String> {
+        if let Some(ref account_id) = project.connected_account_id {
+            if let Some(account) = db::get_connected_account(&self.inner.db, account_id).await? {
+                return crate::services::get_valid_token(&self.inner.db, &account).await;
+            }
+            warn!(
+                project = %project.full_name(),
+                connected_account_id = %account_id,
+                "Connected account not found, falling back to project access_token"
+            );
+        }
+        Ok(project.access_token.clone().unwrap_or_default())
     }
 
     /// Start the job worker background loop.
@@ -383,7 +412,7 @@ impl JobWorker {
             Error::Internal("Project has no remote_repo configured".into())
         })?;
         let branch = project.remote_branch.as_deref().unwrap_or("main");
-        let access_token = project.access_token.as_deref().unwrap_or("");
+        let access_token = self.resolve_project_token(&project).await?;
 
         // Fetch commits from GitHub since last sync
         let commits = self
@@ -395,7 +424,7 @@ impl JobWorker {
                 Some(branch),
                 project.last_commit_sha.as_deref(),
                 100,
-                access_token,
+                &access_token,
             )
             .await
             .map_err(|e| Error::Internal(format!("Failed to fetch commits: {}", e)))?;
@@ -455,15 +484,34 @@ impl JobWorker {
     }
 
     /// Atomically claim a job and process it.
+    ///
+    /// Serialises indexing jobs: when an indexing job is already running,
+    /// only lightweight (non-indexing) jobs will be claimed. This prevents
+    /// multiple projects from indexing simultaneously and exhausting memory.
     async fn claim_and_process(&self) -> Result<bool> {
-        // Atomically claim the next available job
-        let job = match db::claim_job(&self.inner.db, &self.inner.worker_id).await? {
-            Some(job) => job,
-            None => return Ok(false),
+        // Check if we can accept another indexing job
+        let indexing_active = self.inner.active_indexing_jobs.load(Ordering::Relaxed);
+        let job = if indexing_active >= MAX_CONCURRENT_INDEXING_JOBS {
+            // Indexing slot full -- only claim lightweight jobs
+            match db::claim_non_indexing_job(&self.inner.db, &self.inner.worker_id).await? {
+                Some(job) => job,
+                None => return Ok(false),
+            }
+        } else {
+            match db::claim_job(&self.inner.db, &self.inner.worker_id).await? {
+                Some(job) => job,
+                None => return Ok(false),
+            }
         };
 
         // Increment active job count
         *self.inner.active_jobs.write().await += 1;
+
+        // Track indexing jobs separately
+        let is_indexing = Self::is_indexing_job(&job.job_type);
+        if is_indexing {
+            self.inner.active_indexing_jobs.fetch_add(1, Ordering::Relaxed);
+        }
 
         // Spawn job processing (don't block the loop)
         let worker = self.clone();
@@ -579,6 +627,9 @@ impl JobWorker {
 
             // Decrement active job count
             *worker.inner.active_jobs.write().await -= 1;
+            if is_indexing {
+                worker.inner.active_indexing_jobs.fetch_sub(1, Ordering::Relaxed);
+            }
         });
 
         Ok(true)
@@ -610,6 +661,15 @@ impl JobWorker {
                 }
             }
         }
+    }
+
+    /// Check if a job type is a memory-heavy indexing job.
+    /// These are serialised (max 1 at a time) to prevent OOM.
+    fn is_indexing_job(job_type: &str) -> bool {
+        matches!(
+            JobType::from_str(job_type),
+            Some(JobType::IndexRepo) | Some(JobType::ReindexRepo)
+        )
     }
 
     /// Check if a job type requires LLM/embedding providers.
@@ -834,7 +894,7 @@ impl JobWorker {
             let owner = project.remote_owner.as_deref().unwrap_or("");
             let repo = project.remote_repo.as_deref().unwrap_or("");
             let branch = project.remote_branch.as_deref().unwrap_or("main");
-            let access_token = project.access_token.as_deref().unwrap_or("");
+            let access_token = self.resolve_project_token(&project).await?;
 
             // Get the path where the repo will be cloned
             let clone_path = self.inner.git_local.get_repo_path(&project.slug, owner, repo);
@@ -850,7 +910,7 @@ impl JobWorker {
                         owner,
                         repo,
                         branch,
-                        access_token,
+                        &access_token,
                         &project.provider,
                     )
                     .await?;
@@ -863,7 +923,7 @@ impl JobWorker {
                 .pull_repo(
                     &clone_path,
                     branch,
-                    access_token,
+                    &access_token,
                     &project.provider,
                 )
                 .await
@@ -1130,7 +1190,7 @@ impl JobWorker {
             let owner = project.remote_owner.as_deref().unwrap_or("");
             let repo = project.remote_repo.as_deref().unwrap_or("");
             let branch = project.remote_branch.as_deref().unwrap_or("main");
-            let access_token = project.access_token.as_deref().unwrap_or("");
+            let access_token = self.resolve_project_token(&project).await?;
 
             // Get the path where the repo will be cloned
             let clone_path = self.inner.git_local.get_repo_path(&project.slug, owner, repo);
@@ -1146,7 +1206,7 @@ impl JobWorker {
                         owner,
                         repo,
                         branch,
-                        access_token,
+                        &access_token,
                         &project.provider,
                     )
                     .await?;
@@ -1195,12 +1255,12 @@ impl JobWorker {
                 .await?;
 
             let branch = project.remote_branch.as_deref().unwrap_or("main");
-            let access_token = project.access_token.as_deref().unwrap_or("");
+            let access_token = self.resolve_project_token(&project).await?;
 
             if let Err(e) = self
                 .inner
                 .git_local
-                .pull_repo(&path, branch, access_token, &project.provider)
+                .pull_repo(&path, branch, &access_token, &project.provider)
                 .await
             {
                 self.log_job(
@@ -1357,7 +1417,7 @@ impl JobWorker {
             Error::Internal("Project has no remote_repo configured".into())
         })?;
         let branch = project.remote_branch.as_deref().unwrap_or("main");
-        let access_token = project.access_token.as_deref().unwrap_or("");
+        let access_token = self.resolve_project_token(&project).await?;
 
         // Get recent commits
         let commits = self
@@ -1369,7 +1429,7 @@ impl JobWorker {
                 Some(branch),
                 None,
                 100,
-                access_token,
+                &access_token,
             )
             .await
             .map_err(|e| Error::Internal(format!("Failed to get commits: {}", e)))?;
@@ -1444,7 +1504,7 @@ impl JobWorker {
             Error::Internal("Project has no remote_repo configured".into())
         })?;
         let branch = project.remote_branch.as_deref().unwrap_or("main");
-        let access_token = project.access_token.as_deref().unwrap_or("");
+        let access_token = self.resolve_project_token(&project).await?;
 
         // Read limit from payload (default 100)
         let payload: serde_json::Value = job
@@ -1487,7 +1547,7 @@ impl JobWorker {
                 Some(branch),
                 since.as_deref(),
                 limit,
-                access_token,
+                &access_token,
             )
             .await
             .map_err(|e| Error::Internal(format!("Failed to fetch commits: {}", e)))?;
