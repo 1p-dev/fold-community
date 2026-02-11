@@ -349,7 +349,7 @@ async fn create_llm(
     Json(req): Json<CreateLlmProviderRequest>,
 ) -> Result<Json<LlmProviderResponse>> {
     // Validate provider name
-    let valid_names = ["gemini", "openai", "anthropic", "openrouter", "claudecode"];
+    let valid_names = ["gemini", "openai", "anthropic", "openrouter", "claudecode", "openai_compat"];
     if !valid_names.contains(&req.name.as_str()) {
         return Err(Error::Validation(format!(
             "Invalid provider name '{}'. Must be one of: {:?}",
