@@ -525,12 +525,20 @@ async fn test_llm(
         .await?
         .ok_or_else(|| Error::NotFound(format!("LLM provider not found: {}", id)))?;
 
-    // Check if provider has credentials
+    // Resolve provider_type early for credential checking
+    let provider_type_for_cred = provider
+        .config_json()
+        .ok()
+        .and_then(|c| c.get("provider_type").and_then(|t| t.as_str()).map(String::from))
+        .unwrap_or_else(|| provider.name.clone());
+
+    // Check if provider has credentials (some types like openai_compat don't require them)
+    let no_auth_required = matches!(provider_type_for_cred.as_str(), "ollama" | "openai_compat");
     let api_key = provider
         .api_key
         .as_ref()
         .or(provider.oauth_access_token.as_ref());
-    if api_key.is_none() {
+    if api_key.is_none() && !no_auth_required {
         return Ok(Json(ProviderTestResponse {
             success: false,
             message: "No credentials configured".to_string(),
@@ -542,26 +550,39 @@ async fn test_llm(
             usage: None,
         }));
     }
-    let api_key = api_key.unwrap();
+    let api_key_str;
+    let api_key: &str = match api_key {
+        Some(k) => k.as_str(),
+        None => {
+            api_key_str = String::new();
+            &api_key_str
+        }
+    };
 
     // Get model with default fallback
     let model = provider
         .model()
-        .unwrap_or_else(|| default_model_for_provider(&provider.name));
+        .unwrap_or_else(|| default_model_for_provider(&provider_type_for_cred));
 
     let client = reqwest::Client::new();
     let start = Instant::now();
 
     // Test based on provider type
-    let result = match provider.name.as_str() {
+    let result = match provider_type_for_cred.as_str() {
         "gemini" => test_gemini_llm(&client, api_key, &model).await,
         "openai" => test_openai_llm(&client, api_key, &model).await,
         "anthropic" => test_anthropic_llm(&client, api_key, &model).await,
         "claudecode" => test_claudecode_llm(&client, api_key, &model).await,
         "openrouter" => test_openrouter_llm(&client, api_key, &model).await,
+        "openai_compat" => {
+            let base_url = provider
+                .endpoint()
+                .unwrap_or_else(|| "http://localhost:8080/v1".to_string());
+            test_openai_compat_llm(&client, &base_url, api_key, &model).await
+        }
         _ => Err((
             "UNSUPPORTED_PROVIDER".to_string(),
-            format!("Unknown provider: {}", provider.name),
+            format!("Unknown provider type: {} (name: {})", provider_type_for_cred, provider.name),
         )),
     };
 
@@ -599,6 +620,7 @@ fn default_model_for_provider(provider: &str) -> String {
         "anthropic" => "claude-3-5-sonnet-20241022".to_string(),
         "claudecode" => "claude-3-5-haiku-20241022".to_string(),
         "openrouter" => "openai/gpt-4o-mini".to_string(),
+        "openai_compat" => "default".to_string(),
         _ => "unknown".to_string(),
     }
 }
@@ -693,6 +715,61 @@ async fn test_openai_llm(
     let response = client
         .post("https://api.openai.com/v1/chat/completions")
         .header("Authorization", format!("Bearer {}", api_key))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| ("REQUEST_FAILED".to_string(), e.to_string()))?;
+
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let error_text = response.text().await.unwrap_or_default();
+        return Err((format!("HTTP_{}", status), error_text));
+    }
+
+    let json: JsonValue = response
+        .json()
+        .await
+        .map_err(|e| ("PARSE_ERROR".to_string(), e.to_string()))?;
+
+    let text = json["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+
+    let usage = ProviderTestUsage {
+        input_tokens: json["usage"]["prompt_tokens"].as_i64(),
+        output_tokens: json["usage"]["completion_tokens"].as_i64(),
+        total_tokens: json["usage"]["total_tokens"].as_i64(),
+    };
+
+    Ok((text, usage))
+}
+
+/// Test OpenAI-compatible LLM API (CLI Proxy API, LiteLLM, LocalAI, vLLM, etc.)
+async fn test_openai_compat_llm(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+) -> std::result::Result<(String, ProviderTestUsage), (String, String)> {
+    let body = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "Say 'Hello' and nothing else."}],
+        "max_tokens": 10
+    });
+
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+
+    let mut request = client
+        .post(&url)
+        .header("Content-Type", "application/json");
+
+    // Only add auth header if an API key is provided
+    if !api_key.is_empty() {
+        request = request.header("Authorization", format!("Bearer {}", api_key));
+    }
+
+    let response = request
         .json(&body)
         .send()
         .await

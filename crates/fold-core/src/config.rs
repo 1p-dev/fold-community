@@ -124,7 +124,11 @@ pub struct LlmConfig {
 
 #[derive(Debug, Clone)]
 pub struct LlmProvider {
+    /// Unique name/label for this provider instance
     pub name: String,
+    /// Provider type for API format dispatch (e.g. "anthropic", "openai", "openai_compat").
+    /// When None, falls back to `name`.
+    pub provider_type: Option<String>,
     pub base_url: String,
     pub model: String,
     pub api_key: String,
@@ -214,7 +218,7 @@ impl Config {
                 repos_path: env_or("REPOS_PATH", "/data/repos"),
             },
             indexing: IndexingConfig {
-                concurrency_limit: env_or("INDEXING_CONCURRENCY", "3").parse().unwrap_or(3),
+                concurrency_limit: env_or("INDEXING_CONCURRENCY", "4").parse().unwrap_or(4),
             },
         }
     }
@@ -307,8 +311,17 @@ impl Config {
     }
 
     /// Parse LLM providers from environment.
-    /// Supports Anthropic, OpenRouter, and OpenAI with automatic fallback ordering.
-    /// Gemini LLM can be added manually via API if needed.
+    ///
+    /// Supports two patterns:
+    /// 1. **Legacy shorthand**: `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`,
+    ///    `OPENAI_COMPAT_BASE_URL` -- each creates one provider of the named type.
+    /// 2. **Dynamic pattern**: `LLM_PROVIDER_{LABEL}_{FIELD}` -- allows multiple providers
+    ///    of the same type with different models/endpoints. Fields:
+    ///    - `TYPE` (required): anthropic, openai, openrouter, openai_compat, gemini
+    ///    - `BASE_URL`: endpoint URL (defaults based on type)
+    ///    - `MODEL`: model name (defaults based on type)
+    ///    - `API_KEY`: authentication key (optional for openai_compat)
+    ///    - `PRIORITY`: fallback order, lower = higher priority (default: 10)
     fn parse_llm_providers() -> Vec<LlmProvider> {
         let mut providers = Vec::new();
 
@@ -316,6 +329,7 @@ impl Config {
         if let Ok(api_key) = env::var("ANTHROPIC_API_KEY") {
             providers.push(LlmProvider {
                 name: "anthropic".to_string(),
+                provider_type: None,
                 base_url: "https://api.anthropic.com/v1".to_string(),
                 model: env_or("ANTHROPIC_MODEL", "claude-3-5-haiku-20241022"),
                 api_key,
@@ -327,6 +341,7 @@ impl Config {
         if let Ok(api_key) = env::var("OPENROUTER_API_KEY") {
             providers.push(LlmProvider {
                 name: "openrouter".to_string(),
+                provider_type: None,
                 base_url: "https://openrouter.ai/api/v1".to_string(),
                 model: env_or("OPENROUTER_MODEL", "meta-llama/llama-3-8b-instruct:free"),
                 api_key,
@@ -338,10 +353,96 @@ impl Config {
         if let Ok(api_key) = env::var("OPENAI_API_KEY") {
             providers.push(LlmProvider {
                 name: "openai".to_string(),
+                provider_type: None,
                 base_url: "https://api.openai.com/v1".to_string(),
                 model: env_or("OPENAI_MODEL", "gpt-4o-mini"),
                 api_key,
                 priority: 3,
+            });
+        }
+
+        // OpenAI-compatible / generic v1 endpoint (priority 4)
+        // Works with CLI Proxy API, LiteLLM, LocalAI, vLLM, etc.
+        if let Ok(base_url) = env::var("OPENAI_COMPAT_BASE_URL") {
+            let api_key = env::var("OPENAI_COMPAT_API_KEY").unwrap_or_default();
+            let priority = env_or("OPENAI_COMPAT_PRIORITY", "4")
+                .parse()
+                .unwrap_or(4);
+            providers.push(LlmProvider {
+                name: "openai_compat".to_string(),
+                provider_type: Some("openai_compat".to_string()),
+                base_url,
+                model: env_or("OPENAI_COMPAT_MODEL", "default"),
+                api_key,
+                priority,
+            });
+        }
+
+        // Dynamic providers: LLM_PROVIDER_{LABEL}_{FIELD}
+        let mut label_names: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+
+        for (key, _) in env::vars() {
+            if let Some(rest) = key.strip_prefix("LLM_PROVIDER_") {
+                if let Some(idx) = rest.find('_') {
+                    let label = rest[..idx].to_lowercase();
+                    label_names.insert(label);
+                }
+            }
+        }
+
+        for label in label_names {
+            let prefix = format!("LLM_PROVIDER_{}_", label.to_uppercase());
+
+            let provider_type = match env::var(format!("{}TYPE", prefix)) {
+                Ok(t) => t.to_lowercase(),
+                Err(_) => continue, // TYPE is required
+            };
+
+            let default_base_url = match provider_type.as_str() {
+                "gemini" => "https://generativelanguage.googleapis.com/v1beta",
+                "anthropic" => "https://api.anthropic.com/v1",
+                "openrouter" => "https://openrouter.ai/api/v1",
+                "openai" => "https://api.openai.com/v1",
+                _ => "", // openai_compat and others: must provide BASE_URL
+            };
+
+            let base_url =
+                env::var(format!("{}BASE_URL", prefix)).unwrap_or(default_base_url.to_string());
+
+            if base_url.is_empty() {
+                tracing::warn!(
+                    label = %label,
+                    provider_type = %provider_type,
+                    "Skipping LLM provider: BASE_URL is required"
+                );
+                continue;
+            }
+
+            let default_model = match provider_type.as_str() {
+                "gemini" => "gemini-1.5-flash",
+                "anthropic" => "claude-3-5-haiku-20241022",
+                "openrouter" => "meta-llama/llama-3-8b-instruct:free",
+                "openai" => "gpt-4o-mini",
+                _ => "default",
+            };
+
+            let model = env::var(format!("{}MODEL", prefix)).unwrap_or(default_model.to_string());
+
+            let api_key = env::var(format!("{}API_KEY", prefix)).unwrap_or_default();
+
+            let priority: u8 = env::var(format!("{}PRIORITY", prefix))
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(10);
+
+            providers.push(LlmProvider {
+                name: label,
+                provider_type: Some(provider_type),
+                base_url,
+                model,
+                api_key,
+                priority,
             });
         }
 

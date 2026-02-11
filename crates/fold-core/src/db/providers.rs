@@ -787,10 +787,15 @@ pub async fn seed_llm_providers_from_env(
     let mut results = Vec::new();
 
     for provider in providers {
-        let config = serde_json::json!({
+        let mut config = serde_json::json!({
             "model": provider.model,
             "endpoint": provider.base_url,
         });
+
+        // Store provider_type in config when it differs from name
+        if let Some(ref pt) = provider.provider_type {
+            config["provider_type"] = serde_json::json!(pt);
+        }
 
         let row = upsert_llm_provider(
             pool,

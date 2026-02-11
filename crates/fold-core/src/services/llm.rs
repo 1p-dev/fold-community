@@ -1,6 +1,7 @@
 //! LLM service with multi-provider fallback.
 //!
-//! Supports Gemini, Anthropic (Claude), OpenRouter, and OpenAI with automatic fallback
+//! Supports Gemini, Anthropic (Claude), OpenRouter, OpenAI, and any OpenAI-compatible
+//! v1 endpoint (CLI Proxy API, LiteLLM, LocalAI, vLLM, etc.) with automatic fallback
 //! when rate limits are hit or providers fail.
 //!
 //! Providers are loaded from the database with fallback to environment variables
@@ -55,7 +56,11 @@ const ERROR_THRESHOLD: u32 = 3;
 #[derive(Debug, Clone)]
 pub struct RuntimeLlmProvider {
     pub id: String,
+    /// Unique name/label for this provider instance (e.g. "anthropic", "fast-proxy", "local-llama")
     pub name: String,
+    /// Provider type controls API format dispatch (e.g. "anthropic", "gemini", "openai_compat").
+    /// Falls back to `name` when not explicitly set in config.
+    pub provider_type: String,
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
@@ -72,9 +77,12 @@ impl RuntimeLlmProvider {
     }
 
     /// Check if provider has valid credentials.
-    /// Ollama doesn't require authentication, so it always returns true for Ollama.
+    /// Ollama and openai_compat don't require authentication.
     pub fn has_credentials(&self) -> bool {
-        self.name == "ollama" || self.api_key.is_some() || self.oauth_access_token.is_some()
+        self.provider_type == "ollama"
+            || self.provider_type == "openai_compat"
+            || self.api_key.is_some()
+            || self.oauth_access_token.is_some()
     }
 }
 
@@ -82,19 +90,27 @@ impl From<LlmProviderRow> for RuntimeLlmProvider {
     fn from(row: LlmProviderRow) -> Self {
         let config = row.config_json().unwrap_or(json!({}));
 
+        // provider_type from config, falling back to name for backwards compatibility
+        let provider_type = config
+            .get("provider_type")
+            .and_then(|t| t.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| row.name.clone());
+
         Self {
             id: row.id,
             name: row.name.clone(),
+            provider_type: provider_type.clone(),
             base_url: config
                 .get("endpoint")
                 .and_then(|e| e.as_str())
                 .map(String::from)
-                .unwrap_or_else(|| default_endpoint(&row.name)),
+                .unwrap_or_else(|| default_endpoint(&provider_type)),
             model: config
                 .get("model")
                 .and_then(|m| m.as_str())
                 .map(String::from)
-                .unwrap_or_else(|| default_model(&row.name)),
+                .unwrap_or_else(|| default_model(&provider_type)),
             api_key: row.api_key,
             oauth_access_token: row.oauth_access_token,
             priority: row.priority,
@@ -109,6 +125,7 @@ fn default_endpoint(name: &str) -> String {
         "anthropic" | "claudecode" => "https://api.anthropic.com/v1".to_string(),
         "openrouter" => "https://openrouter.ai/api/v1".to_string(),
         "openai" => "https://api.openai.com/v1".to_string(),
+        "openai_compat" => "http://localhost:8080/v1".to_string(),
         _ => "https://api.openai.com/v1".to_string(),
     }
 }
@@ -120,6 +137,7 @@ fn default_model(name: &str) -> String {
         "anthropic" | "claudecode" => "claude-3-5-haiku-20241022".to_string(),
         "openrouter" => "meta-llama/llama-3-8b-instruct:free".to_string(),
         "openai" => "gpt-4o-mini".to_string(),
+        "openai_compat" => "default".to_string(),
         _ => "gpt-4o-mini".to_string(),
     }
 }
@@ -301,9 +319,14 @@ impl LlmService {
             .map(|p| RuntimeLlmProvider {
                 id: String::new(),
                 name: p.name.clone(),
+                provider_type: p.provider_type.clone().unwrap_or_else(|| p.name.clone()),
                 base_url: p.base_url.clone(),
                 model: p.model.clone(),
-                api_key: Some(p.api_key.clone()),
+                api_key: if p.api_key.is_empty() {
+                    None
+                } else {
+                    Some(p.api_key.clone())
+                },
                 oauth_access_token: None,
                 priority: p.priority as i32,
             })
@@ -523,17 +546,24 @@ impl LlmService {
         prompt: &str,
         max_tokens: u32,
     ) -> Result<String> {
-        let auth_token = provider
-            .auth_token()
-            .ok_or_else(|| Error::Llm(format!("No credentials for provider {}", provider.name)))?;
+        let auth_token = provider.auth_token();
+
+        // Providers that require auth must have a token
+        if !provider.has_credentials() && auth_token.is_none() {
+            return Err(Error::Llm(format!(
+                "No credentials for provider {}",
+                provider.name
+            )));
+        }
 
         debug!(
             provider = %provider.name,
+            provider_type = %provider.provider_type,
             model = %provider.model,
             "Calling LLM provider"
         );
 
-        let (url, body) = match provider.name.as_str() {
+        let (url, body) = match provider.provider_type.as_str() {
             "gemini" => self.build_gemini_request(provider, prompt, max_tokens),
             "anthropic" | "claudecode" => {
                 self.build_anthropic_request(provider, prompt, max_tokens)
@@ -547,13 +577,14 @@ impl LlmService {
             .post(&url)
             .header("Content-Type", "application/json");
 
-        // Add authentication header based on provider
-        request = match provider.name.as_str() {
+        // Add authentication header based on provider type
+        request = match provider.provider_type.as_str() {
             "anthropic" => {
+                let token = auth_token.unwrap();
                 // Check if using OAuth token (requires beta header)
                 if provider.oauth_access_token.is_some() {
                     request
-                        .header("Authorization", format!("Bearer {}", auth_token))
+                        .header("Authorization", format!("Bearer {}", token))
                         .header("anthropic-version", "2023-06-01")
                         .header(
                             "anthropic-beta",
@@ -561,21 +592,29 @@ impl LlmService {
                         )
                 } else {
                     request
-                        .header("x-api-key", auth_token)
+                        .header("x-api-key", token)
                         .header("anthropic-version", "2023-06-01")
                 }
             }
             "claudecode" => {
+                let token = auth_token.unwrap();
                 // Claude Code always uses OAuth tokens from ~/.claude
                 request
-                    .header("Authorization", format!("Bearer {}", auth_token))
+                    .header("Authorization", format!("Bearer {}", token))
                     .header("anthropic-version", "2023-06-01")
                     .header(
                         "anthropic-beta",
                         "oauth-2025-04-20, claude-code-20250219, interleaved-thinking-2025-05-14",
                     )
             }
-            _ => request.header("Authorization", format!("Bearer {}", auth_token)),
+            _ => {
+                // Add Bearer token if available, skip for no-auth providers
+                if let Some(token) = auth_token {
+                    request.header("Authorization", format!("Bearer {}", token))
+                } else {
+                    request
+                }
+            }
         };
 
         let response = request
