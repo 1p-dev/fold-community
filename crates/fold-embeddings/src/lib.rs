@@ -1022,12 +1022,12 @@ impl EmbeddingService {
         provider: &RuntimeEmbeddingProvider,
         texts: &[String],
     ) -> Result<Vec<Vec<f32>>> {
-        let url = format!("{}/api/embeddings", provider.base_url);
+        // Use /api/embed (newer batch API) with `input` array
+        let url = format!("{}/api/embed", provider.base_url);
 
-        // Use batch API with prompts array for better performance
         let body = json!({
             "model": provider.model,
-            "prompts": texts
+            "input": texts
         });
 
         let response = self
@@ -1039,7 +1039,6 @@ impl EmbeddingService {
             .await
             .map_err(|e| Error::Internal(format!("Ollama batch request failed: {}", e)))?;
 
-        // Parse response flexibly to handle both batch and single formats
         let resp: serde_json::Value = response
             .json()
             .await
@@ -1050,17 +1049,10 @@ impl EmbeddingService {
             return Err(Error::Provider(format!("Ollama error: {}", error)));
         }
 
-        // Try batch embeddings response first
+        // /api/embed returns { "embeddings": [[...], [...], ...] }
         if let Some(embeddings) = resp.get("embeddings") {
             return serde_json::from_value::<Vec<Vec<f32>>>(embeddings.clone())
                 .map_err(|e| Error::Internal(format!("Failed to parse embeddings: {}", e)));
-        }
-
-        // Fallback to single embedding format for compatibility
-        if let Some(embedding) = resp.get("embedding") {
-            if let Ok(emb) = serde_json::from_value::<Vec<f32>>(embedding.clone()) {
-                return Ok(vec![emb]);
-            }
         }
 
         Err(Error::Internal(

@@ -5,8 +5,8 @@
 //! using hash-based storage for deduplication.
 //!
 //! Also extracts semantic chunks (functions, classes, sections) using tree-sitter
-//! AST parsing for code and heading-based splitting for markdown. Chunks are
-//! stored in SQLite and Qdrant for fine-grained search.
+//! AST parsing for code and text-splitter for prose. Each chunk becomes its own
+//! Memory with the same file_path as the source file, enabling fine-grained search.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -19,21 +19,16 @@ use sha2::{Digest, Sha256};
 use tokio::fs;
 use tracing::{debug, info, warn};
 
-use crate::db::{self, DbPool};
 use crate::error::{Error, Result};
-use crate::models::{ChunkCreate, Memory, MemoryCreate, MemorySource, MemoryType, Project};
+use crate::models::{Memory, MemoryCreate, MemorySource, MemoryType, Project};
 
 use super::{
-    ChunkerService, CodeChunk, EmbeddingService, FoldStorageService, LinkerService,
-    LlmService, MemoryService, QdrantService,
+    ChunkerService, FoldStorageService, LinkerService,
+    LlmService, MemoryService,
 };
 
 /// Maximum file size to index (2MB)
 const MAX_FILE_SIZE: usize = 2_000_000;
-
-/// Files above this threshold use the large-file indexing path
-/// (chunk-first, per-chunk LLM summarisation)
-const LARGE_FILE_THRESHOLD: usize = 100_000;
 
 /// Language detection by extension
 const LANGUAGE_MAP: &[(&str, &str)] = &[
@@ -153,12 +148,6 @@ pub struct IndexerService {
     concurrency_limit: usize,
     /// Chunker service for extracting semantic code chunks
     chunker: Arc<ChunkerService>,
-    /// Embedding service for vectorizing chunks
-    embedding: Option<Arc<EmbeddingService>>,
-    /// Qdrant service for storing chunk vectors
-    qdrant: Option<Arc<QdrantService>>,
-    /// Database pool for storing chunks
-    db: Option<DbPool>,
 }
 
 /// Progress callback for indexing
@@ -194,9 +183,6 @@ impl IndexerService {
             file_hashes: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             concurrency_limit: DEFAULT_CONCURRENCY,
             chunker: Arc::new(ChunkerService::new()),
-            embedding: None,
-            qdrant: None,
-            db: None,
         }
     }
 
@@ -214,9 +200,6 @@ impl IndexerService {
             file_hashes: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             concurrency_limit: DEFAULT_CONCURRENCY,
             chunker: Arc::new(ChunkerService::new()),
-            embedding: None,
-            qdrant: None,
-            db: None,
         }
     }
 
@@ -228,23 +211,6 @@ impl IndexerService {
     /// Set the concurrency limit for parallel file indexing.
     pub fn set_concurrency_limit(&mut self, limit: usize) {
         self.concurrency_limit = limit.max(1); // Ensure at least 1
-    }
-
-    /// Set services required for chunking (embedding, qdrant, and db).
-    pub fn set_chunk_services(
-        &mut self,
-        embedding: Arc<EmbeddingService>,
-        qdrant: Arc<QdrantService>,
-        db: DbPool,
-    ) {
-        self.embedding = Some(embedding);
-        self.qdrant = Some(qdrant);
-        self.db = Some(db);
-    }
-
-    /// Check if chunking services are configured.
-    pub fn chunking_enabled(&self) -> bool {
-        self.embedding.is_some() && self.qdrant.is_some() && self.db.is_some()
     }
 
     /// Detect programming language from file extension.
@@ -583,8 +549,6 @@ impl IndexerService {
             return Ok(false);
         }
 
-        let is_large_file = content.len() > LARGE_FILE_THRESHOLD;
-
         let rel_path = file_path
             .strip_prefix(root)
             .unwrap_or(file_path)
@@ -657,165 +621,23 @@ impl IndexerService {
             ));
         }
 
-        // Branch: large files get chunk-first indexing
-        if is_large_file {
-            return self
-                .index_large_file(
-                    &content,
-                    &rel_path,
-                    &language,
-                    &memory_id,
-                    &content_hash_value,
-                    file_path,
-                    root,
-                    project,
-                    author,
-                )
-                .await;
-        }
-
-        let code_summary = self
-            .llm
-            .summarize_code(&content, &rel_path, &language)
-            .await?;
-
-        let title = code_summary.title;
-        let summary_content = code_summary.summary;
-        let keywords = code_summary.keywords;
-        let tags = code_summary.tags;
-        let created_date = code_summary.created_date;
-
-        // Ensure we got a real summary, not empty
-        if summary_content.trim().is_empty() {
-            return Err(Error::Llm(
-                "LLM returned empty summary - cannot index without proper summarization"
-                    .to_string(),
-            ));
-        }
-
-        let mut metadata = HashMap::new();
-        metadata.insert(
-            "content_hash".to_string(),
-            serde_json::Value::String(content_hash_value.clone()),
-        );
-        metadata.insert(
-            "file_size".to_string(),
-            serde_json::Value::Number(content.len().into()),
-        );
-        metadata.insert(
-            "line_count".to_string(),
-            serde_json::Value::Number((content.lines().count()).into()),
-        );
-        if let Some(ref date) = created_date {
-            metadata.insert(
-                "original_date".to_string(),
-                serde_json::Value::String(date.clone()),
-            );
-        }
-
-        // Resolve dates from git history, LLM-extracted date, and filesystem timestamps
-        let resolved = Self::resolve_file_dates(
+        // Unified chunk-first indexing: chunk → summarise each chunk → synthesise overall summary.
+        // Every file goes through this path so the LLM sees the full content, never a truncated snippet.
+        self.index_file_chunked(
+            &content,
+            &rel_path,
+            &language,
+            &memory_id,
+            &content_hash_value,
             file_path,
             root,
-            created_date.as_deref(),
+            project,
+            author,
         )
-        .await;
-
-        let create = MemoryCreate {
-            id: Some(memory_id),
-            memory_type: MemoryType::Codebase,
-            content: summary_content.clone(),
-            author: author.map(String::from),
-            title: Some(title),
-            keywords,
-            tags,
-            context: Some(format!("Source file: {}", rel_path)),
-            file_path: Some(rel_path.clone()),
-            language: if language.is_empty() {
-                None
-            } else {
-                Some(language.clone())
-            },
-            source: Some(MemorySource::File),
-            metadata,
-            created_at: resolved.created_at,
-            updated_at: resolved.updated_at,
-            ..Default::default()
-        };
-
-        // Add memory to database and vector store
-        let memory = self
-            .memory_service
-            .add(&project.id, &project.slug, create, false)
-            .await?;
-
-        // Auto-link to related memories for holographic context
-        // NOTE: memory.add() already calls process_memory_evolution() which handles evolution-based linking.
-        // The linker service provides ADDITIONAL semantic similarity-based linking.
-        if let Some(ref linker) = self.linker {
-            info!(memory_id = %memory.id, "Starting auto-link for memory");
-            match linker
-                .auto_link(&project.id, &project.slug, &memory.id, 0.70)
-                .await
-            {
-                Ok(result) => {
-                    info!(
-                        memory_id = %memory.id,
-                        links_created = result.links_created,
-                        suggestions = result.suggestions.len(),
-                        "Auto-link completed"
-                    );
-                }
-                Err(e) => {
-                    warn!(memory_id = %memory.id, error = %e, "Auto-linking failed");
-                }
-            }
-        } else {
-            debug!(memory_id = %memory.id, "No linker configured, skipping auto-link");
-        }
-
-        // NOTE: The fold file write is handled by memory.add() via FoldStorageService.
-        // We removed the duplicate write here that was erasing the related_to links.
-        // The memory.add() call above already writes to fold/ with evolution-based links.
-
-        // Extract and store semantic chunks for fine-grained search
-        if self.chunking_enabled() {
-            match self
-                .process_chunks(&memory.id, &project.id, &project.slug, &content, &language)
-                .await
-            {
-                Ok(chunk_count) => {
-                    if chunk_count > 0 {
-                        debug!(
-                            memory_id = %memory.id,
-                            chunks = chunk_count,
-                            "Extracted and stored chunks"
-                        );
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        memory_id = %memory.id,
-                        error = %e,
-                        "Failed to process chunks (non-fatal)"
-                    );
-                }
-            }
-        }
-
-        // Update in-memory hash cache
-        {
-            let mut hashes = self.file_hashes.write().await;
-            let project_hashes = hashes
-                .entry(project.slug.clone())
-                .or_insert_with(HashMap::new);
-            project_hashes.insert(rel_path, content_hash_value);
-        }
-
-        Ok(true)
+        .await
     }
 
-    /// Index a large file using the chunk-first approach.
+    /// Index a file using the chunk-first approach.
     ///
     /// 1. Chunk the content using the chunker service
     /// 2. LLM summarises each chunk individually (title + summary)
@@ -823,7 +645,7 @@ impl IndexerService {
     /// 4. Create the Memory record with the file-level summary
     /// 5. Store chunks (with LLM-generated titles) and embed everything
     #[allow(clippy::too_many_arguments)]
-    async fn index_large_file(
+    async fn index_file_chunked(
         &self,
         content: &str,
         rel_path: &str,
@@ -838,18 +660,34 @@ impl IndexerService {
         info!(
             file = %rel_path,
             size = content.len(),
-            "Indexing large file via chunk-first path"
+            "Indexing file via chunk-first path"
         );
+
+        // Step 0: Delete all existing memories for this file path (summary + old chunks).
+        // This ensures a clean slate when re-indexing a changed file.
+        match self
+            .memory_service
+            .delete_by_file_path(&project.id, &project.slug, rel_path)
+            .await
+        {
+            Ok(deleted) if deleted > 0 => {
+                info!(file = %rel_path, deleted = deleted, "Cleaned up old memories for changed file");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(file = %rel_path, error = %e, "Failed to clean up old memories (proceeding anyway)");
+            }
+        }
 
         // Step 1: Chunk the content
         let mut code_chunks = self.chunker.chunk(content, language);
         if code_chunks.is_empty() {
-            warn!(file = %rel_path, "Large file produced no chunks");
+            warn!(file = %rel_path, "File produced no chunks");
             return Ok(false);
         }
 
         let total_chunks = code_chunks.len();
-        info!(file = %rel_path, chunks = total_chunks, "Chunked large file");
+        info!(file = %rel_path, chunks = total_chunks, "Chunked file");
 
         // Step 2: LLM summarises each chunk
         let mut chunk_summaries: Vec<(String, String)> = Vec::with_capacity(total_chunks);
@@ -914,7 +752,7 @@ impl IndexerService {
 
         if summary_content.trim().is_empty() {
             return Err(Error::Llm(
-                "LLM returned empty summary for large file".to_string(),
+                "LLM returned empty summary".to_string(),
             ));
         }
 
@@ -925,19 +763,11 @@ impl IndexerService {
             serde_json::Value::String(content_hash_value.to_string()),
         );
         metadata.insert(
-            "file_size".to_string(),
-            serde_json::Value::Number(content.len().into()),
-        );
-        metadata.insert(
-            "line_count".to_string(),
-            serde_json::Value::Number((content.lines().count()).into()),
-        );
-        metadata.insert(
-            "large_file".to_string(),
+            "is_file_summary".to_string(),
             serde_json::Value::Bool(true),
         );
         metadata.insert(
-            "section_count".to_string(),
+            "chunk_count".to_string(),
             serde_json::Value::Number(total_chunks.into()),
         );
         if let Some(ref date) = created_date {
@@ -962,7 +792,7 @@ impl IndexerService {
             title: Some(title),
             keywords,
             tags,
-            context: Some(format!("Source file: {} ({} sections, {} bytes)", rel_path, total_chunks, content.len())),
+            context: Some(format!("Source file: {} ({} chunks, {} bytes)", rel_path, total_chunks, content.len())),
             file_path: Some(rel_path.to_string()),
             language: if language.is_empty() {
                 None
@@ -985,7 +815,7 @@ impl IndexerService {
         info!(
             memory_id = %memory.id,
             file = %rel_path,
-            "Created memory for large file"
+            "Created memory for file"
         );
 
         // Auto-link
@@ -998,7 +828,7 @@ impl IndexerService {
                     info!(
                         memory_id = %memory.id,
                         links_created = result.links_created,
-                        "Auto-link completed for large file"
+                        "Auto-link completed"
                     );
                 }
                 Err(e) => {
@@ -1007,34 +837,102 @@ impl IndexerService {
             }
         }
 
-        // Step 7: Store chunks in DB and embed them
-        if self.chunking_enabled() {
+        // Step 7: Create chunk memories (each chunk becomes its own memory)
+        for (i, chunk) in code_chunks.iter().enumerate() {
+            let chunk_memory_id = Self::path_hash(&project.slug, &format!("{}#chunk-{}", rel_path, i));
+            let (chunk_title, chunk_summary) = chunk_summaries.get(i)
+                .map(|(t, s)| (t.clone(), s.clone()))
+                .unwrap_or_else(|| (
+                    chunk.node_name.clone().unwrap_or_else(|| format!("Chunk {}", i + 1)),
+                    String::new(),
+                ));
+
+            // Memory content = LLM summary (matching system convention: content is the summary,
+            // file_path + line_start/line_end point to the source).
+            // Embedding = raw text + summary combined (for accurate vector search).
+            let (chunk_content, chunk_embedding) = if chunk_summary.is_empty() {
+                (chunk.content.clone(), None)
+            } else {
+                let embedding_text = format!("{}\n\n{}", chunk.content, chunk_summary);
+                (chunk_summary, Some(embedding_text))
+            };
+
+            let mut chunk_metadata = HashMap::new();
+            chunk_metadata.insert(
+                "content_hash".to_string(),
+                serde_json::Value::String(content_hash_value.to_string()),
+            );
+            chunk_metadata.insert(
+                "chunk_index".to_string(),
+                serde_json::Value::Number(i.into()),
+            );
+            chunk_metadata.insert(
+                "node_type".to_string(),
+                serde_json::Value::String(chunk.node_type.clone()),
+            );
+            if let Some(ref name) = chunk.node_name {
+                chunk_metadata.insert(
+                    "node_name".to_string(),
+                    serde_json::Value::String(name.clone()),
+                );
+            }
+
+            let chunk_create = MemoryCreate {
+                id: Some(chunk_memory_id),
+                memory_type: MemoryType::Codebase,
+                content: chunk_content,
+                embedding_content: chunk_embedding,
+                author: author.map(String::from),
+                title: Some(chunk_title),
+                keywords: Vec::new(),
+                tags: Vec::new(),
+                context: Some(format!("Chunk {} of {}: {}", i + 1, total_chunks, rel_path)),
+                file_path: Some(rel_path.to_string()),
+                language: if language.is_empty() {
+                    None
+                } else {
+                    Some(language.to_string())
+                },
+                source: Some(MemorySource::File),
+                metadata: chunk_metadata,
+                line_start: Some(chunk.start_line as i32),
+                line_end: Some(chunk.end_line as i32),
+                created_at: resolved.created_at,
+                updated_at: resolved.updated_at,
+                ..Default::default()
+            };
+
             match self
-                .process_chunks_from_precomputed(
-                    &memory.id,
-                    &project.id,
-                    &project.slug,
-                    code_chunks,
-                    language,
-                )
+                .memory_service
+                .add(&project.id, &project.slug, chunk_create, false)
                 .await
             {
-                Ok(chunk_count) => {
-                    info!(
-                        memory_id = %memory.id,
-                        chunks = chunk_count,
-                        "Stored chunks for large file"
+                Ok(chunk_mem) => {
+                    debug!(
+                        memory_id = %chunk_mem.id,
+                        chunk = i + 1,
+                        file = %rel_path,
+                        "Created chunk memory"
                     );
                 }
                 Err(e) => {
                     warn!(
-                        memory_id = %memory.id,
+                        file = %rel_path,
+                        chunk = i + 1,
                         error = %e,
-                        "Failed to process chunks for large file (non-fatal)"
+                        "Failed to create chunk memory (non-fatal)"
                     );
                 }
             }
         }
+
+        info!(
+            file = %rel_path,
+            summary_id = %memory.id,
+            chunk_count = total_chunks,
+            "Indexed file: 1 summary + {} chunk memories",
+            total_chunks
+        );
 
         // Update hash cache
         {
@@ -1185,7 +1083,7 @@ impl IndexerService {
         let mut metadata = HashMap::new();
         metadata.insert(
             "content_hash".to_string(),
-            serde_json::Value::String(content_hash_value),
+            serde_json::Value::String(content_hash_value.clone()),
         );
         metadata.insert(
             "file_size".to_string(),
@@ -1261,323 +1159,73 @@ impl IndexerService {
             debug!(memory_id = %memory.id, "No linker configured, skipping auto-link");
         }
 
-        // NOTE: The fold file write is handled by memory.add() via FoldStorageService.
-        // We removed the duplicate write here that was erasing the related_to links.
+        // Create chunk memories for fine-grained search
+        let code_chunks = self.chunker.chunk(content, &language);
+        if !code_chunks.is_empty() {
+            let chunk_count = code_chunks.len();
+            for (i, chunk) in code_chunks.iter().enumerate() {
+                let chunk_memory_id = Self::path_hash(&project.slug, &format!("{}#chunk-{}", file_path, i));
+                let chunk_title = chunk.node_name.clone()
+                    .unwrap_or_else(|| format!("Chunk {}", i + 1));
 
-        // Extract and store semantic chunks for fine-grained search
-        if self.chunking_enabled() {
-            match self
-                .process_chunks(&memory.id, &project.id, &project.slug, content, &language)
-                .await
-            {
-                Ok(chunk_count) => {
-                    if chunk_count > 0 {
-                        debug!(
-                            memory_id = %memory.id,
-                            chunks = chunk_count,
-                            "Extracted and stored chunks"
-                        );
-                    }
-                }
-                Err(e) => {
+                let mut chunk_metadata = HashMap::new();
+                chunk_metadata.insert(
+                    "content_hash".to_string(),
+                    serde_json::Value::String(content_hash_value.clone()),
+                );
+                chunk_metadata.insert(
+                    "chunk_index".to_string(),
+                    serde_json::Value::Number(i.into()),
+                );
+                chunk_metadata.insert(
+                    "node_type".to_string(),
+                    serde_json::Value::String(chunk.node_type.clone()),
+                );
+
+                let chunk_create = MemoryCreate {
+                    id: Some(chunk_memory_id),
+                    memory_type: MemoryType::Codebase,
+                    content: chunk.content.clone(),
+                    author: author.map(String::from),
+                    title: Some(chunk_title),
+                    keywords: Vec::new(),
+                    tags: Vec::new(),
+                    context: Some(format!("Chunk {} of {}: {}", i + 1, chunk_count, file_path)),
+                    file_path: Some(file_path.to_string()),
+                    language: if language.is_empty() {
+                        None
+                    } else {
+                        Some(language.clone())
+                    },
+                    source: Some(MemorySource::File),
+                    metadata: chunk_metadata,
+                    line_start: Some(chunk.start_line as i32),
+                    line_end: Some(chunk.end_line as i32),
+                    created_at: resolved_date,
+                    ..Default::default()
+                };
+
+                if let Err(e) = self
+                    .memory_service
+                    .add(&project.id, &project.slug, chunk_create, false)
+                    .await
+                {
                     warn!(
-                        memory_id = %memory.id,
+                        file = %file_path,
+                        chunk = i + 1,
                         error = %e,
-                        "Failed to process chunks (non-fatal)"
+                        "Failed to create chunk memory (non-fatal)"
                     );
                 }
             }
+            debug!(
+                memory_id = %memory.id,
+                chunks = chunk_count,
+                "Created chunk memories"
+            );
         }
 
         Ok(memory)
-    }
-
-    /// Extract semantic chunks from content and store in DB + Qdrant.
-    ///
-    /// Returns the number of chunks stored.
-    async fn process_chunks(
-        &self,
-        memory_id: &str,
-        project_id: &str,
-        project_slug: &str,
-        content: &str,
-        language: &str,
-    ) -> Result<usize> {
-        let db = self
-            .db
-            .as_ref()
-            .ok_or_else(|| Error::Internal("Database not configured for chunking".to_string()))?;
-        let embedding = self.embedding.as_ref().ok_or_else(|| {
-            Error::Internal("Embedding service not configured for chunking".to_string())
-        })?;
-        let qdrant = self.qdrant.as_ref().ok_or_else(|| {
-            Error::Internal("Qdrant service not configured for chunking".to_string())
-        })?;
-
-        // Extract chunks using the chunker service
-        let code_chunks = self.chunker.chunk(content, language);
-
-        if code_chunks.is_empty() {
-            debug!(memory_id = %memory_id, "No chunks extracted");
-            return Ok(0);
-        }
-
-        debug!(
-            memory_id = %memory_id,
-            chunk_count = code_chunks.len(),
-            language = %language,
-            "Extracted chunks from content"
-        );
-
-        // Delete any existing chunks for this memory (handles updates)
-        let deleted = db::delete_chunks_for_memory(db, memory_id).await?;
-        if deleted > 0 {
-            debug!(memory_id = %memory_id, deleted = deleted, "Deleted existing chunks");
-
-            // Also delete from Qdrant - filter by parent_memory_id
-            // We'll use a prefix convention: chunk IDs start with "chunk-{memory_id}-"
-            // For now, we'll skip Qdrant deletion as it's handled by the upsert
-        }
-
-        // Convert code chunks to ChunkCreate structs
-        let creates: Vec<ChunkCreate> = code_chunks
-            .iter()
-            .map(|c| ChunkCreate {
-                memory_id: memory_id.to_string(),
-                project_id: project_id.to_string(),
-                content: c.content.clone(),
-                start_line: c.start_line as i32,
-                end_line: c.end_line as i32,
-                start_byte: c.start_byte as i32,
-                end_byte: c.end_byte as i32,
-                node_type: c.node_type.clone(),
-                node_name: c.node_name.clone(),
-                language: language.to_string(),
-            })
-            .collect();
-
-        // Insert chunks into SQLite
-        let chunks = db::insert_chunks(db, creates).await?;
-        let chunk_count = chunks.len();
-
-        // Prepare for batch embedding
-        let texts: Vec<String> = chunks.iter().map(|c| c.content.clone()).collect();
-
-        // Generate embeddings for all chunks
-        let embeddings = match embedding.embed(texts).await {
-            Ok(embs) => embs,
-            Err(e) => {
-                warn!(
-                    memory_id = %memory_id,
-                    error = %e,
-                    "Failed to generate chunk embeddings"
-                );
-                return Ok(chunk_count); // Still return chunk count - DB storage succeeded
-            }
-        };
-
-        // Prepare Qdrant points
-        let points: Vec<(String, Vec<f32>, HashMap<String, serde_json::Value>)> = chunks
-            .iter()
-            .zip(embeddings.into_iter())
-            .map(|(chunk, vector)| {
-                let mut payload = HashMap::new();
-                payload.insert(
-                    "type".to_string(),
-                    serde_json::Value::String("chunk".to_string()),
-                );
-                payload.insert(
-                    "parent_memory_id".to_string(),
-                    serde_json::Value::String(chunk.memory_id.clone()),
-                );
-                payload.insert(
-                    "project_id".to_string(),
-                    serde_json::Value::String(chunk.project_id.clone()),
-                );
-                payload.insert(
-                    "node_type".to_string(),
-                    serde_json::Value::String(chunk.node_type.clone()),
-                );
-                if let Some(ref name) = chunk.node_name {
-                    payload.insert(
-                        "node_name".to_string(),
-                        serde_json::Value::String(name.clone()),
-                    );
-                }
-                payload.insert(
-                    "start_line".to_string(),
-                    serde_json::Value::Number(chunk.start_line.into()),
-                );
-                payload.insert(
-                    "end_line".to_string(),
-                    serde_json::Value::Number(chunk.end_line.into()),
-                );
-                payload.insert(
-                    "language".to_string(),
-                    serde_json::Value::String(chunk.language.clone()),
-                );
-
-                (chunk.id.clone(), vector, payload)
-            })
-            .collect();
-
-        // Store in Qdrant
-        if let Err(e) = qdrant.upsert_batch(project_slug, points).await {
-            warn!(
-                memory_id = %memory_id,
-                error = %e,
-                "Failed to store chunk vectors in Qdrant"
-            );
-            // Don't fail - DB storage succeeded
-        } else {
-            info!(
-                memory_id = %memory_id,
-                chunks = chunk_count,
-                "Stored chunk vectors in Qdrant"
-            );
-        }
-
-        Ok(chunk_count)
-    }
-
-    /// Store pre-computed chunks in DB + Qdrant.
-    ///
-    /// Like `process_chunks()` but takes already-computed `CodeChunk` structs
-    /// (e.g. from the large-file path where chunks have LLM-generated titles).
-    async fn process_chunks_from_precomputed(
-        &self,
-        memory_id: &str,
-        project_id: &str,
-        project_slug: &str,
-        code_chunks: Vec<CodeChunk>,
-        language: &str,
-    ) -> Result<usize> {
-        let db = self
-            .db
-            .as_ref()
-            .ok_or_else(|| Error::Internal("Database not configured for chunking".to_string()))?;
-        let embedding = self.embedding.as_ref().ok_or_else(|| {
-            Error::Internal("Embedding service not configured for chunking".to_string())
-        })?;
-        let qdrant = self.qdrant.as_ref().ok_or_else(|| {
-            Error::Internal("Qdrant service not configured for chunking".to_string())
-        })?;
-
-        if code_chunks.is_empty() {
-            return Ok(0);
-        }
-
-        // Delete any existing chunks for this memory
-        let deleted = db::delete_chunks_for_memory(db, memory_id).await?;
-        if deleted > 0 {
-            debug!(memory_id = %memory_id, deleted = deleted, "Deleted existing chunks");
-        }
-
-        // Convert to ChunkCreate structs
-        let creates: Vec<ChunkCreate> = code_chunks
-            .iter()
-            .map(|c| ChunkCreate {
-                memory_id: memory_id.to_string(),
-                project_id: project_id.to_string(),
-                content: c.content.clone(),
-                start_line: c.start_line as i32,
-                end_line: c.end_line as i32,
-                start_byte: c.start_byte as i32,
-                end_byte: c.end_byte as i32,
-                node_type: c.node_type.clone(),
-                node_name: c.node_name.clone(),
-                language: language.to_string(),
-            })
-            .collect();
-
-        // Insert into SQLite
-        let chunks = db::insert_chunks(db, creates).await?;
-        let chunk_count = chunks.len();
-
-        // Generate embeddings in batches for large chunk counts
-        let batch_size = 20;
-        let mut all_embeddings = Vec::with_capacity(chunk_count);
-
-        for batch in chunks.chunks(batch_size) {
-            let texts: Vec<String> = batch.iter().map(|c| c.content.clone()).collect();
-            match embedding.embed(texts).await {
-                Ok(embs) => all_embeddings.extend(embs),
-                Err(e) => {
-                    warn!(
-                        memory_id = %memory_id,
-                        error = %e,
-                        "Failed to generate chunk embeddings for batch"
-                    );
-                    // Fill with empty vecs so we don't lose alignment
-                    for _ in 0..batch.len() {
-                        all_embeddings.push(Vec::new());
-                    }
-                }
-            }
-        }
-
-        // Prepare Qdrant points (skip chunks with empty embeddings)
-        let points: Vec<(String, Vec<f32>, HashMap<String, serde_json::Value>)> = chunks
-            .iter()
-            .zip(all_embeddings.into_iter())
-            .filter(|(_, emb)| !emb.is_empty())
-            .map(|(chunk, vector)| {
-                let mut payload = HashMap::new();
-                payload.insert(
-                    "type".to_string(),
-                    serde_json::Value::String("chunk".to_string()),
-                );
-                payload.insert(
-                    "parent_memory_id".to_string(),
-                    serde_json::Value::String(chunk.memory_id.clone()),
-                );
-                payload.insert(
-                    "project_id".to_string(),
-                    serde_json::Value::String(chunk.project_id.clone()),
-                );
-                payload.insert(
-                    "node_type".to_string(),
-                    serde_json::Value::String(chunk.node_type.clone()),
-                );
-                if let Some(ref name) = chunk.node_name {
-                    payload.insert(
-                        "node_name".to_string(),
-                        serde_json::Value::String(name.clone()),
-                    );
-                }
-                payload.insert(
-                    "start_line".to_string(),
-                    serde_json::Value::Number(chunk.start_line.into()),
-                );
-                payload.insert(
-                    "end_line".to_string(),
-                    serde_json::Value::Number(chunk.end_line.into()),
-                );
-                payload.insert(
-                    "language".to_string(),
-                    serde_json::Value::String(chunk.language.clone()),
-                );
-
-                (chunk.id.clone(), vector, payload)
-            })
-            .collect();
-
-        // Store in Qdrant
-        if let Err(e) = qdrant.upsert_batch(project_slug, points).await {
-            warn!(
-                memory_id = %memory_id,
-                error = %e,
-                "Failed to store chunk vectors in Qdrant"
-            );
-        } else {
-            info!(
-                memory_id = %memory_id,
-                chunks = chunk_count,
-                "Stored chunk vectors in Qdrant"
-            );
-        }
-
-        Ok(chunk_count)
     }
 
     /// Search indexed codebase.

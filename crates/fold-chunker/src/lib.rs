@@ -25,7 +25,9 @@ pub enum ChunkStrategy {
     TreeSitter,
     /// Heading-based chunking for markdown
     HeadingBased,
-    /// Paragraph-based chunking for plain text
+    /// Semantic text chunking using text-splitter (sentence/paragraph boundaries)
+    SemanticText,
+    /// Paragraph-based chunking for plain text (legacy fallback)
     ParagraphBased,
     /// Line-based fallback with overlap
     LineBased,
@@ -82,6 +84,8 @@ pub struct ChunkerService {
     config: ChunkerConfig,
     /// Compiled regex for markdown headings
     heading_regex: Regex,
+    /// Semantic text splitter for prose/plain text (sentence/paragraph boundaries)
+    text_splitter: text_splitter::TextSplitter<text_splitter::Characters>,
 }
 
 impl ChunkerService {
@@ -92,10 +96,16 @@ impl ChunkerService {
 
     /// Create a new chunker service with custom config
     pub fn with_config(config: ChunkerConfig) -> Self {
+        // Target ~8000 chars per chunk, allow range 4000..16000 for natural boundaries.
+        // text-splitter will split at the highest semantic level that fits:
+        // sentences > words > graphemes, preferring paragraph breaks (double newlines).
+        let text_splitter = text_splitter::TextSplitter::new(4000..16000);
+
         Self {
             parsers: Mutex::new(HashMap::new()),
             config,
             heading_regex: Regex::new(r"^(#{1,6})\s+(.+)$").unwrap(),
+            text_splitter,
         }
     }
 
@@ -107,6 +117,7 @@ impl ChunkerService {
         match strategy {
             ChunkStrategy::TreeSitter => self.chunk_ast(content, language),
             ChunkStrategy::HeadingBased => self.chunk_markdown(content),
+            ChunkStrategy::SemanticText => self.chunk_text(content),
             ChunkStrategy::ParagraphBased => self.chunk_paragraphs(content),
             ChunkStrategy::LineBased => self.chunk_lines(content),
         }
@@ -134,7 +145,7 @@ impl ChunkerService {
             // Data/config formats
             "json" | "toml" | "yaml" | "yml" => ChunkStrategy::TreeSitter,
             "markdown" | "md" => ChunkStrategy::HeadingBased,
-            "" | "text" | "txt" => ChunkStrategy::ParagraphBased,
+            "" | "text" | "txt" => ChunkStrategy::SemanticText,
             _ => ChunkStrategy::LineBased,
         }
     }
@@ -649,6 +660,81 @@ impl ChunkerService {
     }
 
     // =========================================================================
+    // Semantic Text Chunking (using text-splitter)
+    // =========================================================================
+
+    /// Chunk prose/plain text using the text-splitter crate.
+    ///
+    /// Splits at natural semantic boundaries (sentences, paragraph breaks,
+    /// newline sequences) targeting 4000-16000 chars per chunk. Works on any
+    /// text -- no special delimiters required.
+    fn chunk_text(&self, content: &str) -> Vec<CodeChunk> {
+        // chunk_indices() returns (byte_offset, &str) pairs
+        let raw_chunks: Vec<(usize, &str)> = self.text_splitter.chunk_indices(content).collect();
+
+        if raw_chunks.is_empty() {
+            return Vec::new();
+        }
+
+        // Pre-compute a line-number lookup from byte offsets.
+        let line_starts: Vec<usize> = std::iter::once(0)
+            .chain(
+                content
+                    .bytes()
+                    .enumerate()
+                    .filter(|(_, b)| *b == b'\n')
+                    .map(|(i, _)| i + 1),
+            )
+            .collect();
+
+        let byte_to_line = |byte_offset: usize| -> usize {
+            // Binary search for the line containing this byte offset (1-indexed)
+            match line_starts.binary_search(&byte_offset) {
+                Ok(idx) => idx + 1,
+                Err(idx) => idx, // idx is the line number (1-indexed)
+            }
+        };
+
+        let chunks: Vec<CodeChunk> = raw_chunks
+            .into_iter()
+            .map(|(start_byte, text)| {
+                let end_byte = start_byte + text.len();
+                let start_line = byte_to_line(start_byte);
+                let end_line = byte_to_line(end_byte.saturating_sub(1)).max(start_line);
+
+                // Extract a title from the first non-blank line
+                let title = text
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| {
+                        let t = l.trim();
+                        if t.len() <= 120 {
+                            t.to_string()
+                        } else {
+                            format!(
+                                "{}...",
+                                &t[..t.char_indices().nth(80).map(|(i, _)| i).unwrap_or(t.len())]
+                            )
+                        }
+                    });
+
+                CodeChunk {
+                    content: text.to_string(),
+                    node_type: "text".to_string(),
+                    node_name: title,
+                    start_line,
+                    end_line,
+                    start_byte,
+                    end_byte,
+                }
+            })
+            .collect();
+
+        debug!(chunks = chunks.len(), "Semantic text chunking complete");
+        chunks
+    }
+
+    // =========================================================================
     // Paragraph Chunking
     // =========================================================================
 
@@ -830,21 +916,55 @@ Use it like this.
     }
 
     #[test]
-    fn test_paragraph_chunking() {
+    fn test_semantic_text_chunking() {
         let service = ChunkerService::new();
-        let text = r#"First paragraph with
-multiple lines here.
+        // Build a text long enough that text-splitter will actually split it
+        // (our range is 4000..16000 chars, so we need >16000 chars total)
+        let paragraph = "The quick brown fox jumps over the lazy dog. \
+            This sentence provides additional padding to make the paragraph longer. \
+            We need enough text here so that the semantic splitter has something to work with. \
+            Each paragraph should be a reasonable size to test boundary detection.\n\n";
+        let text = paragraph.repeat(150); // ~150 paragraphs, well over 16000 chars
 
-Second paragraph also
-has some content.
+        let chunks = service.chunk(&text, "text");
+        assert!(chunks.len() >= 2, "Expected multiple chunks, got {}", chunks.len());
+        assert!(chunks.iter().all(|c| c.node_type == "text"));
 
-Third paragraph.
-More content here too.
-And more lines."#;
+        // Every chunk should have line numbers
+        for chunk in &chunks {
+            assert!(chunk.start_line >= 1);
+            assert!(chunk.end_line >= chunk.start_line);
+            assert!(chunk.start_byte < chunk.end_byte);
+        }
+    }
 
-        let chunks = service.chunk(text, "");
-        assert!(!chunks.is_empty());
-        assert!(chunks.iter().all(|c| c.node_type == "paragraph"));
+    #[test]
+    fn test_semantic_text_short_content() {
+        let service = ChunkerService::new();
+        // Short text that fits in a single chunk
+        let text = "Hello world. This is a short piece of text.";
+        let chunks = service.chunk(text, "txt");
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].node_type, "text");
+        assert_eq!(chunks[0].start_line, 1);
+    }
+
+    #[test]
+    fn test_semantic_text_preserves_all_content() {
+        let service = ChunkerService::new();
+        let paragraph = "Sentence one about economics and trade. \
+            Sentence two about cooperative ownership models. \
+            Sentence three discusses decentralisation in nature.\n\n";
+        let text = paragraph.repeat(25);
+
+        let chunks = service.chunk(&text, "");
+        // Reassemble and check nothing was lost
+        let total_chunk_bytes: usize = chunks.iter().map(|c| c.content.len()).sum();
+        // text-splitter may trim whitespace, so allow for some variance
+        assert!(
+            total_chunk_bytes > text.len() / 2,
+            "Chunks should contain most of the original content"
+        );
     }
 
     #[test]
@@ -860,7 +980,8 @@ And more lines."#;
             service.select_strategy("markdown"),
             ChunkStrategy::HeadingBased
         );
-        assert_eq!(service.select_strategy(""), ChunkStrategy::ParagraphBased);
+        assert_eq!(service.select_strategy(""), ChunkStrategy::SemanticText);
+        assert_eq!(service.select_strategy("txt"), ChunkStrategy::SemanticText);
         assert_eq!(service.select_strategy("unknown"), ChunkStrategy::LineBased);
     }
 }

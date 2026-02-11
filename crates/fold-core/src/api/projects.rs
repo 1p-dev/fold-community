@@ -172,8 +172,6 @@ pub struct ProjectStatsResponse {
     pub memories_by_type: MemoryTypeCounts,
     /// Memories by source (file, agent, git)
     pub memories_by_source: MemorySourceCounts,
-    /// Total number of chunks (code segments).
-    pub total_chunks: u64,
     /// Total number of links between memories.
     pub total_links: u64,
     /// Total number of vectors in Qdrant.
@@ -269,8 +267,6 @@ pub struct DatabaseStats {
     pub memories_by_type: MemoryTypeCounts,
     /// Memories by source
     pub memories_by_source: MemorySourceCounts,
-    /// Total chunks (code segments)
-    pub total_chunks: u64,
     /// Total links between memories
     pub total_links: u64,
     /// Total attachments
@@ -286,22 +282,20 @@ pub struct VectorDbStats {
     pub collection_name: String,
     /// Whether the collection exists
     pub exists: bool,
-    /// Total vectors/points stored (memories + chunks)
+    /// Total vectors/points stored
     pub total_vectors: u64,
     /// Memory-level vectors (one per memory)
     pub memory_vectors: u64,
-    /// Chunk-level vectors (one per code chunk)
-    pub chunk_vectors: u64,
     /// Vector dimension
     pub dimension: usize,
-    /// Sync status: vectors vs expected (memories + chunks)
+    /// Sync status: vectors vs expected
     pub sync_status: VectorSyncStatus,
 }
 
 /// Vector sync status.
 #[derive(Debug, Serialize)]
 pub struct VectorSyncStatus {
-    /// Expected vectors (memories + chunks)
+    /// Expected vectors (memories)
     pub expected_count: u64,
     /// Actual vectors in Qdrant
     pub vector_count: u64,
@@ -896,10 +890,6 @@ async fn get_project_stats(
         git: crate::db::count_project_memories_by_source(&state.db, &project.id, "git").await.unwrap_or(0) as u64,
     };
 
-    // Get total chunks
-    let total_chunks =
-        crate::db::count_chunks_for_project(&state.db, &project.id).await.unwrap_or(0) as u64;
-
     // Get total links
     let total_links =
         crate::db::count_project_links(&state.db, &project.id).await.unwrap_or(0) as u64;
@@ -918,7 +908,6 @@ async fn get_project_stats(
         total_memories,
         memories_by_type,
         memories_by_source,
-        total_chunks,
         total_links,
         total_vectors,
     }))
@@ -930,7 +919,7 @@ async fn get_project_stats(
 ///
 /// Returns complete status information including:
 /// - Project info and health
-/// - SQLite database statistics (memories, chunks, links, attachments)
+/// - SQLite database statistics (memories, links, attachments)
 /// - Qdrant vector database statistics
 /// - Job queue status and recent jobs
 /// - Filesystem status (for local projects)
@@ -982,21 +971,18 @@ async fn get_project_status(
         git: crate::db::count_project_memories_by_source(&state.db, &project.id, "git").await.unwrap_or(0) as u64,
     };
 
-    let total_chunks =
-        crate::db::count_chunks_for_project(&state.db, &project.id).await.unwrap_or(0) as u64;
     let total_links =
         crate::db::count_project_links(&state.db, &project.id).await.unwrap_or(0) as u64;
     let total_attachments =
         crate::db::count_project_attachments(&state.db, &project.id).await.unwrap_or(0) as u64;
 
     // Estimate database size (rough calculation based on row counts)
-    let estimated_db_size = (total_memories * 2048) + (total_chunks * 512) + (total_links * 128);
+    let estimated_db_size = (total_memories * 2048) + (total_links * 128);
 
     let database_stats = DatabaseStats {
         total_memories,
         memories_by_type,
         memories_by_source,
-        total_chunks,
         total_links,
         total_attachments,
         estimated_size_bytes: estimated_db_size,
@@ -1011,9 +997,8 @@ async fn get_project_status(
         Err(_) => (false, 0, 0),
     };
 
-    // Vectors = memory embeddings + chunk embeddings
-    // So expected_vectors = memories + chunks
-    let expected_vectors = total_memories + total_chunks;
+    // Expected vectors = one per memory (chunks are now memories too)
+    let expected_vectors = total_memories;
     let vector_sync_status = VectorSyncStatus {
         expected_count: expected_vectors,
         vector_count: total_vectors,
@@ -1026,7 +1011,6 @@ async fn get_project_status(
         exists: collection_exists,
         total_vectors,
         memory_vectors: total_memories,
-        chunk_vectors: total_chunks,
         dimension,
         sync_status: vector_sync_status,
     };

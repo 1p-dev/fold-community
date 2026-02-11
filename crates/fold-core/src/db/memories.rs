@@ -409,6 +409,50 @@ pub async fn get_memory_by_file_path(
     .map_err(Error::Database)
 }
 
+/// Get all memories for a file path (summary + chunk memories).
+/// Uses idx_memories_file index.
+pub async fn get_memories_by_file_path(
+    pool: &DbPool,
+    project_id: &str,
+    file_path: &str,
+) -> Result<Vec<Memory>> {
+    sqlx::query_as::<_, Memory>(
+        r#"
+        SELECT * FROM memories
+        WHERE project_id = ? AND file_path = ?
+        ORDER BY line_start ASC NULLS FIRST
+        "#,
+    )
+    .bind(project_id)
+    .bind(file_path)
+    .fetch_all(pool)
+    .await
+    .map_err(Error::Database)
+}
+
+/// Delete all memories for a file path. Returns the IDs of deleted memories
+/// so callers can clean up Qdrant vectors.
+pub async fn delete_memories_by_file_path(
+    pool: &DbPool,
+    project_id: &str,
+    file_path: &str,
+) -> Result<Vec<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        r#"
+        DELETE FROM memories
+        WHERE project_id = ? AND file_path = ?
+        RETURNING id
+        "#,
+    )
+    .bind(project_id)
+    .bind(file_path)
+    .fetch_all(pool)
+    .await
+    .map_err(Error::Database)?;
+
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
 /// Update a memory.
 pub async fn update_memory(pool: &DbPool, id: &str, input: UpdateMemory) -> Result<Memory> {
     let mut updates = Vec::new();

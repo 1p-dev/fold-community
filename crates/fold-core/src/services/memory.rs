@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 use crate::db::{self, DbPool};
 use crate::error::{Error, Result};
 use crate::models::{
-    ChunkMatch, Memory, MemoryCreate, MemorySearchResult, MemorySource, MemoryType, MemoryUpdate,
+    Memory, MemoryCreate, MemorySearchResult, MemorySource, MemoryType, MemoryUpdate,
 };
 
 use super::decay::{
@@ -786,8 +786,8 @@ Return JSON:
             context,
             file_path: data.file_path.clone(),
             language: data.language.clone(),
-            line_start: None,
-            line_end: None,
+            line_start: data.line_start,
+            line_end: data.line_end,
             status: data.status.clone(),
             assignee: data.assignee.clone(),
             metadata: if data.metadata.is_empty() {
@@ -824,8 +824,9 @@ Return JSON:
         // Insert metadata into SQLite (content included for file/git memories)
         self.insert_memory(&memory).await?;
 
-        // Generate embedding
-        let embed_text = self.build_embedding_text(&memory, &data.content);
+        // Generate embedding (use embedding_content if provided, otherwise content)
+        let embed_source = data.embedding_content.as_deref().unwrap_or(&data.content);
+        let embed_text = self.build_embedding_text(&memory, embed_source);
         let embedding = self.embeddings.embed_single(&embed_text).await?;
 
         // Ensure Qdrant collection exists
@@ -1248,6 +1249,45 @@ Return JSON:
         Ok(())
     }
 
+    /// Delete all memories for a given file path (summary + chunks).
+    ///
+    /// Used when a file changes and needs to be re-indexed from scratch.
+    /// Cleans up both SQLite and Qdrant vectors.
+    pub async fn delete_by_file_path(
+        &self,
+        project_id: &str,
+        project_slug: &str,
+        file_path: &str,
+    ) -> Result<usize> {
+        // Delete from SQLite, get back the IDs for Qdrant cleanup
+        let deleted_ids =
+            crate::db::delete_memories_by_file_path(&self.db, project_id, file_path).await?;
+
+        let count = deleted_ids.len();
+        if count == 0 {
+            return Ok(0);
+        }
+
+        // Delete each from Qdrant
+        for id in &deleted_ids {
+            if let Err(e) = self.qdrant.delete(project_slug, id).await {
+                warn!(
+                    memory_id = %id,
+                    error = %e,
+                    "Failed to delete vector from Qdrant (non-fatal)"
+                );
+            }
+        }
+
+        debug!(
+            file_path = %file_path,
+            deleted = count,
+            "Deleted all memories for file path"
+        );
+
+        Ok(count)
+    }
+
     // =========================================================================
     // Search Methods
     // =========================================================================
@@ -1343,193 +1383,6 @@ Return JSON:
         results.truncate(limit);
 
         // Update access tracking for returned results
-        self.track_search_access(&results).await;
-
-        Ok(results)
-    }
-
-    /// Enhanced search that queries both memories and code chunks.
-    ///
-    /// This method first searches memories (like search_with_type), then also
-    /// searches code chunks stored in Qdrant. Matched chunks are attached to
-    /// their parent memories, and memories found via chunk matches are included
-    /// in results even if the memory itself didn't match directly.
-    pub async fn search_with_chunks(
-        &self,
-        project_id: &str,
-        project_slug: &str,
-        query: &str,
-        memory_type: Option<MemoryType>,
-        limit: usize,
-    ) -> Result<Vec<MemorySearchResult>> {
-        // Generate query embedding using search-priority providers
-        let embedding = self.embeddings.embed_single_for_search(query).await?;
-
-        // Build filter for memories
-        let memory_filter = memory_type.map(|mt| SearchFilter::new().with_type(mt.as_str()));
-
-        // Search memories - fetch more to allow for re-ranking
-        let fetch_limit = (limit * 2).min(100);
-        let memory_results = self
-            .qdrant
-            .search(project_slug, embedding.clone(), fetch_limit, memory_filter)
-            .await?;
-
-        // Search chunks - use type="chunk" filter
-        let chunk_filter = Some(SearchFilter::new().with_type("chunk"));
-        let chunk_results = self
-            .qdrant
-            .search(project_slug, embedding, fetch_limit, chunk_filter)
-            .await?;
-
-        let project = crate::db::get_project(&self.db, project_id).await?;
-        let project_root = std::path::PathBuf::from(&project.root_path);
-
-        // Get decay config
-        let half_life = project
-            .decay_half_life_days
-            .unwrap_or(DEFAULT_HALF_LIFE_DAYS);
-        let strength_weight = project
-            .decay_strength_weight
-            .unwrap_or(DEFAULT_STRENGTH_WEIGHT);
-
-        // Collect matched chunks by parent_memory_id
-        let mut chunks_by_memory: HashMap<String, Vec<ChunkMatch>> = HashMap::new();
-
-        for cr in &chunk_results {
-            // Get parent_memory_id from payload
-            let parent_id = cr
-                .payload
-                .get("parent_memory_id")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-
-            if let Some(parent_id) = parent_id {
-                // Get chunk details from SQLite
-                let chunk = db::get_chunk(&self.db, &cr.id).await?;
-
-                if let Some(chunk) = chunk {
-                    let snippet = if chunk.content.len() > 100 {
-                        let boundary = floor_char_boundary(&chunk.content, 100);
-                        Some(format!("{}...", &chunk.content[..boundary]))
-                    } else {
-                        Some(chunk.content.clone())
-                    };
-
-                    let chunk_match = ChunkMatch {
-                        id: chunk.id,
-                        node_type: chunk.node_type,
-                        node_name: chunk.node_name,
-                        start_line: chunk.start_line,
-                        end_line: chunk.end_line,
-                        score: cr.score,
-                        snippet,
-                    };
-
-                    chunks_by_memory
-                        .entry(parent_id)
-                        .or_default()
-                        .push(chunk_match);
-                }
-            }
-        }
-
-        // Sort chunks by score within each memory
-        for chunks in chunks_by_memory.values_mut() {
-            chunks.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        }
-
-        // Build results - start with direct memory matches
-        let mut results_map: HashMap<String, MemorySearchResult> = HashMap::new();
-
-        for vr in &memory_results {
-            let mut memory = match self.get_without_tracking(project_id, &vr.id).await? {
-                Some(m) => m,
-                None => continue,
-            };
-
-            // Resolve content (fold/ for local agent memories only)
-            self.resolve_memory_content(&mut memory, &project, &project_root)
-                .await;
-
-            let strength = calculate_strength(
-                memory.updated_at,
-                memory.last_accessed,
-                memory.retrieval_count,
-                half_life,
-            );
-
-            let combined_score = blend_scores(vr.score as f64, strength, strength_weight);
-
-            // Attach any matched chunks
-            let matched_chunks = chunks_by_memory.remove(&vr.id).unwrap_or_default();
-
-            results_map.insert(
-                vr.id.clone(),
-                MemorySearchResult::with_chunks(
-                    memory,
-                    vr.score,
-                    strength as f32,
-                    combined_score as f32,
-                    matched_chunks,
-                ),
-            );
-        }
-
-        // Add memories found via chunk matches that weren't in direct results
-        for (memory_id, matched_chunks) in chunks_by_memory {
-            if results_map.contains_key(&memory_id) {
-                continue;
-            }
-
-            let mut memory = match self.get_without_tracking(project_id, &memory_id).await? {
-                Some(m) => m,
-                None => continue,
-            };
-
-            // Resolve content (fold/ for local agent memories only)
-            self.resolve_memory_content(&mut memory, &project, &project_root)
-                .await;
-
-            let strength = calculate_strength(
-                memory.updated_at,
-                memory.last_accessed,
-                memory.retrieval_count,
-                half_life,
-            );
-
-            // Use best chunk score as the memory's relevance score
-            let best_chunk_score = matched_chunks.first().map(|c| c.score).unwrap_or(0.0);
-            let combined_score = blend_scores(best_chunk_score as f64, strength, strength_weight);
-
-            results_map.insert(
-                memory_id,
-                MemorySearchResult::with_chunks(
-                    memory,
-                    best_chunk_score,
-                    strength as f32,
-                    combined_score as f32,
-                    matched_chunks,
-                ),
-            );
-        }
-
-        // Convert to vec and sort by combined score
-        let mut results: Vec<_> = results_map.into_values().collect();
-        results.sort_by(|a, b| {
-            b.combined_score
-                .partial_cmp(&a.combined_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        // Truncate to limit
-        results.truncate(limit);
-
-        // Update access tracking
         self.track_search_access(&results).await;
 
         Ok(results)

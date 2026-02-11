@@ -127,9 +127,6 @@ impl AppState {
         indexer.set_linker(linker.clone());
         indexer.set_concurrency_limit(config.indexing.concurrency_limit);
 
-        // Wire up chunk services for semantic code chunking
-        indexer.set_chunk_services(embeddings.clone(), qdrant.clone(), db.clone());
-
         let auth = AuthService::new(db.clone(), config.auth.clone());
 
         // Initialize event broadcaster for SSE
@@ -228,9 +225,6 @@ impl AppState {
         let mut indexer = indexer;
         indexer.set_linker(linker.clone());
         indexer.set_concurrency_limit(config.indexing.concurrency_limit);
-
-        // Wire up chunk services for semantic code chunking
-        indexer.set_chunk_services(embeddings.clone(), qdrant.clone(), db.clone());
 
         let auth = AuthService::new(db.clone(), config.auth.clone());
 

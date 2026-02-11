@@ -49,6 +49,9 @@ tree-sitter-toml-ng = "0.7"
 tree-sitter-yaml = "0.7"
 tree-sitter-md = "0.3"
 
+# Semantic text chunking for prose/plain text
+text-splitter = "0.28"
+
 # Regex for text chunking
 regex = "1.10"
 

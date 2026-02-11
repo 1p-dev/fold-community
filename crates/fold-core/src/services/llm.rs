@@ -839,6 +839,133 @@ ONLY valid JSON."#,
         })
     }
 
+    /// Summarise a single chunk of a large file.
+    ///
+    /// Returns (title, summary) for the chunk. Used in the large-file indexing
+    /// path where each chunk is summarised individually before building an
+    /// overall file summary.
+    pub async fn summarize_chunk(
+        &self,
+        chunk_content: &str,
+        chunk_index: usize,
+        total_chunks: usize,
+        file_path: &str,
+    ) -> Result<(String, String)> {
+        let truncated = &chunk_content[..floor_char_boundary(chunk_content, chunk_content.len().min(16000))];
+
+        let prompt = format!(
+            r#"Summarise this section of a larger document. Be brief and specific.
+
+File: {file_path}
+Section {chunk_index} of {total_chunks}
+
+```
+{content}
+```
+
+Return JSON:
+- "title": A short title for this section (max 80 chars)
+- "summary": 1-2 sentences describing what this section covers
+
+ONLY valid JSON."#,
+            file_path = file_path,
+            chunk_index = chunk_index + 1,
+            total_chunks = total_chunks,
+            content = truncated,
+        );
+
+        let response = self.complete(&prompt, 200).await?;
+        let json = self.extract_json(&response).unwrap_or_else(|| json!({}));
+
+        let title = json["title"].as_str().unwrap_or("Untitled section").to_string();
+        let summary = json["summary"].as_str().unwrap_or("").to_string();
+
+        Ok((title, summary))
+    }
+
+    /// Produce an overall file summary from per-chunk summaries.
+    ///
+    /// Used for large files where the raw content is too big for a single LLM
+    /// call. Instead, we pass the chunk titles and summaries and ask the LLM
+    /// to synthesise an overall summary.
+    pub async fn summarize_large_file(
+        &self,
+        path: &str,
+        language: &str,
+        chunk_summaries: &[(String, String)], // (title, summary) per chunk
+        total_size: usize,
+        section_count: usize,
+    ) -> Result<CodeSummary> {
+        // Build a compact outline from the chunk summaries
+        let outline: String = chunk_summaries
+            .iter()
+            .enumerate()
+            .map(|(i, (title, summary))| format!("{}. {}: {}", i + 1, title, summary))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // Truncate the outline if it gets too long
+        let outline_truncated = &outline[..floor_char_boundary(&outline, outline.len().min(6000))];
+
+        let prompt = format!(
+            r#"Summarise this document based on its section outlines. Be brief, specific. Only describe what's present.
+
+File: {path}
+Type: {language}
+Size: {total_size} bytes, {section_count} sections
+
+Section outline:
+{outline}
+
+Return JSON:
+- "title": What this document contains or is about (max 80 chars)
+- "summary": 2-3 sentences describing the overall content
+- "keywords": Key terms and topics from across the document (max 15)
+- "tags": Relevant categories (max 5)
+- "created_date": Earliest date found or null
+
+ONLY valid JSON."#,
+            path = path,
+            language = if language.is_empty() { "text" } else { language },
+            total_size = total_size,
+            section_count = section_count,
+            outline = outline_truncated,
+        );
+
+        let response = self.complete(&prompt, 500).await?;
+        let json = self.extract_json(&response).unwrap_or_else(|| json!({}));
+
+        Ok(CodeSummary {
+            title: json["title"].as_str().unwrap_or("").to_string(),
+            summary: json["summary"].as_str().unwrap_or("").to_string(),
+            keywords: json["keywords"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            tags: json["tags"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            language: if language.is_empty() {
+                None
+            } else {
+                Some(language.to_string())
+            },
+            created_date: json["created_date"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+        })
+    }
+
     /// Summarize a git commit with detailed analysis.
     pub async fn summarize_commit(&self, commit: &CommitInfo) -> Result<String> {
         let files_summary = commit

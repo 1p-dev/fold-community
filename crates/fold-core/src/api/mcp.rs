@@ -848,9 +848,6 @@ async fn execute_project_stats(state: &AppState, args: Value) -> Result<String> 
         "git": db::count_project_memories_by_source(&state.db, &project.id, "git").await.unwrap_or(0),
     });
 
-    // Get total chunks
-    let total_chunks = db::count_chunks_for_project(&state.db, &project.id).await.unwrap_or(0) as u64;
-
     // Get total links
     let total_links = db::count_project_links(&state.db, &project.id).await.unwrap_or(0) as u64;
 
@@ -870,7 +867,6 @@ async fn execute_project_stats(state: &AppState, args: Value) -> Result<String> 
         "total_memories": total_memories,
         "memories_by_type": by_type,
         "memories_by_source": by_source,
-        "total_chunks": total_chunks,
         "total_links": total_links,
         "total_vectors": total_vectors
     }))?)
@@ -1196,7 +1192,7 @@ async fn execute_memory_search(state: &AppState, args: Value) -> Result<String> 
     // Get project
     let project = db::get_project_by_id_or_slug(&state.db, &params.project).await?;
 
-    // Search via memory service (pure similarity)
+    // Search via memory service (chunks are now memories, appear naturally)
     // Fetch more results to account for post-filtering
     let results = state
         .memory
@@ -1261,7 +1257,7 @@ async fn execute_memory_search(state: &AppState, args: Value) -> Result<String> 
     let results_json: Vec<_> = filtered_results
         .iter()
         .map(|r| {
-            serde_json::json!({
+            let mut obj = serde_json::json!({
                 "id": r.memory.id,
                 "title": r.memory.title,
                 "content": r.memory.content.as_deref().unwrap_or("").chars().take(300).collect::<String>(),
@@ -1271,7 +1267,15 @@ async fn execute_memory_search(state: &AppState, args: Value) -> Result<String> 
                 "file_path": r.memory.file_path,
                 "created_at": r.memory.created_at.to_rfc3339(),
                 "updated_at": r.memory.updated_at.to_rfc3339()
-            })
+            });
+            // Include line range for chunk memories
+            if let Some(line_start) = r.memory.line_start {
+                obj["line_start"] = serde_json::json!(line_start);
+            }
+            if let Some(line_end) = r.memory.line_end {
+                obj["line_end"] = serde_json::json!(line_end);
+            }
+            obj
         })
         .collect();
 

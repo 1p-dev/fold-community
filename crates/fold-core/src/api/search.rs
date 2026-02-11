@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::middleware::require_project_read;
-use crate::models::{ChunkMatch, MemorySource};
+use crate::models::MemorySource;
 use crate::{db, AppState, Error, Result};
 
 /// Build search routes.
@@ -67,10 +67,6 @@ pub struct SearchRequest {
     /// Minimum similarity score (0.0 - 1.0)
     #[serde(default = "default_min_score")]
     pub min_score: f32,
-
-    /// Include matched chunks (function/class/heading level) in results
-    #[serde(default)]
-    pub include_chunks: bool,
 }
 
 fn default_limit() -> u32 {
@@ -123,9 +119,11 @@ pub struct SearchResultItem {
     pub combined_score: f32,
     pub metadata: SearchResultMetadata,
     pub created_at: DateTime<Utc>,
-    /// Matched chunks within this memory (when include_chunks=true)
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub matched_chunks: Vec<ChunkMatch>,
+    /// Line range within the source file (for chunk memories)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_start: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_end: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -203,6 +201,7 @@ pub struct ProjectPath {
 /// POST /projects/:project_id/search
 ///
 /// Searches memories using Qdrant vector similarity for semantic matching.
+/// Chunk memories (individual functions, sections) appear as regular results.
 #[axum::debug_handler]
 async fn search(
     State(state): State<AppState>,
@@ -219,29 +218,16 @@ async fn search(
         return Err(Error::Validation("Query cannot be empty".into()));
     }
 
-    // Use MemoryService for search - with or without chunks
-    let search_results = if request.include_chunks {
-        state
-            .memory
-            .search_with_chunks(
-                &project.id,
-                &project.slug,
-                &request.query,
-                None,
-                request.limit as usize * 2,
-            )
-            .await?
-    } else {
-        state
-            .memory
-            .search(
-                &project.id,
-                &project.slug,
-                &request.query,
-                request.limit as usize * 2,
-            )
-            .await?
-    };
+    // Search memories (chunks are now memories, so they appear naturally)
+    let search_results = state
+        .memory
+        .search(
+            &project.id,
+            &project.slug,
+            &request.query,
+            request.limit as usize * 2,
+        )
+        .await?;
 
     // If no results, return empty
     if search_results.is_empty() {
@@ -291,7 +277,8 @@ async fn search(
                     language: memory.language.clone(),
                 },
                 created_at: memory.created_at,
-                matched_chunks: result.matched_chunks,
+                line_start: memory.line_start,
+                line_end: memory.line_end,
             })
         })
         .collect();
@@ -452,7 +439,6 @@ async fn generate_context_summary(
 fn generate_suggestions(task: &str, context: &[ContextItem]) -> Vec<String> {
     let mut suggestions = Vec::new();
 
-    // Suggest based on context found
     let has_file = context.iter().any(|c| c.source == Some(MemorySource::File));
     let has_agent = context
         .iter()

@@ -7,7 +7,6 @@
 //! - Default: No database dependencies, pure data structures
 //! - With `sqlx` feature: Adds `FromRow` derive for database mapping
 
-mod chunk;
 mod memory;
 mod project;
 mod provider;
@@ -16,7 +15,6 @@ mod session;
 mod team;
 mod user;
 
-pub use chunk::*;
 pub use memory::*;
 pub use project::*;
 pub use provider::*;

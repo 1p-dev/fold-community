@@ -227,6 +227,10 @@ pub struct MemoryCreate {
     #[serde(default)]
     pub memory_type: MemoryType,
     pub content: String,
+    /// Optional override for embedding text. When set, this is embedded instead of `content`.
+    /// Useful for chunk memories where content = LLM summary but we want to embed the raw source.
+    #[serde(skip)]
+    pub embedding_content: Option<String>,
     pub author: Option<String>,
     /// Source of the memory (agent, file, git)
     pub source: Option<MemorySource>,
@@ -242,6 +246,9 @@ pub struct MemoryCreate {
     // For codebase type
     pub file_path: Option<String>,
     pub language: Option<String>,
+    /// Line range within source file (for chunk memories)
+    pub line_start: Option<i32>,
+    pub line_end: Option<i32>,
 
     // For task type
     pub status: Option<String>,
@@ -270,6 +277,7 @@ impl Default for MemoryCreate {
             slug: None,
             memory_type: MemoryType::General,
             content: String::new(),
+            embedding_content: None,
             author: None,
             source: None,
             title: None,
@@ -278,6 +286,8 @@ impl Default for MemoryCreate {
             context: None,
             file_path: None,
             language: None,
+            line_start: None,
+            line_end: None,
             status: None,
             assignee: None,
             metadata: HashMap::new(),
@@ -685,27 +695,6 @@ impl Memory {
     }
 }
 
-/// A matched chunk from search results.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChunkMatch {
-    /// Chunk ID
-    pub id: String,
-    /// Type of node: "function", "class", "heading", etc.
-    pub node_type: String,
-    /// Name of the node if available
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub node_name: Option<String>,
-    /// Starting line number (1-indexed)
-    pub start_line: i32,
-    /// Ending line number (1-indexed)
-    pub end_line: i32,
-    /// Similarity score for this chunk
-    pub score: f32,
-    /// Short content snippet
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub snippet: Option<String>,
-}
-
 /// Search result with score and decay-adjusted ranking.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemorySearchResult {
@@ -719,20 +708,16 @@ pub struct MemorySearchResult {
     /// Final combined score blending relevance and strength
     #[serde(default)]
     pub combined_score: f32,
-    /// Matched chunks that contributed to this result (if chunk search was used)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub matched_chunks: Vec<ChunkMatch>,
 }
 
 impl MemorySearchResult {
-    /// Create a new search result with only semantic score (for backwards compatibility).
+    /// Create a new search result with only semantic score.
     pub fn new(memory: Memory, score: f32) -> Self {
         Self {
             memory,
             score,
             strength: 0.0,
             combined_score: score,
-            matched_chunks: Vec::new(),
         }
     }
 
@@ -743,24 +728,6 @@ impl MemorySearchResult {
             score: relevance,
             strength,
             combined_score,
-            matched_chunks: Vec::new(),
-        }
-    }
-
-    /// Create a search result with matched chunks.
-    pub fn with_chunks(
-        memory: Memory,
-        relevance: f32,
-        strength: f32,
-        combined_score: f32,
-        matched_chunks: Vec<ChunkMatch>,
-    ) -> Self {
-        Self {
-            memory,
-            score: relevance,
-            strength,
-            combined_score,
-            matched_chunks,
         }
     }
 }

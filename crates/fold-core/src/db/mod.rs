@@ -4,7 +4,6 @@
 //! for all domain entities.
 
 mod attachments;
-mod chunks;
 mod connected_accounts;
 mod git;
 mod groups;
@@ -23,7 +22,6 @@ pub mod qdrant;
 
 // Re-export all query modules
 pub use attachments::*;
-pub use chunks::*;
 pub use connected_accounts::*;
 pub use git::*;
 pub use groups::*;
@@ -133,6 +131,8 @@ async fn run_migrations(pool: &DbPool) {
         "ALTER TABLE connected_accounts ADD COLUMN installation_id INTEGER",
         // Store connected_account_id on projects for token refresh
         "ALTER TABLE projects ADD COLUMN connected_account_id TEXT",
+        // Drop chunks table -- chunks are now stored as memories
+        "DROP TABLE IF EXISTS chunks",
     ];
 
     for sql in &migrations {

@@ -231,6 +231,11 @@ pub struct MemoryResponse {
     pub metadata: serde_json::Value,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Line range within source file (for chunk memories)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_start: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_end: Option<i32>,
     /// Links to related memories (only populated on get_memory)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub links: Option<Vec<MemoryLink>>,
@@ -347,6 +352,13 @@ fn memory_to_response(memory: db::Memory) -> MemoryResponse {
         .unwrap_or(MemorySource::Agent);
     let tags = memory.tags_vec();
 
+    // Parse metadata from JSON string
+    let metadata = memory
+        .metadata
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+
     MemoryResponse {
         id,
         project_id,
@@ -356,9 +368,11 @@ fn memory_to_response(memory: db::Memory) -> MemoryResponse {
         author: memory.author,
         tags,
         file_path: memory.file_path,
-        metadata: serde_json::Value::Object(serde_json::Map::new()),
+        metadata,
         created_at,
         updated_at,
+        line_start: memory.line_start,
+        line_end: memory.line_end,
         links: None,
     }
 }
@@ -392,6 +406,8 @@ fn memory_to_response_from_model(memory: crate::models::Memory) -> MemoryRespons
         metadata: serde_json::Value::Object(metadata.into_iter().collect()),
         created_at: memory.created_at,
         updated_at: memory.updated_at,
+        line_start: memory.line_start,
+        line_end: memory.line_end,
         links: None,
     }
 }
