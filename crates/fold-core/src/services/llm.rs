@@ -585,10 +585,31 @@ impl LlmService {
             .map_err(|e| Error::Llm(format!("Request failed: {}", e)))?;
 
         let status = response.status();
-        let text = response
-            .text()
+
+        // Guard against enormous responses that could OOM the process.
+        // LLM responses should never exceed a few KB; 10 MB is generous.
+        const MAX_RESPONSE_BYTES: u64 = 10 * 1024 * 1024;
+        if let Some(len) = response.content_length() {
+            if len > MAX_RESPONSE_BYTES {
+                return Err(Error::Llm(format!(
+                    "Response too large ({} bytes, limit {})",
+                    len, MAX_RESPONSE_BYTES
+                )));
+            }
+        }
+        let bytes = response
+            .bytes()
             .await
             .map_err(|e| Error::Llm(format!("Failed to read response: {}", e)))?;
+        if bytes.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(Error::Llm(format!(
+                "Response body too large ({} bytes, limit {})",
+                bytes.len(),
+                MAX_RESPONSE_BYTES
+            )));
+        }
+        let text = String::from_utf8(bytes.to_vec())
+            .map_err(|e| Error::Llm(format!("Response is not valid UTF-8: {}", e)))?;
 
         if status.as_u16() == 429 {
             return Err(Error::RateLimitExceeded);

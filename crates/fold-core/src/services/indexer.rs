@@ -19,6 +19,69 @@ use sha2::{Digest, Sha256};
 use tokio::fs;
 use tracing::{debug, info, warn};
 
+// ---------------------------------------------------------------------------
+// Process memory profiling (zero dependencies)
+// ---------------------------------------------------------------------------
+
+/// Read the current process RSS (Resident Set Size) in megabytes.
+#[cfg(windows)]
+fn process_memory_mb() -> Option<f64> {
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32GetProcessMemoryInfo(
+            process: isize,
+            ppsmemcounters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    unsafe {
+        let mut counters = std::mem::MaybeUninit::<ProcessMemoryCounters>::zeroed().assume_init();
+        counters.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+        let result = K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut counters,
+            counters.cb,
+        );
+        if result != 0 {
+            Some(counters.working_set_size as f64 / (1024.0 * 1024.0))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn process_memory_mb() -> Option<f64> {
+    std::fs::read_to_string("/proc/self/status").ok().and_then(|status| {
+        status.lines()
+            .find(|l| l.starts_with("VmRSS:"))
+            .and_then(|line| line.split_whitespace().nth(1)?.parse::<f64>().ok())
+            .map(|kb| kb / 1024.0)
+    })
+}
+
+/// Format RSS for log output, e.g. "142.3 MB".
+fn rss_label() -> String {
+    process_memory_mb()
+        .map(|mb| format!("{:.1} MB", mb))
+        .unwrap_or_else(|| "? MB".to_string())
+}
+
 use crate::error::{Error, Result};
 use crate::models::{Memory, MemoryCreate, MemorySource, MemoryType, Project};
 
@@ -322,7 +385,8 @@ impl IndexerService {
             project = %project.slug,
             files = files.len(),
             concurrency = self.concurrency_limit,
-            "Found files to index (parallel)"
+            rss = %rss_label(),
+            "MEMORY_PROFILE: index_project start"
         );
 
         // Use atomic counters for thread-safe stats
@@ -376,6 +440,17 @@ impl IndexerService {
                     }
 
                     let completed = processed_count.fetch_add(1, Ordering::Relaxed) + 1;
+
+                    // Log RSS every 5 files to track memory growth
+                    if completed % 5 == 0 || completed == total_files {
+                        info!(
+                            completed,
+                            total = total_files,
+                            rss = %rss_label(),
+                            "MEMORY_PROFILE: progress"
+                        );
+                    }
+
                     if let Some(ref callback) = *progress {
                         callback(completed, total_files, &file_path.display().to_string());
                     }
@@ -397,7 +472,8 @@ impl IndexerService {
             total = stats.total_files,
             errors = stats.errors,
             duration_s = duration,
-            "Indexing completed"
+            rss = %rss_label(),
+            "MEMORY_PROFILE: index_project complete"
         );
 
         Ok(stats)
@@ -663,10 +739,12 @@ impl IndexerService {
         project: &Project,
         author: Option<&str>,
     ) -> Result<bool> {
+        let file_rss_start = process_memory_mb().unwrap_or(0.0);
         info!(
             file = %rel_path,
             size = content.len(),
-            "Indexing file via chunk-first path"
+            rss = %rss_label(),
+            "MEMORY_PROFILE: file start"
         );
 
         // Step 0: Delete all existing memories for this file path (summary + old chunks).
@@ -693,7 +771,14 @@ impl IndexerService {
         }
 
         let total_chunks = code_chunks.len();
-        info!(file = %rel_path, chunks = total_chunks, "Chunked file");
+        let chunks_content_bytes: usize = code_chunks.iter().map(|c| c.content.len()).sum();
+        info!(
+            file = %rel_path,
+            chunks = total_chunks,
+            chunks_bytes = chunks_content_bytes,
+            rss = %rss_label(),
+            "MEMORY_PROFILE: after chunking"
+        );
 
         // Step 2: LLM summarises each chunk
         let mut chunk_summaries: Vec<(String, String)> = Vec::with_capacity(total_chunks);
@@ -728,6 +813,15 @@ impl IndexerService {
                 }
             }
         }
+
+        let summaries_bytes: usize = chunk_summaries.iter().map(|(t, s)| t.len() + s.len()).sum();
+        info!(
+            file = %rel_path,
+            chunks = total_chunks,
+            summaries_bytes,
+            rss = %rss_label(),
+            "MEMORY_PROFILE: after chunk summarisation"
+        );
 
         // Step 3: Update chunk node_names with LLM-generated titles
         for (i, chunk) in code_chunks.iter_mut().enumerate() {
@@ -821,7 +915,8 @@ impl IndexerService {
         info!(
             memory_id = %memory.id,
             file = %rel_path,
-            "Created memory for file"
+            rss = %rss_label(),
+            "MEMORY_PROFILE: after file summary stored + embedded"
         );
 
         // Auto-link
@@ -932,11 +1027,15 @@ impl IndexerService {
             }
         }
 
+        let file_rss_end = process_memory_mb().unwrap_or(0.0);
+        let file_rss_delta = file_rss_end - file_rss_start;
         info!(
             file = %rel_path,
             summary_id = %memory.id,
             chunk_count = total_chunks,
-            "Indexed file: 1 summary + {} chunk memories",
+            rss = %rss_label(),
+            rss_delta_mb = format!("{:+.1}", file_rss_delta),
+            "MEMORY_PROFILE: file complete (1 summary + {} chunks)",
             total_chunks
         );
 

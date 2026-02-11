@@ -156,6 +156,20 @@ impl ChunkerService {
 
     /// Chunk code using tree-sitter AST
     fn chunk_ast(&self, content: &str, language: &str) -> Vec<CodeChunk> {
+        // Guard: skip tree-sitter for very large files to avoid pathological
+        // grammar cases that can cause multi-GB allocations (see OOM on
+        // fold-chunker/src/lib.rs where tree-sitter-rust tried to allocate 13 GiB).
+        const MAX_TREE_SITTER_BYTES: usize = 512 * 1024; // 512 KB
+        if content.len() > MAX_TREE_SITTER_BYTES {
+            warn!(
+                language = %language,
+                size = content.len(),
+                limit = MAX_TREE_SITTER_BYTES,
+                "File too large for tree-sitter, falling back to line-based"
+            );
+            return self.chunk_lines(content);
+        }
+
         let mut parsers = self.parsers.lock().unwrap();
 
         // Get or create parser for this language
@@ -170,14 +184,28 @@ impl ChunkerService {
         }
 
         let parser = parsers.get_mut(language).unwrap();
+
+        // Set a timeout to prevent pathological grammars from running
+        // indefinitely and consuming gigabytes of memory.
+        parser.set_timeout_micros(10_000_000); // 10 seconds
+
         let tree = match parser.parse(content, None) {
             Some(t) => t,
             None => {
-                warn!(language = %language, "Tree-sitter parse failed, falling back to line-based");
+                warn!(
+                    language = %language,
+                    size = content.len(),
+                    "Tree-sitter parse failed or timed out, falling back to line-based"
+                );
+                // Reset the timeout so the parser is reusable for subsequent files.
+                parser.set_timeout_micros(0);
                 drop(parsers);
                 return self.chunk_lines(content);
             }
         };
+
+        // Reset the timeout for the next use of this parser.
+        parser.set_timeout_micros(0);
 
         let interesting_types = self.interesting_node_types(language);
         let mut chunks = Vec::new();

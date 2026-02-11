@@ -767,6 +767,38 @@ impl EmbeddingService {
         }
     }
 
+    /// Read and deserialise a JSON response with a size guard.
+    ///
+    /// Embedding responses are typically a few KB (vectors). 50 MB is generous.
+    async fn read_json_response<T: serde::de::DeserializeOwned>(
+        response: reqwest::Response,
+        label: &str,
+    ) -> Result<T> {
+        const MAX_RESPONSE_BYTES: u64 = 50 * 1024 * 1024;
+        if let Some(len) = response.content_length() {
+            if len > MAX_RESPONSE_BYTES {
+                return Err(Error::Internal(format!(
+                    "{}: response too large ({} bytes, limit {})",
+                    label, len, MAX_RESPONSE_BYTES
+                )));
+            }
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| Error::Internal(format!("{}: failed to read response: {}", label, e)))?;
+        if bytes.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(Error::Internal(format!(
+                "{}: response body too large ({} bytes, limit {})",
+                label,
+                bytes.len(),
+                MAX_RESPONSE_BYTES
+            )));
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Internal(format!("{}: failed to parse JSON: {}", label, e)))
+    }
+
     /// Call Gemini embedding API for single text.
     async fn call_gemini_single(
         &self,
@@ -799,10 +831,8 @@ impl EmbeddingService {
             .map_err(|e| Error::Internal(format!("Gemini request failed: {}", e)))?;
 
         let status = response.status();
-        let resp: GeminiEmbedResponse = response
-            .json()
-            .await
-            .map_err(|e| Error::Internal(format!("Failed to parse Gemini response: {}", e)))?;
+        let resp: GeminiEmbedResponse =
+            Self::read_json_response(response, "Gemini embed").await?;
 
         if let Some(error) = resp.error {
             return Err(Error::Provider(format!(
@@ -854,9 +884,8 @@ impl EmbeddingService {
             .map_err(|e| Error::Internal(format!("Gemini batch request failed: {}", e)))?;
 
         let status = response.status();
-        let resp: GeminiBatchResponse = response.json().await.map_err(|e| {
-            Error::Internal(format!("Failed to parse Gemini batch response: {}", e))
-        })?;
+        let resp: GeminiBatchResponse =
+            Self::read_json_response(response, "Gemini batch embed").await?;
 
         if let Some(error) = resp.error {
             return Err(Error::Provider(format!(
@@ -908,10 +937,8 @@ impl EmbeddingService {
             .await
             .map_err(|e| Error::Internal(format!("OpenAI request failed: {}", e)))?;
 
-        let resp: OpenAIEmbedResponse = response
-            .json()
-            .await
-            .map_err(|e| Error::Internal(format!("Failed to parse OpenAI response: {}", e)))?;
+        let resp: OpenAIEmbedResponse =
+            Self::read_json_response(response, "OpenAI embed").await?;
 
         if let Some(error) = resp.error {
             return Err(Error::Provider(format!("OpenAI error: {}", error.message)));
@@ -960,9 +987,8 @@ impl EmbeddingService {
             .await
             .map_err(|e| Error::Internal(format!("OpenAI batch request failed: {}", e)))?;
 
-        let resp: OpenAIEmbedResponse = response.json().await.map_err(|e| {
-            Error::Internal(format!("Failed to parse OpenAI batch response: {}", e))
-        })?;
+        let resp: OpenAIEmbedResponse =
+            Self::read_json_response(response, "OpenAI batch embed").await?;
 
         if let Some(error) = resp.error {
             return Err(Error::Provider(format!(
@@ -1003,10 +1029,8 @@ impl EmbeddingService {
             .await
             .map_err(|e| Error::Internal(format!("Ollama request failed: {}", e)))?;
 
-        let resp: OllamaEmbedResponse = response
-            .json()
-            .await
-            .map_err(|e| Error::Internal(format!("Failed to parse Ollama response: {}", e)))?;
+        let resp: OllamaEmbedResponse =
+            Self::read_json_response(response, "Ollama embed").await?;
 
         if let Some(error) = resp.error {
             return Err(Error::Provider(format!("Ollama error: {}", error)));
@@ -1039,10 +1063,8 @@ impl EmbeddingService {
             .await
             .map_err(|e| Error::Internal(format!("Ollama batch request failed: {}", e)))?;
 
-        let resp: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|e| Error::Internal(format!("Failed to parse Ollama response: {}", e)))?;
+        let resp: serde_json::Value =
+            Self::read_json_response(response, "Ollama batch embed").await?;
 
         // Check for error field
         if let Some(error) = resp.get("error").and_then(|e| e.as_str()) {
