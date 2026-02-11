@@ -579,23 +579,32 @@ pub async fn retry_job(pool: &DbPool, job_id: &str, error: &str) -> Result<Optio
     Ok(job)
 }
 
-/// Reset all running jobs back to pending on server startup.
+/// Reset all running jobs back to retry on server startup.
 ///
 /// When the server restarts, any jobs left in 'running' status are orphaned
 /// because the worker that claimed them no longer exists. This must be called
 /// before the job worker starts polling to prevent jobs getting stuck as
 /// 'running' indefinitely.
+///
+/// Uses `retry` status with exponential backoff instead of `pending` to prevent
+/// crash-loops: if a job caused an OOM kill, retrying it immediately with the
+/// same parameters would OOM again. The backoff delay gives the system time to
+/// stabilise and allows the retry_count to accumulate towards max_retries.
 pub async fn reset_running_jobs(pool: &DbPool) -> Result<u64> {
     let result = sqlx::query(
         r#"
         UPDATE jobs SET
-            status = 'pending',
+            status = 'retry',
+            retry_count = COALESCE(retry_count, 0) + 1,
             locked_at = NULL,
             locked_by = NULL,
-            last_error = 'Server restarted - job reset to pending'
+            last_error = 'Server restarted - job reset with backoff',
+            scheduled_at = datetime('now', '+' || MIN(? * (1 << COALESCE(retry_count, 0)), ?) || ' seconds')
         WHERE status = 'running'
         "#,
     )
+    .bind(BASE_RETRY_DELAY_SECS)
+    .bind(MAX_RETRY_DELAY_SECS)
     .execute(pool)
     .await?;
 

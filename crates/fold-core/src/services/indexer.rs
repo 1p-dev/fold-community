@@ -133,8 +133,10 @@ const LANGUAGE_MAP: &[(&str, &str)] = &[
     (".properties", "properties"),
 ];
 
-/// Default concurrency limit for indexing
-const DEFAULT_CONCURRENCY: usize = 4;
+/// Default concurrency limit for indexing.
+/// Kept conservative (2) to avoid OOM in memory-constrained environments.
+/// Override with the INDEXING_CONCURRENCY environment variable.
+const DEFAULT_CONCURRENCY: usize = 2;
 
 /// Service for indexing codebases into memories.
 #[derive(Clone)]
@@ -206,6 +208,11 @@ impl IndexerService {
     /// Set the linker service for auto-linking memories.
     pub fn set_linker(&mut self, linker: Arc<LinkerService>) {
         self.linker = Some(linker);
+    }
+
+    /// Get the current concurrency limit.
+    pub fn concurrency_limit(&self) -> usize {
+        self.concurrency_limit
     }
 
     /// Set the concurrency limit for parallel file indexing.

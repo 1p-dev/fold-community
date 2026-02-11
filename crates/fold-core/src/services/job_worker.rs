@@ -1103,6 +1103,7 @@ impl JobWorker {
     /// Always uses local clone for efficient full-repo indexing.
     async fn process_reindex_repo(&self, job_id: &str) -> Result<()> {
         let job = db::get_job(&self.inner.db, job_id).await?;
+        let retry_count = job.retry_count.unwrap_or(0);
 
         let project_id = job
             .project_id
@@ -1116,6 +1117,7 @@ impl JobWorker {
             job_id,
             project = %project.full_name(),
             root_path = %project.root_path,
+            retry_count,
             "Full project reindex"
         );
 
@@ -1156,7 +1158,7 @@ impl JobWorker {
             project.root_path.clone()
         };
 
-        self.reindex_from_local(job_id, &project, &local_path)
+        self.reindex_from_local(job_id, &project, &local_path, retry_count)
             .await
     }
 
@@ -1166,6 +1168,7 @@ impl JobWorker {
         job_id: &str,
         project: &db::Project,
         local_path: &str,
+        retry_count: i32,
     ) -> Result<()> {
         use std::path::PathBuf;
 
@@ -1235,6 +1238,26 @@ impl JobWorker {
             indexed_project.auto_commit_enabled = Some(false);
         }
 
+        // On retries, reduce concurrency to lower memory pressure.
+        // Each retry halves concurrency (min 1) to progressively back off.
+        let mut indexer = self.inner.indexer.clone();
+        if retry_count > 0 {
+            let reduced = 1usize.max(indexer.concurrency_limit() >> retry_count as usize);
+            warn!(
+                job_id,
+                retry_count,
+                concurrency = reduced,
+                "Reducing indexer concurrency for retry"
+            );
+            indexer.set_concurrency_limit(reduced);
+            self.log_job(
+                job_id,
+                LogLevel::Info,
+                &format!("Retry {}: reduced concurrency to {}", retry_count, reduced),
+            )
+            .await?;
+        }
+
         self.log_job(job_id, LogLevel::Info, "Scanning files and generating embeddings...")
             .await?;
 
@@ -1254,9 +1277,7 @@ impl JobWorker {
         });
 
         // Use the indexer service for local file indexing
-        let result = self
-            .inner
-            .indexer
+        let result = indexer
             .index_project(
                 &indexed_project,
                 Some("system"),
