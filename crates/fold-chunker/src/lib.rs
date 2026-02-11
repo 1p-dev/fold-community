@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use regex::Regex;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// Chunking strategy based on file type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,25 +170,23 @@ impl ChunkerService {
             return self.chunk_lines(content);
         }
 
-        let mut parsers = self.parsers.lock().unwrap();
-
-        // Get or create parser for this language
-        if !parsers.contains_key(language) {
-            if let Some(parser) = self.create_parser(language) {
-                parsers.insert(language.to_string(), parser);
-            } else {
+        // Create a FRESH parser each time instead of reusing cached ones.
+        // Reused parsers caused multi-GB memory consumption on certain Rust
+        // files, likely due to accumulated internal state in the C scanner.
+        let mut parser = match self.create_parser(language) {
+            Some(p) => p,
+            None => {
                 warn!(language = %language, "No tree-sitter grammar, falling back to line-based");
-                drop(parsers);
                 return self.chunk_lines(content);
             }
-        }
-
-        let parser = parsers.get_mut(language).unwrap();
+        };
 
         // Set a timeout to prevent pathological grammars from running
         // indefinitely and consuming gigabytes of memory.
         parser.set_timeout_micros(10_000_000); // 10 seconds
 
+        debug!(language = %language, size = content.len(), "Tree-sitter parse starting");
+        let parse_start = std::time::Instant::now();
         let tree = match parser.parse(content, None) {
             Some(t) => t,
             None => {
@@ -197,15 +195,17 @@ impl ChunkerService {
                     size = content.len(),
                     "Tree-sitter parse failed or timed out, falling back to line-based"
                 );
-                // Reset the timeout so the parser is reusable for subsequent files.
-                parser.set_timeout_micros(0);
-                drop(parsers);
                 return self.chunk_lines(content);
             }
         };
 
-        // Reset the timeout for the next use of this parser.
-        parser.set_timeout_micros(0);
+        let parse_ms = parse_start.elapsed().as_millis();
+        info!(
+            language = %language,
+            size = content.len(),
+            parse_ms = %parse_ms,
+            "Tree-sitter parse completed"
+        );
 
         let interesting_types = self.interesting_node_types(language);
         let mut chunks = Vec::new();
@@ -445,36 +445,52 @@ impl ChunkerService {
     }
 
     /// Recursively extract interesting nodes from AST
+    /// Walk the AST iteratively (not recursively) to avoid blowing the
+    /// tokio worker thread stack on deeply nested code.
     fn extract_nodes(
         &self,
-        node: &tree_sitter::Node,
+        root: &tree_sitter::Node,
         source: &[u8],
         interesting_types: &[&str],
         chunks: &mut Vec<CodeChunk>,
     ) {
-        let node_type = node.kind();
+        // Use tree-sitter's cursor for iterative depth-first traversal.
+        let mut cursor = root.walk();
+        let mut depth: u32 = 0;
+        const MAX_DEPTH: u32 = 500;
 
-        if interesting_types.contains(&node_type) {
-            let content = std::str::from_utf8(&source[node.start_byte()..node.end_byte()])
-                .unwrap_or("")
-                .to_string();
+        loop {
+            let node = cursor.node();
+            let node_type = node.kind();
 
-            let node_name = self.extract_node_name(node, source);
+            if interesting_types.contains(&node_type) {
+                let content = std::str::from_utf8(&source[node.start_byte()..node.end_byte()])
+                    .unwrap_or("")
+                    .to_string();
 
-            chunks.push(CodeChunk {
-                content,
-                node_type: self.normalise_node_type(node_type),
-                node_name,
-                start_line: node.start_position().row + 1,
-                end_line: node.end_position().row + 1,
-                start_byte: node.start_byte(),
-                end_byte: node.end_byte(),
-            });
-        } else {
-            // Recurse into children
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                self.extract_nodes(&child, source, interesting_types, chunks);
+                let node_name = self.extract_node_name(&node, source);
+
+                chunks.push(CodeChunk {
+                    content,
+                    node_type: self.normalise_node_type(node_type),
+                    node_name,
+                    start_line: node.start_position().row + 1,
+                    end_line: node.end_position().row + 1,
+                    start_byte: node.start_byte(),
+                    end_byte: node.end_byte(),
+                });
+                // Don't descend into interesting nodes (they are the chunks).
+            } else if depth < MAX_DEPTH && cursor.goto_first_child() {
+                depth += 1;
+                continue;
+            }
+
+            // Move to next sibling, or walk back up to parent's sibling.
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return; // Back at root — done.
+                }
+                depth = depth.saturating_sub(1);
             }
         }
     }
@@ -570,6 +586,7 @@ impl ChunkerService {
             return vec![chunk.clone()];
         }
 
+        let stride = self.config.line_chunk_size.saturating_sub(self.config.line_overlap).max(1);
         let mut result = Vec::new();
         let mut i = 0;
         let mut part = 1;
@@ -579,7 +596,6 @@ impl ChunkerService {
             let chunk_lines: Vec<&str> = lines[i..end].to_vec();
             let content = chunk_lines.join("\n");
 
-            // Calculate byte offsets within full content
             let start_line = chunk.start_line + i;
             let end_line = chunk.start_line + end - 1;
 
@@ -592,14 +608,14 @@ impl ChunkerService {
                     .map(|n| format!("{} (part {})", n, part)),
                 start_line,
                 end_line,
-                start_byte: 0, // Approximate, recalculate if needed
+                start_byte: 0,
                 end_byte: 0,
             });
 
-            i = end.saturating_sub(self.config.line_overlap);
-            if i >= end {
-                break;
-            }
+            // Advance by stride (chunk_size - overlap), ensuring forward progress.
+            // The old logic used `end.saturating_sub(overlap)` which created an
+            // infinite loop when `end` was clamped to `num_lines`.
+            i += stride;
             part += 1;
         }
 

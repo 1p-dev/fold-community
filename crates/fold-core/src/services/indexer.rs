@@ -764,6 +764,13 @@ impl IndexerService {
         }
 
         // Step 1: Chunk the content
+        info!(
+            file = %rel_path,
+            language = %language,
+            size = content.len(),
+            rss = %rss_label(),
+            "MEMORY_PROFILE: before chunking"
+        );
         let mut code_chunks = self.chunker.chunk(content, language);
         if code_chunks.is_empty() {
             warn!(file = %rel_path, "File produced no chunks");
