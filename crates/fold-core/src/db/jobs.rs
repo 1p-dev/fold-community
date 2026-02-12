@@ -1213,6 +1213,77 @@ pub async fn get_running_project_job(
     .map_err(Error::Database)
 }
 
+/// Get an active (non-terminal) job for a project of a given type.
+///
+/// Returns the most recently created job with status pending, running, retry,
+/// or paused. Used to deduplicate job creation -- if an active job already
+/// exists for this project + type, callers can skip creating another.
+pub async fn get_active_project_job(
+    pool: &DbPool,
+    project_id: &str,
+    job_type: JobType,
+) -> Result<Option<Job>> {
+    sqlx::query_as::<_, Job>(
+        r#"
+        SELECT * FROM jobs
+        WHERE project_id = ? AND type = ? AND status IN ('pending', 'running', 'retry', 'paused')
+        ORDER BY created_at DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(project_id)
+    .bind(job_type.as_str())
+    .fetch_optional(pool)
+    .await
+    .map_err(Error::Database)
+}
+
+/// Result of attempting to create a deduplicated project job.
+#[derive(Debug)]
+pub enum EnqueueResult {
+    /// A new job was created.
+    Created(Job),
+    /// An existing active job was found; no new job created.
+    AlreadyQueued(Job),
+}
+
+impl EnqueueResult {
+    /// Get the job regardless of whether it was newly created or already queued.
+    pub fn job(&self) -> &Job {
+        match self {
+            Self::Created(j) | Self::AlreadyQueued(j) => j,
+        }
+    }
+
+    /// True if a new job was created.
+    pub fn is_created(&self) -> bool {
+        matches!(self, Self::Created(_))
+    }
+}
+
+/// Create a project job, deduplicating against active jobs of the same type.
+///
+/// If there is already a pending/running/retry/paused job of the same type
+/// for the same project, returns the existing job wrapped in
+/// `EnqueueResult::AlreadyQueued` instead of creating a duplicate.
+///
+/// The `project_id` field on the input **must** be set.
+pub async fn create_project_job_deduplicated(
+    pool: &DbPool,
+    input: CreateJob,
+) -> Result<EnqueueResult> {
+    let project_id = input.project_id.as_ref().ok_or_else(|| {
+        Error::Validation("project_id is required for deduplicated job creation".into())
+    })?;
+
+    if let Some(existing) = get_active_project_job(pool, project_id, input.job_type).await? {
+        return Ok(EnqueueResult::AlreadyQueued(existing));
+    }
+
+    let job = create_job(pool, input).await?;
+    Ok(EnqueueResult::Created(job))
+}
+
 /// Count jobs by status.
 pub async fn count_jobs_by_status(pool: &DbPool, status: JobStatus) -> Result<i64> {
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE status = ?")
@@ -1584,6 +1655,13 @@ mod tests {
                 slug: "test".to_string(),
                 name: "Test".to_string(),
                 description: None,
+                provider: "local".to_string(),
+                root_path: "/tmp/test".to_string(),
+                remote_owner: None,
+                remote_repo: None,
+                remote_branch: None,
+                access_token: None,
+                connected_account_id: None,
             },
         )
         .await
@@ -1903,5 +1981,97 @@ mod tests {
         assert!(!job.id.is_empty());
         assert_eq!(job.job_type, "sync_metadata");
         assert_eq!(job.status, "pending");
+    }
+
+    #[tokio::test]
+    async fn test_deduplicated_project_job() {
+        let pool = setup_test_db().await;
+
+        // First job should be created
+        let result = create_project_job_deduplicated(
+            &pool,
+            CreateJob::new("job-a".to_string(), JobType::IndexRepo)
+                .with_project("proj-1"),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_created());
+        assert_eq!(result.job().id, "job-a");
+
+        // Second job of the same type + project should be deduplicated
+        let result = create_project_job_deduplicated(
+            &pool,
+            CreateJob::new("job-b".to_string(), JobType::IndexRepo)
+                .with_project("proj-1"),
+        )
+        .await
+        .unwrap();
+        assert!(!result.is_created());
+        assert_eq!(result.job().id, "job-a"); // returns the existing one
+
+        // Different job type for same project should still be created
+        let result = create_project_job_deduplicated(
+            &pool,
+            CreateJob::new("job-c".to_string(), JobType::SyncCommits)
+                .with_project("proj-1"),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_created());
+        assert_eq!(result.job().id, "job-c");
+
+        // Complete the first job -- then a new IndexRepo should be allowed
+        complete_job(&pool, "job-a", None).await.unwrap();
+
+        let result = create_project_job_deduplicated(
+            &pool,
+            CreateJob::new("job-d".to_string(), JobType::IndexRepo)
+                .with_project("proj-1"),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_created());
+        assert_eq!(result.job().id, "job-d");
+    }
+
+    #[tokio::test]
+    async fn test_deduplicated_across_statuses() {
+        let pool = setup_test_db().await;
+
+        // Create a job and move it to running
+        let result = create_project_job_deduplicated(
+            &pool,
+            CreateJob::new("run-1".to_string(), JobType::ReindexRepo)
+                .with_project("proj-1"),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_created());
+
+        claim_job_by_id(&pool, "run-1", "worker-1").await.unwrap();
+
+        // Should still deduplicate against a running job
+        let result = create_project_job_deduplicated(
+            &pool,
+            CreateJob::new("run-2".to_string(), JobType::ReindexRepo)
+                .with_project("proj-1"),
+        )
+        .await
+        .unwrap();
+        assert!(!result.is_created());
+        assert_eq!(result.job().id, "run-1");
+
+        // Fail the job -- then a new one should be allowed
+        fail_job(&pool, "run-1", "test failure").await.unwrap();
+
+        let result = create_project_job_deduplicated(
+            &pool,
+            CreateJob::new("run-3".to_string(), JobType::ReindexRepo)
+                .with_project("proj-1"),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_created());
+        assert_eq!(result.job().id, "run-3");
     }
 }

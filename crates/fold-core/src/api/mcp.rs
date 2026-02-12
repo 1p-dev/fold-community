@@ -1240,14 +1240,15 @@ async fn execute_github_project_create(
         .create_collection(&project.slug, state.embeddings.dimension().await)
         .await?;
 
-    // Queue an index job immediately
+    // Queue an index job immediately (deduplicated per project)
     let job_id = crate::models::new_id();
-    let job = db::create_job(
+    let result = db::create_project_job_deduplicated(
         &state.db,
         db::CreateJob::new(job_id, db::JobType::IndexRepo)
             .with_project(project.id.clone()),
     )
     .await?;
+    let job = result.job();
 
     Ok(serde_json::to_string_pretty(&serde_json::json!({
         "id": project.id,

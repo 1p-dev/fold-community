@@ -805,18 +805,13 @@ impl IndexerService {
                     chunk_summaries.push((title, summary));
                 }
                 Err(e) => {
-                    warn!(
-                        file = %rel_path,
-                        chunk = i + 1,
-                        error = %e,
-                        "Failed to summarise chunk, using fallback"
-                    );
-                    // Fallback: use the first line as title, empty summary
-                    let fallback_title = chunk
-                        .node_name
-                        .clone()
-                        .unwrap_or_else(|| format!("Section {}", i + 1));
-                    chunk_summaries.push((fallback_title, String::new()));
+                    return Err(Error::Llm(format!(
+                        "Failed to summarise chunk {}/{} of {}: {}",
+                        i + 1,
+                        total_chunks,
+                        rel_path,
+                        e
+                    )));
                 }
             }
         }

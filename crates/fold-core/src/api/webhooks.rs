@@ -450,14 +450,14 @@ async fn process_github_push(
         return Ok(None);
     }
 
-    // Create indexing job with files in the payload
+    // Create indexing job with files in the payload (deduplicated per project)
     let total_items = changed_files.len() + removed_files.len();
     let job_id = crate::models::new_id();
     let payload_json = serde_json::json!({
         "files": changed_files,
         "removed": removed_files,
     });
-    let job = db::create_job(
+    let result = db::create_project_job_deduplicated(
         &state.db,
         db::CreateJob::new(job_id.clone(), db::JobType::IndexRepo)
             .with_project(project.id.clone())
@@ -466,12 +466,22 @@ async fn process_github_push(
     )
     .await?;
 
-    tracing::info!(
-        job_id = %job.id,
-        files = changed_files.len(),
-        removed = removed_files.len(),
-        "Created indexing job"
-    );
+    let job = result.job();
+    if result.is_created() {
+        tracing::info!(
+            job_id = %job.id,
+            files = changed_files.len(),
+            removed = removed_files.len(),
+            "Created indexing job"
+        );
+    } else {
+        tracing::info!(
+            existing_job_id = %job.id,
+            files = changed_files.len(),
+            removed = removed_files.len(),
+            "Skipped duplicate indexing job -- active job already queued"
+        );
+    }
 
     Ok(Some(
         Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4()),
@@ -763,14 +773,14 @@ async fn process_gitlab_push(
         return Ok(None);
     }
 
-    // Create indexing job with files in the payload
+    // Create indexing job with files in the payload (deduplicated per project)
     let total_items = changed_files.len() + removed_files.len();
     let job_id = crate::models::new_id();
     let payload_json = serde_json::json!({
         "files": changed_files,
         "removed": removed_files,
     });
-    let job = db::create_job(
+    let result = db::create_project_job_deduplicated(
         &state.db,
         db::CreateJob::new(job_id.clone(), db::JobType::IndexRepo)
             .with_project(project.id.clone())
@@ -778,6 +788,21 @@ async fn process_gitlab_push(
             .with_payload(payload_json),
     )
     .await?;
+
+    let job = result.job();
+    if result.is_created() {
+        tracing::info!(
+            job_id = %job.id,
+            files = changed_files.len(),
+            removed = removed_files.len(),
+            "Created GitLab indexing job"
+        );
+    } else {
+        tracing::info!(
+            existing_job_id = %job.id,
+            "Skipped duplicate GitLab indexing job -- active job already queued"
+        );
+    }
 
     Ok(Some(
         Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4()),

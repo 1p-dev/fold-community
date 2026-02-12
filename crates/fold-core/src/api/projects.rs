@@ -695,11 +695,11 @@ async fn create_project(
         }
     }
 
-    // Auto-sync commits for remote projects (non-blocking)
+    // Auto-sync commits for remote projects (non-blocking, deduplicated)
     if project.is_remote() {
         let job_id = crate::models::new_id();
         let payload = serde_json::json!({ "limit": 100 });
-        match crate::db::create_job(
+        match crate::db::create_project_job_deduplicated(
             &state.db,
             crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::SyncCommits)
                 .with_project(&project.id)
@@ -707,20 +707,22 @@ async fn create_project(
         )
         .await
         {
-            Ok(_) => info!(project_slug = %project.slug, job_id, "Queued auto commit sync for new project"),
+            Ok(r) if r.is_created() => info!(project_slug = %project.slug, job_id, "Queued auto commit sync for new project"),
+            Ok(r) => info!(project_slug = %project.slug, existing_job_id = %r.job().id, "Commit sync already queued for project"),
             Err(e) => warn!(error = %e, project_slug = %project.slug, "Failed to queue commit sync job"),
         }
 
         // Clone and index all files for remote projects
         let reindex_job_id = crate::models::new_id();
-        match crate::db::create_job(
+        match crate::db::create_project_job_deduplicated(
             &state.db,
             crate::db::CreateJob::new(reindex_job_id.clone(), crate::db::JobType::ReindexRepo)
                 .with_project(&project.id),
         )
         .await
         {
-            Ok(_) => info!(project_slug = %project.slug, job_id = reindex_job_id, "Queued initial reindex for new project"),
+            Ok(r) if r.is_created() => info!(project_slug = %project.slug, job_id = reindex_job_id, "Queued initial reindex for new project"),
+            Ok(r) => info!(project_slug = %project.slug, existing_job_id = %r.job().id, "Reindex already queued for project"),
             Err(e) => warn!(error = %e, project_slug = %project.slug, "Failed to queue reindex job"),
         }
     }
@@ -923,14 +925,23 @@ async fn update_project(
     // Queue a reindex job when the branch changes
     if branch_changed {
         let job_id = crate::models::new_id();
-        if let Err(e) = crate::db::create_job(
+        match crate::db::create_project_job_deduplicated(
             &state.db,
             crate::db::CreateJob::new(job_id, crate::db::JobType::IndexRepo)
                 .with_project(project.id.clone()),
         )
         .await
         {
-            tracing::warn!(error = %e, "Failed to queue reindex job after branch change");
+            Ok(result) if !result.is_created() => {
+                tracing::info!(
+                    existing_job_id = %result.job().id,
+                    "Skipped reindex after branch change -- active job already queued"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to queue reindex job after branch change");
+            }
+            _ => {}
         }
     }
 
@@ -2247,26 +2258,38 @@ async fn reindex_project(
     // Verify project exists
     let project = crate::db::get_project(&state.db, &id).await?;
 
-    // Create background job for reindexing
+    // Create background job for reindexing (deduplicated per project)
     let job_id = crate::models::new_id();
-    let job = crate::db::create_job(
+    let result = crate::db::create_project_job_deduplicated(
         &state.db,
         crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::ReindexRepo)
             .with_project(&project.id),
     )
     .await?;
 
-    info!(
-        project_id = %project.id,
-        project_slug = %project.slug,
-        job_id = %job.id,
-        "Queued reindex job for project"
-    );
+    let job = result.job();
+    let message = if result.is_created() {
+        info!(
+            project_id = %project.id,
+            project_slug = %project.slug,
+            job_id = %job.id,
+            "Queued reindex job for project"
+        );
+        format!("Reindex job queued for project {}", project.slug)
+    } else {
+        info!(
+            project_id = %project.id,
+            project_slug = %project.slug,
+            existing_job_id = %job.id,
+            "Reindex already queued for project"
+        );
+        format!("Reindex already in progress for project {} (job {})", project.slug, job.id)
+    };
 
     Ok(Json(ReindexResponse {
         job_id: Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4()),
-        status: job.status,
-        message: format!("Reindex job queued for project {}", project.slug),
+        status: job.status.clone(),
+        message,
     }))
 }
 
@@ -2288,25 +2311,37 @@ async fn sync_project(
         "local" => {
             // For local projects, just trigger a reindex (file scan)
             let job_id = crate::models::new_id();
-            let job = crate::db::create_job(
+            let result = crate::db::create_project_job_deduplicated(
                 &state.db,
                 crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::IndexRepo)
                     .with_project(&project.id),
             )
             .await?;
 
-            info!(
-                project_id = %project.id,
-                project_slug = %project.slug,
-                job_id = %job.id,
-                "Queued index job for local project"
-            );
+            let job = result.job();
+            let message = if result.is_created() {
+                info!(
+                    project_id = %project.id,
+                    project_slug = %project.slug,
+                    job_id = %job.id,
+                    "Queued index job for local project"
+                );
+                format!("Scan job queued for local project {}", project.slug)
+            } else {
+                info!(
+                    project_id = %project.id,
+                    project_slug = %project.slug,
+                    existing_job_id = %job.id,
+                    "Index already queued for local project"
+                );
+                format!("Index already in progress for project {} (job {})", project.slug, job.id)
+            };
 
             Ok(Json(SyncResponse {
                 project_id: project_uuid,
                 new_commits: 0,
                 job_id: Some(Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4())),
-                message: format!("Scan job queued for local project {}", project.slug),
+                message,
             }))
         }
         "github" | "gitlab" => {
@@ -2344,31 +2379,47 @@ async fn sync_project(
                 crate::db::update_project_sync(&state.db, &project.id, Some(&newest.sha), None).await?;
             }
 
-            // Queue index job
+            // Queue index job (deduplicated)
             let job_id = crate::models::new_id();
-            let job = crate::db::create_job(
+            let result = crate::db::create_project_job_deduplicated(
                 &state.db,
                 crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::IndexRepo)
                     .with_project(&project.id),
             )
             .await?;
 
-            info!(
-                project_id = %project.id,
-                project_slug = %project.slug,
-                job_id = %job.id,
-                new_commits = new_commit_count,
-                "Queued index job for remote project"
-            );
+            let job = result.job();
+            let message = if result.is_created() {
+                info!(
+                    project_id = %project.id,
+                    project_slug = %project.slug,
+                    job_id = %job.id,
+                    new_commits = new_commit_count,
+                    "Queued index job for remote project"
+                );
+                format!(
+                    "Found {} new commits, index job queued for {}",
+                    new_commit_count, project.slug
+                )
+            } else {
+                info!(
+                    project_id = %project.id,
+                    project_slug = %project.slug,
+                    existing_job_id = %job.id,
+                    new_commits = new_commit_count,
+                    "Index already queued for remote project"
+                );
+                format!(
+                    "Found {} new commits, index already in progress for {} (job {})",
+                    new_commit_count, project.slug, job.id
+                )
+            };
 
             Ok(Json(SyncResponse {
                 project_id: project_uuid,
                 new_commits: new_commit_count,
                 job_id: Some(Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4())),
-                message: format!(
-                    "Found {} new commits, index job queued for {}",
-                    new_commit_count, project.slug
-                ),
+                message,
             }))
         }
         _ => Err(Error::Validation(format!(
@@ -2409,7 +2460,7 @@ async fn sync_commits(
 
     let job_id = crate::models::new_id();
     let payload = serde_json::json!({ "limit": limit });
-    let job = crate::db::create_job(
+    let result = crate::db::create_project_job_deduplicated(
         &state.db,
         crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::SyncCommits)
             .with_project(&project.id)
@@ -2417,21 +2468,36 @@ async fn sync_commits(
     )
     .await?;
 
-    info!(
-        project_id = %project.id,
-        project_slug = %project.slug,
-        job_id = %job.id,
-        limit,
-        "Queued commit sync job for project"
-    );
+    let job = result.job();
+    let message = if result.is_created() {
+        info!(
+            project_id = %project.id,
+            project_slug = %project.slug,
+            job_id = %job.id,
+            limit,
+            "Queued commit sync job for project"
+        );
+        format!(
+            "Commit sync job queued for {} (limit: {})",
+            project.slug, limit
+        )
+    } else {
+        info!(
+            project_id = %project.id,
+            project_slug = %project.slug,
+            existing_job_id = %job.id,
+            "Commit sync already queued for project"
+        );
+        format!(
+            "Commit sync already in progress for {} (job {})",
+            project.slug, job.id
+        )
+    };
 
     Ok(Json(ReindexResponse {
         job_id: Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4()),
-        status: job.status,
-        message: format!(
-            "Commit sync job queued for {} (limit: {})",
-            project.slug, limit
-        ),
+        status: job.status.clone(),
+        message,
     }))
 }
 

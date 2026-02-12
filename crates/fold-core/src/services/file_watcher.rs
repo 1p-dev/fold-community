@@ -15,7 +15,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use glob::Pattern;
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{
+    event::{ModifyKind, RenameMode},
+    Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+};
 use tokio::sync::{mpsc, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
@@ -73,9 +76,15 @@ impl PendingBatch {
         self.created.is_empty() && self.modified.is_empty() && self.deleted.is_empty()
     }
 
-    /// Deduplicate paths within each category, and remove paths that appear
-    /// in both created/modified and deleted (the delete wins).
+    /// Collapse events per file to a single net effect.
+    ///
+    /// Rules:
+    /// - Created + Deleted in the same window → no-op (transient file, e.g. renamed away)
+    /// - Modified + Deleted → Deleted (file is gone)
+    /// - Created + Modified → Created (new file, content changes are irrelevant)
     fn dedup(&mut self) {
+        use std::collections::HashMap;
+
         self.created.sort();
         self.created.dedup();
         self.modified.sort();
@@ -83,15 +92,30 @@ impl PendingBatch {
         self.deleted.sort();
         self.deleted.dedup();
 
-        // If a file was both created/modified and then deleted, only keep the delete.
-        self.created.retain(|p| !self.deleted.contains(p));
-        self.modified.retain(|p| !self.deleted.contains(p));
+        // Build a per-file event set: (created, modified, deleted)
+        let mut seen: HashMap<String, (bool, bool, bool)> = HashMap::new();
+        for p in self.created.drain(..) {
+            seen.entry(p).or_default().0 = true;
+        }
+        for p in self.modified.drain(..) {
+            seen.entry(p).or_default().1 = true;
+        }
+        for p in self.deleted.drain(..) {
+            seen.entry(p).or_default().2 = true;
+        }
 
-        // If a file appears in both created and modified, keep only created
-        // (it was new during this batch window).
-        let created_set: std::collections::HashSet<&str> =
-            self.created.iter().map(|s| s.as_str()).collect();
-        self.modified.retain(|p| !created_set.contains(p.as_str()));
+        for (path, (created, _modified, deleted)) in seen {
+            match (created, deleted) {
+                // Created and deleted in same window → no-op (transient, e.g. renamed away)
+                (true, true) => {}
+                // Created (maybe also modified) but not deleted → new file
+                (true, false) => self.created.push(path),
+                // Deleted but not created → file was removed (prior modifications don't matter)
+                (false, true) => self.deleted.push(path),
+                // Modified only → changed file
+                (false, false) => self.modified.push(path),
+            }
+        }
     }
 }
 
@@ -213,47 +237,72 @@ impl FileWatcher {
         let watcher_result = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             match res {
                 Ok(event) => {
-                    let kind = match event.kind {
-                        EventKind::Create(_) => Some(WatchEventKind::Created),
-                        EventKind::Modify(_) => Some(WatchEventKind::Modified),
-                        EventKind::Remove(_) => Some(WatchEventKind::Deleted),
-                        _ => None,
+                    // Helper: filter a path and send a WatchEvent if it passes.
+                    let send_event = |path: &std::path::Path, kind: WatchEventKind| {
+                        let rel = match path.strip_prefix(&root_for_callback) {
+                            Ok(r) => r,
+                            Err(_) => return,
+                        };
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        if path.is_dir() {
+                            return;
+                        }
+                        if ignore_patterns.iter().any(|p| p.matches(&rel_str)) {
+                            return;
+                        }
+                        if !index_patterns.is_empty()
+                            && !index_patterns.iter().any(|p| p.matches(&rel_str))
+                        {
+                            return;
+                        }
+                        let _ = tx.send(WatchEvent {
+                            project_id: project_id.clone(),
+                            kind,
+                            path: rel_str,
+                        });
                     };
 
-                    if let Some(kind) = kind {
-                        for path in &event.paths {
-                            // Convert to relative path
-                            let rel = match path.strip_prefix(&root_for_callback) {
-                                Ok(r) => r,
-                                Err(_) => continue,
+                    // Rename events (Modify::Name) need special handling:
+                    //   From → old path is gone (Deleted)
+                    //   To   → new path appeared (Created)
+                    //   Both → paths[0]=old (Deleted), paths[1]=new (Created)
+                    //   Any  → check if path exists on disk to infer direction
+                    match event.kind {
+                        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
+                            if let Some(old_path) = event.paths.first() {
+                                send_event(old_path, WatchEventKind::Deleted);
+                            }
+                            if let Some(new_path) = event.paths.get(1) {
+                                send_event(new_path, WatchEventKind::Created);
+                            }
+                        }
+                        _ => {
+                            let kind = match event.kind {
+                                EventKind::Create(_) => Some(WatchEventKind::Created),
+                                EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+                                    Some(WatchEventKind::Deleted)
+                                }
+                                EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
+                                    Some(WatchEventKind::Created)
+                                }
+                                EventKind::Modify(ModifyKind::Name(_)) => {
+                                    // RenameMode::Any or Other -- infer from disk state
+                                    if event.paths.first().is_some_and(|p| p.exists()) {
+                                        Some(WatchEventKind::Created)
+                                    } else {
+                                        Some(WatchEventKind::Deleted)
+                                    }
+                                }
+                                EventKind::Modify(_) => Some(WatchEventKind::Modified),
+                                EventKind::Remove(_) => Some(WatchEventKind::Deleted),
+                                _ => None,
                             };
 
-                            // Normalise to forward slashes
-                            let rel_str = rel.to_string_lossy().replace('\\', "/");
-
-                            // Skip directories (we only care about files)
-                            if path.is_dir() {
-                                continue;
+                            if let Some(kind) = kind {
+                                for path in &event.paths {
+                                    send_event(path, kind);
+                                }
                             }
-
-                            // Skip ignored paths
-                            if ignore_patterns.iter().any(|p| p.matches(&rel_str)) {
-                                continue;
-                            }
-
-                            // Skip files that don't match index patterns
-                            // (if index patterns are defined)
-                            if !index_patterns.is_empty()
-                                && !index_patterns.iter().any(|p| p.matches(&rel_str))
-                            {
-                                continue;
-                            }
-
-                            let _ = tx.send(WatchEvent {
-                                project_id: project_id.clone(),
-                                kind,
-                                path: rel_str,
-                            });
                         }
                     }
                 }
@@ -455,7 +504,7 @@ impl FileWatcher {
             "removed": removed_files,
         });
 
-        match db::create_job(
+        match db::create_project_job_deduplicated(
             &inner.db,
             db::CreateJob::new(job_id.clone(), db::JobType::IndexRepo)
                 .with_project(&batch.project_id)
@@ -464,13 +513,22 @@ impl FileWatcher {
         )
         .await
         {
-            Ok(_) => {
+            Ok(result) if result.is_created() => {
                 info!(
-                    job_id = %job_id,
+                    job_id = %result.job().id,
                     project_id = %batch.project_id,
                     project_name = %batch.project_name,
                     files = total_items,
                     "Created indexing job from file watcher"
+                );
+            }
+            Ok(result) => {
+                debug!(
+                    existing_job_id = %result.job().id,
+                    project_id = %batch.project_id,
+                    project_name = %batch.project_name,
+                    files = total_items,
+                    "Skipped file watcher job -- active job already queued"
                 );
             }
             Err(e) => {
