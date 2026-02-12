@@ -896,40 +896,21 @@ impl JobWorker {
             let branch = project.remote_branch.as_deref().unwrap_or("main");
             let access_token = self.resolve_project_token(&project).await?;
 
-            // Get the path where the repo will be cloned
-            let clone_path = self.inner.git_local.get_repo_path(&project.slug, owner, repo);
-
-            // Clone if it doesn't exist
-            if !clone_path.exists() {
-                info!(job_id, project = %project.full_name(), "Cloning project repository locally");
-
-                self.inner
-                    .git_local
-                    .clone_repo(
-                        &project.slug,
-                        owner,
-                        repo,
-                        branch,
-                        &access_token,
-                        &project.provider,
-                    )
-                    .await?;
-            }
-
-            // Pull latest changes
-            if let Err(e) = self
+            // Ensure the repo is cloned locally. clone_repo handles all cases:
+            // missing directory, empty directory (from eager creation), and
+            // existing valid repo (pulls instead).
+            let clone_path = self
                 .inner
                 .git_local
-                .pull_repo(
-                    &clone_path,
+                .clone_repo(
+                    &project.slug,
+                    owner,
+                    repo,
                     branch,
                     &access_token,
                     &project.provider,
                 )
-                .await
-            {
-                warn!(job_id, error = %e, "Failed to pull latest changes, using existing files");
-            }
+                .await?;
 
             clone_path
         } else {
@@ -1192,25 +1173,21 @@ impl JobWorker {
             let branch = project.remote_branch.as_deref().unwrap_or("main");
             let access_token = self.resolve_project_token(&project).await?;
 
-            // Get the path where the repo will be cloned
-            let clone_path = self.inner.git_local.get_repo_path(&project.slug, owner, repo);
-
-            // Clone if it doesn't exist
-            if !clone_path.exists() {
-                info!(job_id, project = %project.full_name(), "Cloning project repository locally");
-
-                self.inner
-                    .git_local
-                    .clone_repo(
-                        &project.slug,
-                        owner,
-                        repo,
-                        branch,
-                        &access_token,
-                        &project.provider,
-                    )
-                    .await?;
-            }
+            // Ensure the repo is cloned locally. clone_repo handles all cases:
+            // missing directory, empty directory (from eager creation), and
+            // existing valid repo (pulls instead).
+            let clone_path = self
+                .inner
+                .git_local
+                .clone_repo(
+                    &project.slug,
+                    owner,
+                    repo,
+                    branch,
+                    &access_token,
+                    &project.provider,
+                )
+                .await?;
 
             clone_path.to_string_lossy().to_string()
         } else {

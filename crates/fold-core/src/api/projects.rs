@@ -674,6 +674,19 @@ async fn create_project(
             Ok(_) => info!(project_slug = %project.slug, job_id, "Queued auto commit sync for new project"),
             Err(e) => warn!(error = %e, project_slug = %project.slug, "Failed to queue commit sync job"),
         }
+
+        // Clone and index all files for remote projects
+        let reindex_job_id = crate::models::new_id();
+        match crate::db::create_job(
+            &state.db,
+            crate::db::CreateJob::new(reindex_job_id.clone(), crate::db::JobType::ReindexRepo)
+                .with_project(&project.id),
+        )
+        .await
+        {
+            Ok(_) => info!(project_slug = %project.slug, job_id = reindex_job_id, "Queued initial reindex for new project"),
+            Err(e) => warn!(error = %e, project_slug = %project.slug, "Failed to queue reindex job"),
+        }
     }
 
     let ignored_authors = project
