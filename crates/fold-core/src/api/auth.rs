@@ -1079,6 +1079,8 @@ async fn list_connections(
                 "provider": a.provider,
                 "username": a.provider_username,
                 "scopes": a.scopes,
+                "token_expires_at": a.token_expires_at,
+                "installation_id": a.installation_id,
                 "created_at": a.created_at,
                 "updated_at": a.updated_at,
             })
