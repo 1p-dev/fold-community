@@ -598,21 +598,6 @@ pub async fn update_project_indexed(
     .ok_or_else(|| Error::NotFound(format!("Project not found: {}", project_id)))
 }
 
-/// List projects that need polling (remote providers with webhook not set up).
-pub async fn list_polling_projects(pool: &DbPool) -> Result<Vec<Project>> {
-    sqlx::query_as::<_, Project>(
-        r#"
-        SELECT * FROM projects
-        WHERE provider IN ('github', 'gitlab')
-          AND (webhook_id IS NULL OR webhook_id = '')
-        ORDER BY last_sync ASC NULLS FIRST
-        "#,
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(Error::Database)
-}
-
 /// Update project after sync.
 pub async fn update_project_sync(
     pool: &DbPool,

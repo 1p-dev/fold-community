@@ -36,9 +36,6 @@ const HEARTBEAT_INTERVAL_SECS: u64 = 30;
 /// How often to check for stale jobs (seconds)
 const STALE_CHECK_INTERVAL_SECS: u64 = 60;
 
-/// Default polling interval for repository sync (seconds) - 5 minutes
-const REPO_POLL_INTERVAL_SECS: u64 = 300;
-
 /// How often to check for provider availability and resume paused jobs (seconds)
 const PROVIDER_CHECK_INTERVAL_SECS: u64 = 30;
 
@@ -176,12 +173,6 @@ impl JobWorker {
         let recovery_worker = self.clone();
         tokio::spawn(async move {
             recovery_worker.run_stale_recovery_loop().await;
-        });
-
-        // Spawn repository polling loop (for repos without webhooks)
-        let polling_worker = self.clone();
-        tokio::spawn(async move {
-            polling_worker.run_repository_polling_loop().await;
         });
 
         // Spawn provider availability check loop
@@ -326,161 +317,6 @@ impl JobWorker {
 
             sleep(Duration::from_secs(PROVIDER_CHECK_INTERVAL_SECS)).await;
         }
-    }
-
-    /// Run repository polling loop to check for new commits.
-    ///
-    /// Checks all repositories with `notification_type = 'polling'` every 5 minutes
-    /// (or their custom interval) and creates sync jobs for any with new commits.
-    async fn run_repository_polling_loop(&self) {
-        // Wait a bit before starting to let the server fully initialize
-        sleep(Duration::from_secs(10)).await;
-
-        loop {
-            if !*self.inner.running.read().await {
-                break;
-            }
-
-            // Get all projects with polling enabled (remote providers without webhooks)
-            match db::list_polling_projects(&self.inner.db).await {
-                Ok(projects) => {
-                    for project in projects {
-                        // Check if we should poll this project based on its interval
-                        let interval_secs = project
-                            .sync_cursor
-                            .as_deref()
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(REPO_POLL_INTERVAL_SECS);
-
-                        let should_poll = project
-                            .last_sync
-                            .as_ref()
-                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                            .map(|last| {
-                                let elapsed = chrono::Utc::now().signed_duration_since(last);
-                                elapsed.num_seconds() as u64 >= interval_secs
-                            })
-                            .unwrap_or(true); // No last_sync means never polled
-
-                        if !should_poll {
-                            continue;
-                        }
-
-                        // Check for new commits
-                        debug!(
-                            project = %project.full_name(),
-                            "Polling project for new commits"
-                        );
-
-                        match self.poll_project(&project).await {
-                            Ok(new_commits) => {
-                                if new_commits > 0 {
-                                    info!(
-                                        project = %project.full_name(),
-                                        new_commits,
-                                        "Found new commits during polling"
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                warn!(
-                                    project = %project.full_name(),
-                                    error = %e,
-                                    "Error polling project"
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!(error = %e, "Error listing polling projects");
-                }
-            }
-
-            // Wait before next poll cycle
-            sleep(Duration::from_secs(REPO_POLL_INTERVAL_SECS)).await;
-        }
-    }
-
-    /// Poll a single project for new commits.
-    async fn poll_project(&self, project: &db::Project) -> Result<usize> {
-        // Get remote repo info
-        let owner = project.remote_owner.as_deref().ok_or_else(|| {
-            Error::Internal("Project has no remote_owner configured".into())
-        })?;
-        let repo = project.remote_repo.as_deref().ok_or_else(|| {
-            Error::Internal("Project has no remote_repo configured".into())
-        })?;
-        let branch = project.remote_branch.as_deref().unwrap_or("main");
-        let access_token = self.resolve_project_token(&project).await?;
-
-        // Fetch commits from GitHub since last sync
-        let commits = self
-            .inner
-            .github
-            .get_commits(
-                owner,
-                repo,
-                Some(branch),
-                project.last_commit_sha.as_deref(),
-                100,
-                &access_token,
-            )
-            .await
-            .map_err(|e| Error::Internal(format!("Failed to fetch commits: {}", e)))?;
-
-        let total_commit_count = commits.len();
-
-        // Update last_sync time regardless of whether we found commits
-        db::update_project_sync(&self.inner.db, &project.id, None, None).await?;
-
-        if total_commit_count == 0 {
-            return Ok(0);
-        }
-
-        // Always advance last_commit_sha to the newest commit (even if all are from bot)
-        if let Some(newest) = commits.first() {
-            db::update_project_sync(&self.inner.db, &project.id, Some(&newest.sha), None).await?;
-        }
-
-        // Filter out fold-meta-bot commits to prevent feedback loops
-        let user_commits: Vec<_> = commits
-            .iter()
-            .filter(|c| {
-                c.commit.author.name != "fold-meta-bot"
-                    && c.commit.author.email != "fold-meta-bot@noreply.fold.dev"
-            })
-            .collect();
-
-        if user_commits.is_empty() {
-            debug!(
-                project = %project.full_name(),
-                total = total_commit_count,
-                "All new commits are from fold-meta-bot, skipping sync"
-            );
-            return Ok(0);
-        }
-
-        // NOTE: No SyncMetadata job here. The poller only runs for remote
-        // projects (github/gitlab), and metadata sync would push .fold/ files
-        // back to the source repo -- which we never want for remote projects.
-
-        // Create a commit memory sync job so new commits get indexed as memories
-        let commit_job_id = crate::models::new_id();
-        let commit_payload = serde_json::json!({
-            "limit": user_commits.len(),
-            "since": project.last_commit_sha,
-        });
-
-        db::create_job(
-            &self.inner.db,
-            db::CreateJob::new(commit_job_id, db::JobType::SyncCommits)
-                .with_project(project.id.clone())
-                .with_payload(commit_payload),
-        )
-        .await?;
-
-        Ok(user_commits.len())
     }
 
     /// Atomically claim a job and process it.
