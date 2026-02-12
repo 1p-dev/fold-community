@@ -783,25 +783,24 @@ impl JobWorker {
             })
             .unwrap_or_default();
 
-        // Delete memories for removed files first
+        // Delete all memories (sentinel + chunks) for removed files
         let mut deleted = 0i32;
         for file_path in &removed {
-            let memory_id = IndexerService::path_hash(&project.slug, file_path);
             match self
                 .inner
                 .memory
-                .delete(&project.id, &project.slug, &memory_id)
+                .delete_by_file_path(&project.id, &project.slug, file_path)
                 .await
             {
-                Ok(()) => {
-                    deleted += 1;
-                    info!(job_id, file = %file_path, memory_id = %memory_id, "Deleted memory for removed file");
+                Ok(count) if count > 0 => {
+                    deleted += count as i32;
+                    info!(job_id, file = %file_path, memories = count, "Deleted memories for removed file");
                 }
-                Err(Error::NotFound(_)) => {
-                    debug!(job_id, file = %file_path, memory_id = %memory_id, "No memory found for removed file (may not have been indexed)");
+                Ok(_) => {
+                    debug!(job_id, file = %file_path, "No memories found for removed file (may not have been indexed)");
                 }
                 Err(e) => {
-                    warn!(job_id, file = %file_path, memory_id = %memory_id, error = %e, "Failed to delete memory for removed file");
+                    warn!(job_id, file = %file_path, error = %e, "Failed to delete memories for removed file");
                 }
             }
         }
