@@ -2,7 +2,7 @@
 
 **Holographic memory for development teams and AI agents.**
 
-Fold captures, organises, and retrieves project knowledge across your codebase. Any fragment reconstructs full context, like a hologram. Ask natural language questions and get code, decisions, and history back instantly.
+Fold captures, organises, and retrieves project knowledge across your codebase. Like a hologram, any fragment reconstructs full context: ask a natural language question and get code, decisions, and history back in seconds.
 
 > **Official UI:** [fold-ui](https://github.com/1p-dev/fold-community-ui) — React web interface for Fold (separate repository)
 
@@ -10,7 +10,7 @@ Fold captures, organises, and retrieves project knowledge across your codebase. 
 
 ## My use cases
 
-I use Fold to give my [OpenClaw](https://github.com/1p-dev/openclaw) assistant full memory of all my work and knowledge base. I pair it with Claude Code to increase the speed and accuracy with which my agent understands context. I moved from Augment a while back — Fold is what replaced it.
+I use Fold to give my [OpenClaw](https://github.com/1p-dev/openclaw) assistant full memory of all my work and knowledge base. I pair it with Claude Code to increase the speed and accuracy with which my agent understands context. I moved from Augment a while back; Fold is what replaced it.
 
 ---
 
@@ -19,7 +19,7 @@ I use Fold to give my [OpenClaw](https://github.com/1p-dev/openclaw) assistant f
 Claude Code Q:
 *"If I need to create a new LLM provider, what has to be done?"*
 
-Without Fold, this means manually reading through multiple crates, tracing call paths, and piecing together the full picture — easily 30+ minutes of exploration and thousands of tokens spent on file reads.
+Without Fold, this means manually reading through multiple crates, tracing call paths, and piecing together the full picture (easily 30+ minutes of exploration and thousands of tokens spent on file reads).
 
 With Fold, the agent calls `memory_search`, retrieves the indexed architecture in seconds, and produces a complete checklist with exact file paths and line numbers:
 
@@ -32,7 +32,7 @@ With Fold, the agent calls `memory_search`, retrieves the indexed architecture i
 <img src="docs/assets/ex1d.png" width="360" alt="Summary table of all files to change" />
 </p>
 
-Two semantic searches replaced what would have been dozens of file reads. The agent understood the full provider architecture — models enum, endpoint defaults, request builders, auth headers, response parsing, API validation, test endpoints, and bridge layers — without manually traversing the codebase.
+Two semantic searches replaced what would have been dozens of file reads. The agent understood the full provider architecture (models enum, endpoint defaults, request builders, auth headers, response parsing, API validation, test endpoints, and bridge layers) without manually traversing the codebase.
 
 ### How much did Fold actually help?
 
@@ -40,7 +40,7 @@ When asked directly, the agent breaks down exactly what Fold's indexed memories 
 
 <img src="docs/assets/ex2.png" width="400" alt="Claude explains how Fold memory contributed to its understanding" />
 
-Fold provided the *understanding* — what each piece does, why it was built that way, historical decisions. Direct file exploration provided the *structure* — what exists where. The two complemented each other, but Fold eliminated the expensive reverse-engineering step entirely.
+Fold provided the *understanding*: what each piece does, why it was built that way, historical decisions. Direct file exploration provided the *structure*: what exists where. The two complemented each other, but Fold eliminated the expensive reverse-engineering step entirely.
 
 ### The dashboard
 
@@ -50,7 +50,7 @@ Fold provided the *understanding* — what each piece does, why it was built tha
 
 ## The Problem
 
-Development knowledge is scattered: architecture decisions live in old PRs, the reasoning behind code sits in Slack threads, and half the system understanding leaves when team members do. AI agents work blind, reverse-engineering patterns instead of understanding them.
+Development knowledge is scattered: architecture decisions live in old PRs, the reasoning behind code sits in Slack threads, and half the system understanding leaves when team members do. AI agents fare no better, reverse-engineering patterns instead of understanding them.
 
 ---
 
@@ -64,6 +64,12 @@ Development knowledge is scattered: architecture decisions live in old PRs, the 
 | **Git integration** | Auto-index from GitHub/GitLab webhooks |
 | **MCP protocol** | Works with Claude Code, Cursor, Windsurf |
 | **ACT-R decay** | Recent and accessed memories surface first |
+| **Tree-sitter chunking** | Semantic code splitting across 25+ languages |
+| **Multi-provider LLM** | Gemini, Anthropic, OpenAI, OpenRouter, Ollama with priority fallback |
+| **Multi-provider embeddings** | Gemini, OpenAI, Ollama with automatic failover |
+| **Background jobs** | Async indexing, syncing, and commit processing |
+| **OAuth and RBAC** | GitHub, GitLab, OIDC auth with per-project access control |
+| **Real-time events** | SSE streaming for job progress and system activity |
 
 ---
 
@@ -71,7 +77,7 @@ Development knowledge is scattered: architecture decisions live in old PRs, the 
 
 ### Option A: Pre-built Image (Recommended)
 
-Pre-built images are available from GitHub Container Registry. This is the fastest way to get started — no Rust compilation required.
+Pre-built images are available from GitHub Container Registry. This is the fastest way to get started, with no Rust compilation required.
 
 ```bash
 docker pull ghcr.io/1p-dev/fold-community:latest
@@ -169,7 +175,9 @@ See [MCP Tools Reference](https://github.com/1p-dev/fold-community/wiki/MCP-Tool
 │    Qdrant       SQLite       fold/             │
 │   (vectors)   (metadata)  (git-native)         │
 │                                                 │
-│  LLM: Gemini (free) → OpenRouter → OpenAI     │
+│  LLM: Multi-provider with priority fallback     │
+│  (Gemini, Anthropic, OpenAI, OpenRouter,       │
+│   OpenAI-compatible, Ollama)                    │
 └─────────────────────────────────────────────────┘
 ```
 
@@ -199,9 +207,9 @@ Full documentation on the [GitHub Wiki](https://github.com/1p-dev/fold-community
 
 ## Why "Holographic"?
 
-In a photograph, tear off a corner and it's gone. In a hologram, any piece can reconstruct the whole image.
+Tear a corner off a photograph and it is gone. Tear a corner off a hologram and it still reconstructs the whole image.
 
-Fold applies this principle: search for a file path and get the commits that modified it, the decisions behind it, the sessions where it was discussed, and similar patterns elsewhere. Knowledge is distributed and interconnected, not siloed.
+Fold applies this principle: search for a file path and get the commits that modified it, the decisions behind it, the sessions where it was discussed, and similar patterns elsewhere. Knowledge is distributed and interconnected, not isolated in separate stores.
 
 ---
 
@@ -226,7 +234,7 @@ Fold applies this principle: search for a file path and get the commits that mod
 - **[React UI](https://github.com/1p-dev/fold-community-ui)** — Web interface (separate repo)
 - **[Qdrant](https://qdrant.tech/)** — Vector database for semantic search
 - **[SQLite](https://www.sqlite.org/)** — Metadata and relationships
-- **[Gemini](https://ai.google.dev/)** / **[OpenAI](https://openai.com/)** — Embeddings and LLM
+- **[Gemini](https://ai.google.dev/)** / **[OpenAI](https://openai.com/)** / **[Anthropic](https://www.anthropic.com/)** / **[OpenRouter](https://openrouter.ai/)** / **[Ollama](https://ollama.com/)** — Embeddings and LLM (multi-provider with fallback)
 
 ---
 
@@ -236,4 +244,4 @@ MIT
 
 ---
 
-**Questions or feedback?** [Open an issue](https://github.com/1p-dev/fold-community/issues)
+For questions or feedback, [open an issue](https://github.com/1p-dev/fold-community/issues).
