@@ -706,7 +706,8 @@ Return JSON:
         // Create memory object
         let now = Utc::now();
         let created_at = data.created_at.unwrap_or(now);
-        let updated_at = data.updated_at.unwrap_or(now);
+        // Fall back to created_at so newly indexed memories don't all get recency 100%
+        let updated_at = data.updated_at.unwrap_or(created_at);
 
         // Compute content hash for deduplication and change detection
         let content_hash = {
@@ -1743,7 +1744,7 @@ Return JSON:
                 tags = excluded.tags,
                 context = excluded.context,
                 metadata = excluded.metadata,
-                updated_at = datetime('now')
+                updated_at = excluded.updated_at
             "#,
         )
         .bind(&memory.id)
