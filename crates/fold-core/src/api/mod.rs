@@ -10,7 +10,6 @@ pub mod mcp;
 mod memories;
 mod projects;
 mod providers;
-// mod repositories; // Removed: repository info now lives on projects
 mod search;
 pub mod status;
 pub mod users;

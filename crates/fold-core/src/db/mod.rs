@@ -13,7 +13,6 @@ mod memories;
 mod pool;
 mod projects;
 mod providers;
-// mod repositories; // Removed: repository info now lives on projects
 mod sessions;
 mod users;
 
@@ -30,7 +29,6 @@ pub use links::*;
 pub use memories::*;
 pub use projects::*;
 pub use providers::*;
-// pub use repositories::*; // Removed: repository info now lives on projects
 pub use sessions::*;
 pub use users::*;
 

@@ -52,6 +52,12 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/:id/reindex", post(reindex_project))
         .route("/:id/sync", post(sync_project))
         .route("/:id/sync-commits", post(sync_commits))
+        .route(
+            "/:id/webhook",
+            get(get_webhook_status)
+                .post(register_webhook)
+                .delete(delete_webhook),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_project_write,
@@ -171,6 +177,9 @@ pub struct ProjectResponse {
     /// Author patterns to ignore during webhook processing
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ignored_commit_authors: Vec<String>,
+    /// Whether a webhook is registered on the remote provider
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webhook_registered: Option<bool>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -451,6 +460,7 @@ async fn list_projects(
                     .as_ref()
                     .and_then(|s| serde_json::from_str(s).ok())
                     .unwrap_or_default();
+                let webhook_registered = if p.is_remote() { Some(p.webhook_id.is_some()) } else { None };
                 ProjectResponse {
                     id: p.id.parse().unwrap_or_default(),
                     slug: p.slug,
@@ -463,6 +473,7 @@ async fn list_projects(
                     remote_branch: p.remote_branch,
                     memory_count: 0,
                     ignored_commit_authors: ignored_authors,
+                    webhook_registered,
                     created_at: p.created_at.parse().unwrap_or_else(|_| Utc::now()),
                     updated_at: p.updated_at.parse().unwrap_or_else(|_| Utc::now()),
                 }
@@ -514,6 +525,7 @@ async fn list_projects(
                 .as_ref()
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default();
+            let webhook_registered = if p.is_remote() { Some(p.webhook_id.is_some()) } else { None };
             ProjectResponse {
                 id: p.id.parse().unwrap_or_default(),
                 slug: p.slug,
@@ -526,6 +538,7 @@ async fn list_projects(
                 remote_branch: p.remote_branch,
                 memory_count: 0,
                 ignored_commit_authors: ignored_authors,
+                webhook_registered,
                 created_at: p.created_at.parse().unwrap_or_else(|_| Utc::now()),
                 updated_at: p.updated_at.parse().unwrap_or_else(|_| Utc::now()),
             }
@@ -712,6 +725,74 @@ async fn create_project(
         }
     }
 
+    // Register webhook for remote projects (non-blocking -- warn on failure, don't fail creation)
+    let mut webhook_registered_flag = false;
+    if project.is_remote() {
+        if let (Some(owner), Some(repo)) = (&project.remote_owner, &project.remote_repo) {
+            if let Some(ref token) = project.access_token {
+                let webhook_secret = nanoid::nanoid!(32);
+                let config = crate::config();
+                let provider_path = match project.provider.as_str() {
+                    "github" => "github",
+                    "gitlab" => "gitlab",
+                    _ => "",
+                };
+                let webhook_url = format!(
+                    "{}/webhooks/{}/{}",
+                    config.server.public_url.trim_end_matches('/'),
+                    provider_path,
+                    project.id
+                );
+
+                let result = match project.provider.as_str() {
+                    "github" => state
+                        .github
+                        .register_webhook(
+                            owner,
+                            repo,
+                            &webhook_url,
+                            &webhook_secret,
+                            vec!["push".to_string(), "pull_request".to_string()],
+                            token,
+                        )
+                        .await
+                        .map(|wh| wh.id.to_string()),
+                    "gitlab" => state
+                        .gitlab
+                        .register_webhook(owner, repo, &webhook_url, &webhook_secret, token)
+                        .await
+                        .map(|wh| wh.id.to_string()),
+                    _ => Err(crate::Error::Validation("Unknown provider".into())),
+                };
+
+                match result {
+                    Ok(wh_id) => {
+                        if let Err(e) = crate::db::set_webhook_info(
+                            &state.db,
+                            &project.id,
+                            Some(&wh_id),
+                            Some(&webhook_secret),
+                        )
+                        .await
+                        {
+                            warn!(error = %e, project_slug = %project.slug, "Failed to store webhook info");
+                        } else {
+                            webhook_registered_flag = true;
+                            info!(project_slug = %project.slug, webhook_id = %wh_id, "Registered webhook");
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            project_slug = %project.slug,
+                            error = %e,
+                            "Failed to register webhook -- can be retried via API"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // Notify services (e.g. FileWatcher) about the new project
     state.events.project_created(
         &project.id,
@@ -726,6 +807,8 @@ async fn create_project(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
 
+    let webhook_registered = if project.is_remote() { Some(webhook_registered_flag) } else { None };
+
     Ok(Json(ProjectResponse {
         id: project.id.parse().unwrap_or_default(),
         slug: project.slug,
@@ -738,6 +821,7 @@ async fn create_project(
         remote_branch: project.remote_branch,
         memory_count: 0,
         ignored_commit_authors: ignored_authors,
+        webhook_registered,
         created_at: project.created_at.parse().unwrap_or_else(|_| Utc::now()),
         updated_at: project.updated_at.parse().unwrap_or_else(|_| Utc::now()),
     }))
@@ -766,6 +850,8 @@ async fn get_project(
         .await
         .unwrap_or(0) as u32;
 
+    let webhook_registered = if project.is_remote() { Some(project.webhook_id.is_some()) } else { None };
+
     Ok(Json(ProjectResponse {
         id: project.id.parse().unwrap_or_default(),
         slug: project.slug,
@@ -778,6 +864,7 @@ async fn get_project(
         remote_branch: project.remote_branch,
         memory_count,
         ignored_commit_authors: ignored_authors,
+        webhook_registered,
         created_at: project.created_at.parse().unwrap_or_else(|_| Utc::now()),
         updated_at: project.updated_at.parse().unwrap_or_else(|_| Utc::now()),
     }))
@@ -858,6 +945,8 @@ async fn update_project(
         .await
         .unwrap_or(0) as u32;
 
+    let webhook_registered = if project.is_remote() { Some(project.webhook_id.is_some()) } else { None };
+
     Ok(Json(ProjectResponse {
         id: project.id.parse().unwrap_or_default(),
         slug: project.slug,
@@ -870,6 +959,7 @@ async fn update_project(
         remote_branch: project.remote_branch,
         memory_count,
         ignored_commit_authors: ignored_authors,
+        webhook_registered,
         created_at: project.created_at.parse().unwrap_or_else(|_| Utc::now()),
         updated_at: project.updated_at.parse().unwrap_or_else(|_| Utc::now()),
     }))
@@ -950,6 +1040,36 @@ async fn delete_project(
         &existing.name,
         &existing.provider,
     );
+
+    // Clean up webhook on the remote provider (best-effort)
+    if existing.is_remote() {
+        if let Some(ref webhook_id_str) = existing.webhook_id {
+            if let Ok(wh_id) = webhook_id_str.parse::<i64>() {
+                let token = resolve_project_access_token(&state, &existing).await.ok();
+                if let (Some(owner), Some(repo), Some(token)) =
+                    (&existing.remote_owner, &existing.remote_repo, token)
+                {
+                    let result = match existing.provider.as_str() {
+                        "github" => {
+                            state.github.delete_webhook(owner, repo, wh_id, &token).await
+                        }
+                        "gitlab" => {
+                            state.gitlab.delete_webhook(owner, repo, wh_id, &token).await
+                        }
+                        _ => Ok(()),
+                    };
+                    match result {
+                        Ok(()) => info!(project_id = %existing.id, "Deleted webhook from remote provider"),
+                        Err(e) => warn!(
+                            project_id = %existing.id,
+                            error = %e,
+                            "Failed to delete webhook from remote -- may need manual cleanup"
+                        ),
+                    }
+                }
+            }
+        }
+    }
 
     // 1. Cancel all pending/running jobs for this project
     let cancelled_jobs = crate::db::cancel_project_jobs(&state.db, &existing.id).await?;
@@ -2313,4 +2433,251 @@ async fn sync_commits(
             project.slug, limit
         ),
     }))
+}
+
+// ============================================================================
+// Webhook Management
+// ============================================================================
+
+/// Resolve a valid access token for a project.
+///
+/// Tries connected_account_id first (with token refresh), then falls back to
+/// the project's stored access_token.
+async fn resolve_project_access_token(
+    state: &AppState,
+    project: &crate::db::Project,
+) -> Result<String> {
+    if let Some(ref account_id) = project.connected_account_id {
+        if let Some(account) = crate::db::get_connected_account(&state.db, account_id).await? {
+            return crate::services::get_valid_token(&state.db, &account).await;
+        }
+    }
+    project
+        .access_token
+        .clone()
+        .ok_or_else(|| Error::Validation("No access token available for this project".into()))
+}
+
+/// Build the webhook callback URL for a project.
+fn build_webhook_url(project: &crate::db::Project) -> String {
+    let config = crate::config();
+    let provider_path = match project.provider.as_str() {
+        "github" => "github",
+        "gitlab" => "gitlab",
+        _ => "unknown",
+    };
+    format!(
+        "{}/webhooks/{}/{}",
+        config.server.public_url.trim_end_matches('/'),
+        provider_path,
+        project.id
+    )
+}
+
+/// Get webhook status for a project.
+///
+/// GET /projects/:id/webhook
+///
+/// Returns whether a webhook is registered and its configuration.
+#[axum::debug_handler]
+async fn get_webhook_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>> {
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
+
+    if !project.is_remote() {
+        return Err(Error::Validation(
+            "Webhooks are only available for remote (github/gitlab) projects".into(),
+        ));
+    }
+
+    let webhook_url = build_webhook_url(&project);
+    let registered = project.webhook_id.is_some();
+
+    // If we have a webhook_id, try to verify it still exists on the remote
+    if registered {
+        if let Ok(token) = resolve_project_access_token(&state, &project).await {
+            if let (Some(owner), Some(repo)) = (&project.remote_owner, &project.remote_repo) {
+                let webhooks = match project.provider.as_str() {
+                    "github" => state.github.list_webhooks(owner, repo, &token).await.ok(),
+                    _ => None,
+                };
+
+                if let Some(webhooks) = webhooks {
+                    let wh_id = project.webhook_id.as_deref().unwrap_or("");
+                    let found = webhooks.iter().any(|w| w.id.to_string() == wh_id);
+
+                    return Ok(Json(serde_json::json!({
+                        "registered": found,
+                        "webhook_id": project.webhook_id,
+                        "webhook_url": webhook_url,
+                        "verified": true,
+                        "events": if found {
+                            webhooks.iter()
+                                .find(|w| w.id.to_string() == wh_id)
+                                .map(|w| &w.events)
+                                .cloned()
+                        } else {
+                            None
+                        },
+                    })));
+                }
+            }
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "registered": registered,
+        "webhook_id": project.webhook_id,
+        "webhook_url": webhook_url,
+        "verified": false,
+    })))
+}
+
+/// Register a webhook for a project.
+///
+/// POST /projects/:id/webhook
+///
+/// Registers a new webhook on the remote provider. If a webhook already exists,
+/// it is deleted first and a new one is created.
+#[axum::debug_handler]
+async fn register_webhook(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>> {
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
+
+    if !project.is_remote() {
+        return Err(Error::Validation(
+            "Webhooks are only available for remote (github/gitlab) projects".into(),
+        ));
+    }
+
+    let (owner, repo) = match (&project.remote_owner, &project.remote_repo) {
+        (Some(o), Some(r)) => (o.clone(), r.clone()),
+        _ => {
+            return Err(Error::Validation(
+                "Project is missing remote_owner or remote_repo".into(),
+            ))
+        }
+    };
+
+    let token = resolve_project_access_token(&state, &project).await?;
+
+    // Delete existing webhook if present
+    if let Some(ref webhook_id_str) = project.webhook_id {
+        if let Ok(wh_id) = webhook_id_str.parse::<i64>() {
+            let _ = match project.provider.as_str() {
+                "github" => state.github.delete_webhook(&owner, &repo, wh_id, &token).await,
+                "gitlab" => state.gitlab.delete_webhook(&owner, &repo, wh_id, &token).await,
+                _ => Ok(()),
+            };
+        }
+    }
+
+    let webhook_secret = nanoid::nanoid!(32);
+    let webhook_url = build_webhook_url(&project);
+
+    let result = match project.provider.as_str() {
+        "github" => state
+            .github
+            .register_webhook(
+                &owner,
+                &repo,
+                &webhook_url,
+                &webhook_secret,
+                vec!["push".to_string(), "pull_request".to_string()],
+                &token,
+            )
+            .await
+            .map(|wh| wh.id.to_string()),
+        "gitlab" => state
+            .gitlab
+            .register_webhook(&owner, &repo, &webhook_url, &webhook_secret, &token)
+            .await
+            .map(|wh| wh.id.to_string()),
+        _ => return Err(Error::Validation("Unknown provider".into())),
+    };
+
+    match result {
+        Ok(wh_id) => {
+            crate::db::set_webhook_info(&state.db, &project.id, Some(&wh_id), Some(&webhook_secret))
+                .await?;
+
+            info!(
+                project_slug = %project.slug,
+                webhook_id = %wh_id,
+                "Registered webhook via API"
+            );
+
+            Ok(Json(serde_json::json!({
+                "registered": true,
+                "webhook_id": wh_id,
+                "webhook_url": webhook_url,
+            })))
+        }
+        Err(e) => Err(Error::Webhook(format!(
+            "Failed to register webhook: {}",
+            e
+        ))),
+    }
+}
+
+/// Delete a webhook for a project.
+///
+/// DELETE /projects/:id/webhook
+///
+/// Removes the webhook from the remote provider and clears the stored info.
+#[axum::debug_handler]
+async fn delete_webhook(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>> {
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
+
+    if !project.is_remote() {
+        return Err(Error::Validation(
+            "Webhooks are only available for remote (github/gitlab) projects".into(),
+        ));
+    }
+
+    let webhook_id_str = project
+        .webhook_id
+        .as_deref()
+        .ok_or_else(|| Error::Validation("No webhook registered for this project".into()))?;
+
+    let wh_id: i64 = webhook_id_str
+        .parse()
+        .map_err(|_| Error::Validation("Invalid webhook ID".into()))?;
+
+    let token = resolve_project_access_token(&state, &project).await?;
+
+    if let (Some(owner), Some(repo)) = (&project.remote_owner, &project.remote_repo) {
+        let result = match project.provider.as_str() {
+            "github" => state.github.delete_webhook(owner, repo, wh_id, &token).await,
+            "gitlab" => state.gitlab.delete_webhook(owner, repo, wh_id, &token).await,
+            _ => Ok(()),
+        };
+
+        if let Err(e) = result {
+            warn!(
+                project_id = %project.id,
+                error = %e,
+                "Failed to delete webhook from remote (clearing local record anyway)"
+            );
+        }
+    }
+
+    // Clear the webhook info from our DB regardless
+    crate::db::set_webhook_info(&state.db, &project.id, None, None).await?;
+
+    info!(
+        project_slug = %project.slug,
+        "Deleted webhook via API"
+    );
+
+    Ok(Json(serde_json::json!({
+        "deleted": true,
+    })))
 }

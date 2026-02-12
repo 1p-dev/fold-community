@@ -581,6 +581,26 @@ pub async fn get_webhook_secret(pool: &DbPool, project_id: &str) -> Result<Optio
     Ok(project.webhook_secret)
 }
 
+/// Set webhook registration info on a project.
+///
+/// Pass `None` for both fields to clear webhook info (e.g. after deletion).
+pub async fn set_webhook_info(
+    pool: &DbPool,
+    project_id: &str,
+    webhook_id: Option<&str>,
+    webhook_secret: Option<&str>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE projects SET webhook_id = ?, webhook_secret = ?, updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(webhook_id)
+    .bind(webhook_secret)
+    .bind(project_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Update project sync state after indexing.
 pub async fn update_project_indexed(
     pool: &DbPool,
