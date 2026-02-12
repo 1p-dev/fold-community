@@ -21,6 +21,8 @@ use uuid::Uuid;
 
 use crate::{AppState, Error, Result};
 
+use super::normalize_path;
+
 /// Build project routes.
 pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
@@ -567,11 +569,11 @@ async fn create_project(
         Some(provided) => {
             let p = std::path::Path::new(&provided);
             if p.is_absolute() {
-                provided
+                normalize_path(p.to_path_buf())
+                    .to_string_lossy()
+                    .to_string()
             } else {
-                std::env::current_dir()
-                    .unwrap_or_default()
-                    .join(p)
+                normalize_path(std::env::current_dir().unwrap_or_default().join(p))
                     .to_string_lossy()
                     .to_string()
             }
@@ -582,9 +584,9 @@ async fn create_project(
             let repo = request.remote_repo.as_deref().unwrap_or("unknown");
             let base = std::path::Path::new(&config.storage.repos_path);
             let abs_base = if base.is_absolute() {
-                base.to_path_buf()
+                normalize_path(base.to_path_buf())
             } else {
-                std::env::current_dir().unwrap_or_default().join(base)
+                normalize_path(std::env::current_dir().unwrap_or_default().join(base))
             };
             format!("{}/{}/{}-{}", abs_base.display(), request.slug, owner, repo)
         }
@@ -1090,10 +1092,11 @@ async fn get_project_status(
         let fold_dir = root.join("fold");
         let fold_dir_exists = fold_dir.exists();
 
-        // Estimate indexable files (quick count, not exhaustive)
+        // Estimate indexable files using the project's actual patterns
         let indexable_estimate = if root_exists {
-            // Count common source files in root (limited depth)
-            count_indexable_files(root_path, 3).unwrap_or(0)
+            let include = project.index_patterns_vec();
+            let exclude = project.ignore_patterns_vec();
+            count_indexable_files(root_path, &include, &exclude).unwrap_or(0)
         } else {
             0
         };
@@ -1253,34 +1256,65 @@ fn parse_datetime(s: &str) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
-/// Count indexable files in a directory (limited depth).
-fn count_indexable_files(root: &str, max_depth: usize) -> Option<u64> {
-    let extensions = ["rs", "ts", "tsx", "js", "jsx", "py", "go", "java", "cpp", "c", "h", "md"];
-    let mut count = 0u64;
-
-    fn visit_dir(path: &std::path::Path, extensions: &[&str], count: &mut u64, depth: usize, max_depth: usize) {
-        if depth > max_depth {
-            return;
+/// Count indexable files using the project's actual index/ignore patterns.
+///
+/// Mirrors the indexer's `find_files` logic so the estimate matches reality.
+fn count_indexable_files(
+    root: &str,
+    include_patterns: &[String],
+    exclude_patterns: &[String],
+) -> Option<u64> {
+    fn matches_glob(path: &str, patterns: &[String]) -> bool {
+        for pattern in patterns {
+            if glob::Pattern::new(pattern)
+                .map(|p| p.matches(path))
+                .unwrap_or(false)
+            {
+                return true;
+            }
         }
-        if let Ok(entries) = std::fs::read_dir(path) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    // Skip common non-source directories
-                    if !["node_modules", ".git", "target", "dist", "build", "__pycache__", "vendor"].contains(&name) {
-                        visit_dir(&path, extensions, count, depth + 1, max_depth);
-                    }
-                } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                    if extensions.contains(&ext) {
-                        *count += 1;
-                    }
-                }
+        false
+    }
+
+    fn visit_dir(
+        path: &std::path::Path,
+        root: &std::path::Path,
+        include: &[String],
+        exclude: &[String],
+        count: &mut u64,
+    ) {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let rel_path = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+
+            // Check exclusions first (same as indexer)
+            if matches_glob(&rel_path, exclude) {
+                continue;
+            }
+
+            // Skip .fold/ metadata directory (same as indexer)
+            if rel_path == ".fold" || rel_path.starts_with(".fold/") {
+                continue;
+            }
+
+            if path.is_dir() {
+                visit_dir(&path, root, include, exclude, count);
+            } else if path.is_file() && matches_glob(&rel_path, include) {
+                *count += 1;
             }
         }
     }
 
-    visit_dir(std::path::Path::new(root), &extensions, &mut count, 0, max_depth);
+    let mut count = 0u64;
+    let root_path = std::path::Path::new(root);
+    visit_dir(root_path, root_path, include_patterns, exclude_patterns, &mut count);
     Some(count)
 }
 
@@ -1576,6 +1610,238 @@ async fn remove_member(
     Ok(Json(serde_json::json!({
         "removed": true,
         "user_id": user_id,
+        "project_id": project.id
+    })))
+}
+
+// ============================================================================
+// Project Group Members Routes
+// ============================================================================
+
+/// Build project group members routes.
+pub fn group_members_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/:project_id/group-members",
+            get(list_group_members).post(add_group_member),
+        )
+        .route(
+            "/:project_id/group-members/:group_id",
+            get(get_group_member)
+                .put(update_group_member)
+                .patch(update_group_member)
+                .delete(remove_group_member),
+        )
+}
+
+// ============================================================================
+// Group Member Request/Response Types
+// ============================================================================
+
+/// Request to add a group to a project.
+#[derive(Debug, Deserialize)]
+pub struct AddGroupMemberRequest {
+    /// Group ID to add
+    pub group_id: String,
+    /// Role: "member" (read/write) or "viewer" (read-only)
+    #[serde(default = "default_role")]
+    pub role: String,
+}
+
+/// Group member response.
+#[derive(Debug, Serialize)]
+pub struct GroupMemberResponse {
+    pub group_id: String,
+    pub project_id: String,
+    pub role: String,
+    pub can_write: bool,
+    pub added_by: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// List group members response.
+#[derive(Debug, Serialize)]
+pub struct ListGroupMembersResponse {
+    pub group_members: Vec<GroupMemberResponse>,
+    pub total: u32,
+}
+
+// ============================================================================
+// Group Member Handlers
+// ============================================================================
+
+/// List all group members of a project.
+///
+/// GET /projects/:project_id/group-members
+#[axum::debug_handler]
+async fn list_group_members(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+) -> Result<Json<ListGroupMembersResponse>> {
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &project_id).await?;
+    let members =
+        crate::db::list_project_group_members_with_groups(&state.db, &project.id).await?;
+
+    let group_members: Vec<GroupMemberResponse> = members
+        .into_iter()
+        .map(|m| GroupMemberResponse {
+            group_id: m.group_id,
+            project_id: m.project_id,
+            role: m.role.clone(),
+            can_write: m.role == "member",
+            added_by: m.added_by,
+            created_at: m.created_at.parse().unwrap_or_else(|_| Utc::now()),
+            name: m.name,
+            description: m.description,
+        })
+        .collect();
+
+    let total = group_members.len() as u32;
+
+    Ok(Json(ListGroupMembersResponse {
+        group_members,
+        total,
+    }))
+}
+
+/// Add a group to a project.
+///
+/// POST /projects/:project_id/group-members
+#[axum::debug_handler]
+async fn add_group_member(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    axum::Extension(auth): axum::Extension<crate::middleware::AuthContext>,
+    Json(request): Json<AddGroupMemberRequest>,
+) -> Result<Json<GroupMemberResponse>> {
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &project_id).await?;
+
+    // Verify group exists
+    let group = crate::db::get_group(&state.db, &request.group_id).await?;
+
+    // Validate role
+    if request.role != "member" && request.role != "viewer" {
+        return Err(Error::Validation(
+            "Role must be 'member' or 'viewer'".into(),
+        ));
+    }
+
+    let added_by = Some(auth.user_id.as_str());
+
+    let member = crate::db::add_project_group_member(
+        &state.db,
+        &project.id,
+        &request.group_id,
+        &request.role,
+        added_by,
+    )
+    .await?;
+
+    Ok(Json(GroupMemberResponse {
+        group_id: member.group_id,
+        project_id: member.project_id,
+        role: member.role.clone(),
+        can_write: member.role == "member",
+        added_by: member.added_by,
+        created_at: member.created_at.parse().unwrap_or_else(|_| Utc::now()),
+        name: group.name,
+        description: group.description,
+    }))
+}
+
+/// Get a specific group member of a project.
+///
+/// GET /projects/:project_id/group-members/:group_id
+#[axum::debug_handler]
+async fn get_group_member(
+    State(state): State<AppState>,
+    Path((project_id, group_id)): Path<(String, String)>,
+) -> Result<Json<GroupMemberResponse>> {
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &project_id).await?;
+
+    let member = crate::db::get_project_group_member(&state.db, &project.id, &group_id)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("Group member not found: {}", group_id)))?;
+
+    let group = crate::db::get_group(&state.db, &group_id).await?;
+
+    Ok(Json(GroupMemberResponse {
+        group_id: member.group_id,
+        project_id: member.project_id,
+        role: member.role.clone(),
+        can_write: member.role == "member",
+        added_by: member.added_by,
+        created_at: member.created_at.parse().unwrap_or_else(|_| Utc::now()),
+        name: group.name,
+        description: group.description,
+    }))
+}
+
+/// Update a group member's role.
+///
+/// PUT/PATCH /projects/:project_id/group-members/:group_id
+#[axum::debug_handler]
+async fn update_group_member(
+    State(state): State<AppState>,
+    Path((project_id, group_id)): Path<(String, String)>,
+    Json(request): Json<UpdateMemberRequest>,
+) -> Result<Json<GroupMemberResponse>> {
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &project_id).await?;
+
+    if request.role != "member" && request.role != "viewer" {
+        return Err(Error::Validation(
+            "Role must be 'member' or 'viewer'".into(),
+        ));
+    }
+
+    let member = crate::db::update_project_group_member_role(
+        &state.db,
+        &project.id,
+        &group_id,
+        &request.role,
+    )
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("Group member not found: {}", group_id)))?;
+
+    let group = crate::db::get_group(&state.db, &group_id).await?;
+
+    Ok(Json(GroupMemberResponse {
+        group_id: member.group_id,
+        project_id: member.project_id,
+        role: member.role.clone(),
+        can_write: member.role == "member",
+        added_by: member.added_by,
+        created_at: member.created_at.parse().unwrap_or_else(|_| Utc::now()),
+        name: group.name,
+        description: group.description,
+    }))
+}
+
+/// Remove a group from a project.
+///
+/// DELETE /projects/:project_id/group-members/:group_id
+#[axum::debug_handler]
+async fn remove_group_member(
+    State(state): State<AppState>,
+    Path((project_id, group_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>> {
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &project_id).await?;
+
+    let removed =
+        crate::db::remove_project_group_member(&state.db, &project.id, &group_id).await?;
+
+    if !removed {
+        return Err(Error::NotFound(format!(
+            "Group member not found: {}",
+            group_id
+        )));
+    }
+
+    Ok(Json(serde_json::json!({
+        "removed": true,
+        "group_id": group_id,
         "project_id": project.id
     })))
 }

@@ -21,6 +21,24 @@ use axum::Router;
 use crate::middleware::{require_auth, require_token};
 use crate::AppState;
 
+/// Normalize a path by resolving `.` and `..` components without requiring the
+/// path to exist on disk (unlike `std::fs::canonicalize`). Works on both
+/// Windows and Linux.
+pub(crate) fn normalize_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {} // skip "."
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Build the complete API router.
 ///
 /// Route structure:
@@ -66,6 +84,8 @@ fn protected_routes(state: AppState) -> Router<AppState> {
         .merge(projects::routes(state.clone()))
         // Merge project members routes (use merge instead of nest for proper path param handling)
         .merge(projects::members_routes())
+        // Merge project group members routes
+        .merge(projects::group_members_routes())
         // Nested project resources
         .nest("/:project_id/memories", memories::routes(state.clone()))
         .nest("/:project_id/config", projects::config_routes())

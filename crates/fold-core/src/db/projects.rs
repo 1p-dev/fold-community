@@ -108,6 +108,10 @@ pub struct Project {
     pub metadata_repo_source_id: Option<String>,
     pub metadata_repo_path_prefix: Option<String>,
 
+    // Indexing patterns (JSON arrays of glob patterns)
+    pub index_patterns: Option<String>,
+    pub ignore_patterns: Option<String>,
+
     // Webhook loop prevention
     pub ignored_commit_authors: Option<String>,
 
@@ -150,6 +154,22 @@ impl Project {
             }
             _ => None,
         }
+    }
+
+    /// Parse index patterns from JSON string, falling back to defaults.
+    pub fn index_patterns_vec(&self) -> Vec<String> {
+        self.index_patterns
+            .as_ref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_else(default_index_patterns)
+    }
+
+    /// Parse ignore patterns from JSON string, falling back to defaults.
+    pub fn ignore_patterns_vec(&self) -> Vec<String> {
+        self.ignore_patterns
+            .as_ref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_else(default_ignore_patterns)
     }
 
     /// Check if metadata repo sync is enabled.
@@ -1021,6 +1041,39 @@ pub async fn list_project_group_members_with_groups(
     .fetch_all(pool)
     .await
     .map_err(Error::Database)
+}
+
+// ============================================================================
+// Default Patterns (used when project has no custom patterns)
+// ============================================================================
+
+fn default_index_patterns() -> Vec<String> {
+    vec![
+        "**/*.rs", "**/*.c", "**/*.h", "**/*.cpp", "**/*.cc", "**/*.cxx",
+        "**/*.hpp", "**/*.hxx", "**/*.zig",
+        "**/*.java", "**/*.kt", "**/*.kts", "**/*.scala",
+        "**/*.cs", "**/*.fs",
+        "**/*.py", "**/*.rb", "**/*.php", "**/*.lua", "**/*.ex", "**/*.exs", "**/*.sh",
+        "**/*.js", "**/*.mjs", "**/*.jsx", "**/*.ts", "**/*.mts", "**/*.tsx",
+        "**/*.html", "**/*.css", "**/*.scss", "**/*.vue", "**/*.svelte",
+        "**/*.swift", "**/*.m",
+        "**/*.go", "**/*.dart", "**/*.clj",
+        "**/*.json", "**/*.toml", "**/*.yaml", "**/*.yml",
+        "**/*.md", "**/*.mdx", "**/*.rst", "**/*.txt",
+        "**/*.xml", "**/*.sql", "**/*.graphql", "**/*.gql", "**/*.proto",
+        "**/*.dockerfile", "**/Dockerfile", "**/*.tf", "**/*.tfvars", "**/*.hcl",
+        "**/Makefile", "**/Cargo.toml", "**/package.json", "**/tsconfig.json",
+        "**/.env.example",
+    ].into_iter().map(String::from).collect()
+}
+
+fn default_ignore_patterns() -> Vec<String> {
+    vec![
+        "**/node_modules/**", "**/.git/**", "**/dist/**", "**/build/**",
+        "**/__pycache__/**", "**/bin/**", "**/obj/**", "**/target/**",
+        "**/vendor/**", "**/*.min.js", "**/*.min.css", "**/*.generated.*",
+        "**/*.g.cs", "**/*.designer.cs", ".fold/**",
+    ].into_iter().map(String::from).collect()
 }
 
 #[cfg(test)]

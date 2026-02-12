@@ -1044,9 +1044,9 @@ async fn execute_github_project_create(
         let config = crate::config();
         let base = std::path::Path::new(&config.storage.repos_path);
         let abs_base = if base.is_absolute() {
-            base.to_path_buf()
+            super::normalize_path(base.to_path_buf())
         } else {
-            std::env::current_dir().unwrap_or_default().join(base)
+            super::normalize_path(std::env::current_dir().unwrap_or_default().join(base))
         };
         format!("{}/{}/{}-{}", abs_base.display(), slug, owner, repo_name)
     });
