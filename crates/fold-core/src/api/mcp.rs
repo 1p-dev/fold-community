@@ -618,6 +618,34 @@ async fn handle_tools_list(
         }),
     });
 
+    // Repository browsing tools (available to all authenticated users)
+    tools.push(ToolDefinition {
+        name: "list_repos".into(),
+        description: "List repositories accessible via a connected account. Use list_connections first to get a connected_account_id.".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "connected_account_id": { "type": "string", "description": "ID of a connected account (from list_connections)" },
+                "search": { "type": "string", "description": "Optional search filter on repository name" }
+            },
+            "required": ["connected_account_id"]
+        }),
+    });
+
+    tools.push(ToolDefinition {
+        name: "list_branches".into(),
+        description: "List branches for a repository via a connected account. Use list_connections and list_repos first to get the required parameters.".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "connected_account_id": { "type": "string", "description": "ID of a connected account (from list_connections)" },
+                "owner": { "type": "string", "description": "Repository owner (user or organisation)" },
+                "repo": { "type": "string", "description": "Repository name" }
+            },
+            "required": ["connected_account_id", "owner", "repo"]
+        }),
+    });
+
     // Admin-only tools
     if is_admin {
         tools.push(ToolDefinition {
@@ -629,6 +657,7 @@ async fn handle_tools_list(
                     "repo_url": { "type": "string", "description": "GitHub repository URL (https://github.com/owner/repo)" },
                     "name": { "type": "string", "description": "Project name" },
                     "description": { "type": "string", "description": "Project description" },
+                    "branch": { "type": "string", "description": "Branch to index (defaults to repository default branch)" },
                     "connected_account_id": { "type": "string", "description": "ID of a connected GitHub account to use for authentication (from list_connections)" }
                 },
                 "required": ["repo_url", "name"]
@@ -742,6 +771,8 @@ async fn handle_tools_call(
         "project_list" => execute_project_list(state).await,
         "list_connections" => execute_list_connections(state, auth, call_params.arguments).await,
         "connect_account" => execute_connect_account(auth, call_params.arguments).await,
+        "list_repos" => execute_list_repos(state, auth, call_params.arguments).await,
+        "list_branches" => execute_list_branches(state, auth, call_params.arguments).await,
         "github_project_create" => execute_github_project_create(state, auth, call_params.arguments).await,
         "project_stats" => execute_project_stats(state, call_params.arguments).await,
         "memory_add" => execute_memory_add(state, call_params.arguments).await,
@@ -978,6 +1009,113 @@ async fn execute_connect_account(
     Ok(serde_json::to_string_pretty(&result)?)
 }
 
+async fn execute_list_repos(
+    state: &AppState,
+    auth: &crate::middleware::AuthContext,
+    args: Value,
+) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Params {
+        connected_account_id: String,
+        search: Option<String>,
+    }
+
+    let params: Params = serde_json::from_value(args)?;
+
+    let account = db::get_connected_account_for_user(
+        &state.db,
+        &params.connected_account_id,
+        &auth.user_id,
+    )
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("Connection {}", params.connected_account_id)))?;
+
+    let token = crate::services::get_valid_token(&state.db, &account).await?;
+
+    let repos = if account.provider == "github" && account.installation_id.is_some() {
+        state
+            .github
+            .list_installation_repos(account.installation_id.unwrap(), 100, 1, &token)
+            .await?
+    } else {
+        state.github.list_user_repos(100, 1, &token).await?
+    };
+
+    let filtered: Vec<_> = if let Some(ref search) = params.search {
+        let search_lower = search.to_lowercase();
+        repos
+            .into_iter()
+            .filter(|r| r.full_name.to_lowercase().contains(&search_lower))
+            .collect()
+    } else {
+        repos
+    };
+
+    let repos_json: Vec<serde_json::Value> = filtered
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "name": r.name,
+                "full_name": r.full_name,
+                "description": r.description,
+                "default_branch": r.default_branch,
+                "private": r.private,
+            })
+        })
+        .collect();
+
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "count": repos_json.len(),
+        "repos": repos_json,
+    }))?)
+}
+
+async fn execute_list_branches(
+    state: &AppState,
+    auth: &crate::middleware::AuthContext,
+    args: Value,
+) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Params {
+        connected_account_id: String,
+        owner: String,
+        repo: String,
+    }
+
+    let params: Params = serde_json::from_value(args)?;
+
+    let account = db::get_connected_account_for_user(
+        &state.db,
+        &params.connected_account_id,
+        &auth.user_id,
+    )
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("Connection {}", params.connected_account_id)))?;
+
+    let token = crate::services::get_valid_token(&state.db, &account).await?;
+
+    let branches = state
+        .github
+        .list_branches(&params.owner, &params.repo, 100, &token)
+        .await?;
+
+    let branches_json: Vec<serde_json::Value> = branches
+        .into_iter()
+        .map(|b| {
+            serde_json::json!({
+                "name": b.name,
+                "sha": b.commit.sha,
+                "protected": b.is_protected,
+            })
+        })
+        .collect();
+
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "count": branches_json.len(),
+        "branches": branches_json,
+    }))?)
+}
+
 async fn execute_github_project_create(
     state: &AppState,
     auth: &crate::middleware::AuthContext,
@@ -988,6 +1126,7 @@ async fn execute_github_project_create(
         repo_url: String,
         name: String,
         description: Option<String>,
+        branch: Option<String>,
         local_path: Option<String>,
         access_token: Option<String>,
         connected_account_id: Option<String>,
@@ -1073,7 +1212,7 @@ async fn execute_github_project_create(
             root_path: root_path.clone(),
             remote_owner: Some(owner.clone()),
             remote_repo: Some(repo_name.clone()),
-            remote_branch: Some("main".to_string()),
+            remote_branch: Some(params.branch.unwrap_or_else(|| "main".to_string())),
             access_token: resolved_token,
             connected_account_id: resolved_account_id,
         },

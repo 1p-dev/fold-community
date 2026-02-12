@@ -36,6 +36,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/:id/reindex", post(reindex_project))
         .route("/:id/sync", post(sync_project))
         .route("/:id/sync-commits", post(sync_commits))
+        .route("/:id/branches", get(list_project_branches))
         .layer(axum::middleware::from_fn_with_state(
             state,
             crate::middleware::require_auth,
@@ -124,6 +125,8 @@ pub struct UpdateProjectRequest {
     pub description: Option<String>,
     /// Author patterns to ignore during webhook processing (prevents loops)
     pub ignored_commit_authors: Option<Vec<String>>,
+    /// Remote branch to track (for github/gitlab providers)
+    pub remote_branch: Option<String>,
 }
 
 /// Project response.
@@ -774,14 +777,34 @@ async fn update_project(
         .map(|authors| serde_json::to_string(&authors).ok())
         .flatten();
 
+    // Check if branch is changing (triggers reindex)
+    let branch_changed = request.remote_branch.as_ref().is_some_and(|new_branch| {
+        existing.remote_branch.as_deref() != Some(new_branch.as_str())
+    });
+
     let input = crate::db::UpdateProject {
         slug: None, // Don't allow slug changes via this endpoint
         name: request.name,
         description: request.description,
         ignored_commit_authors: ignored_authors_json,
+        remote_branch: request.remote_branch,
     };
 
     let project = crate::db::update_project(&state.db, &existing.id, input).await?;
+
+    // Queue a reindex job when the branch changes
+    if branch_changed {
+        let job_id = crate::models::new_id();
+        if let Err(e) = crate::db::create_job(
+            &state.db,
+            crate::db::CreateJob::new(job_id, crate::db::JobType::IndexRepo)
+                .with_project(project.id.clone()),
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "Failed to queue reindex job after branch change");
+        }
+    }
 
     let ignored_authors = project
         .ignored_commit_authors
@@ -809,6 +832,54 @@ async fn update_project(
         created_at: project.created_at.parse().unwrap_or_else(|_| Utc::now()),
         updated_at: project.updated_at.parse().unwrap_or_else(|_| Utc::now()),
     }))
+}
+
+/// List branches for a remote project.
+///
+/// GET /projects/:id/branches
+///
+/// Returns the available branches for a remote project using its stored
+/// connected account credentials. Returns 400 for local projects or
+/// projects without a connected account.
+#[axum::debug_handler]
+async fn list_project_branches(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>> {
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
+
+    if project.provider == "local" {
+        return Err(Error::Validation("Branch listing is not available for local projects".into()));
+    }
+
+    let account_id = project.connected_account_id.as_deref()
+        .ok_or_else(|| Error::Validation("Project has no connected account".into()))?;
+    let owner = project.remote_owner.as_deref()
+        .ok_or_else(|| Error::Validation("Project has no remote owner".into()))?;
+    let repo = project.remote_repo.as_deref()
+        .ok_or_else(|| Error::Validation("Project has no remote repository".into()))?;
+
+    let account = crate::db::get_connected_account(&state.db, account_id)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("Connected account {}", account_id)))?;
+    let token = crate::services::get_valid_token(&state.db, &account).await?;
+
+    let branches = state.github.list_branches(owner, repo, 100, &token).await?;
+
+    let branches_json: Vec<serde_json::Value> = branches
+        .into_iter()
+        .map(|b| {
+            serde_json::json!({
+                "name": b.name,
+                "sha": b.commit.sha,
+                "protected": b.is_protected,
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "branches": branches_json,
+    })))
 }
 
 /// Delete a project.

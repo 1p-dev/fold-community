@@ -237,6 +237,8 @@ pub struct UpdateProject {
     pub description: Option<String>,
     /// JSON string of author patterns to ignore during webhook processing
     pub ignored_commit_authors: Option<String>,
+    /// Remote branch to track (for github/gitlab providers)
+    pub remote_branch: Option<String>,
 }
 
 /// Metadata repository configuration.
@@ -341,6 +343,10 @@ pub async fn update_project(pool: &DbPool, id: &str, input: UpdateProject) -> Re
     if let Some(ignored_authors) = input.ignored_commit_authors {
         updates.push("ignored_commit_authors = ?");
         bindings.push(ignored_authors);
+    }
+    if let Some(remote_branch) = input.remote_branch {
+        updates.push("remote_branch = ?");
+        bindings.push(remote_branch);
     }
 
     if updates.is_empty() {
