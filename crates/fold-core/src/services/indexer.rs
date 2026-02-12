@@ -858,27 +858,6 @@ impl IndexerService {
             ));
         }
 
-        // Step 5: Build metadata
-        let mut metadata = HashMap::new();
-        metadata.insert(
-            "content_hash".to_string(),
-            serde_json::Value::String(content_hash_value.to_string()),
-        );
-        metadata.insert(
-            "is_file_summary".to_string(),
-            serde_json::Value::Bool(true),
-        );
-        metadata.insert(
-            "chunk_count".to_string(),
-            serde_json::Value::Number(total_chunks.into()),
-        );
-        if let Some(ref date) = created_date {
-            metadata.insert(
-                "original_date".to_string(),
-                serde_json::Value::String(date.clone()),
-            );
-        }
-
         let resolved = Self::resolve_file_dates(
             file_path,
             root,
@@ -886,56 +865,80 @@ impl IndexerService {
         )
         .await;
 
-        let create = MemoryCreate {
-            id: Some(memory_id.to_string()),
-            memory_type: MemoryType::Codebase,
-            content: summary_content,
-            author: author.map(String::from),
-            title: Some(title),
-            keywords,
-            tags,
-            context: Some(format!("Source file: {} ({} chunks, {} bytes)", rel_path, total_chunks, content.len())),
-            file_path: Some(rel_path.to_string()),
-            language: if language.is_empty() {
-                None
-            } else {
-                Some(language.to_string())
-            },
-            source: Some(MemorySource::File),
-            metadata,
-            created_at: resolved.created_at,
-            updated_at: resolved.updated_at,
-            ..Default::default()
-        };
+        // Step 5-6: Only create a file-level sentinel memory when there are
+        // multiple chunks. For single-chunk files the chunk IS the file —
+        // a separate summary would be redundant.
+        if total_chunks > 1 {
+            let mut metadata = HashMap::new();
+            metadata.insert(
+                "content_hash".to_string(),
+                serde_json::Value::String(content_hash_value.to_string()),
+            );
+            metadata.insert(
+                "is_file_summary".to_string(),
+                serde_json::Value::Bool(true),
+            );
+            metadata.insert(
+                "chunk_count".to_string(),
+                serde_json::Value::Number(total_chunks.into()),
+            );
+            if let Some(ref date) = created_date {
+                metadata.insert(
+                    "original_date".to_string(),
+                    serde_json::Value::String(date.clone()),
+                );
+            }
 
-        // Step 6: Store memory
-        let memory = self
-            .memory_service
-            .add(&project.id, &project.slug, create, false)
-            .await?;
+            let create = MemoryCreate {
+                id: Some(memory_id.to_string()),
+                memory_type: MemoryType::Codebase,
+                content: summary_content,
+                author: author.map(String::from),
+                title: Some(title),
+                keywords,
+                tags,
+                context: Some(format!("Source file: {} ({} chunks, {} bytes)", rel_path, total_chunks, content.len())),
+                file_path: Some(rel_path.to_string()),
+                language: if language.is_empty() {
+                    None
+                } else {
+                    Some(language.to_string())
+                },
+                source: Some(MemorySource::File),
+                metadata,
+                created_at: resolved.created_at,
+                updated_at: resolved.updated_at,
+                ..Default::default()
+            };
 
-        info!(
-            memory_id = %memory.id,
-            file = %rel_path,
-            rss = %rss_label(),
-            "MEMORY_PROFILE: after file summary stored + embedded"
-        );
+            let memory = self
+                .memory_service
+                .add(&project.id, &project.slug, create, false)
+                .await?;
 
-        // Auto-link
-        if let Some(ref linker) = self.linker {
-            match linker
-                .auto_link(&project.id, &project.slug, &memory.id, 0.70)
-                .await
-            {
-                Ok(result) => {
-                    info!(
-                        memory_id = %memory.id,
-                        links_created = result.links_created,
-                        "Auto-link completed"
-                    );
-                }
-                Err(e) => {
-                    warn!(memory_id = %memory.id, error = %e, "Auto-linking failed");
+            info!(
+                memory_id = %memory.id,
+                file = %rel_path,
+                rss = %rss_label(),
+                "MEMORY_PROFILE: after file summary stored + embedded"
+            );
+
+            // Auto-link
+            if let Some(ref linker) = self.linker {
+                match linker
+                    .auto_link(&project.id, &project.slug, &memory.id, 0.70)
+                    .await
+                {
+                    Ok(result) => {
+                        info!(
+                            memory_id = %memory.id,
+                            links_created = result.links_created,
+                            "Auto-link completed"
+                        );
+                    }
+                    Err(e) => {
+                        warn!(memory_id = %memory.id, error = %e, "Auto-linking failed");
+                    }
                 }
             }
         }
@@ -1031,13 +1034,15 @@ impl IndexerService {
 
         let file_rss_end = process_memory_mb().unwrap_or(0.0);
         let file_rss_delta = file_rss_end - file_rss_start;
+        let has_sentinel = total_chunks > 1;
         info!(
             file = %rel_path,
-            summary_id = %memory.id,
+            sentinel = has_sentinel,
             chunk_count = total_chunks,
             rss = %rss_label(),
             rss_delta_mb = format!("{:+.1}", file_rss_delta),
-            "MEMORY_PROFILE: file complete (1 summary + {} chunks)",
+            "MEMORY_PROFILE: file complete ({} + {} chunks)",
+            if has_sentinel { "1 summary" } else { "no summary" },
             total_chunks
         );
 
