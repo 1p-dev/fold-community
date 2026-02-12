@@ -806,6 +806,15 @@ impl JobWorker {
             }
         }
 
+        // Build a models::Project for the indexer (same pattern as reindex_from_local)
+        let mut indexed_project = crate::models::Project::new(project.name.clone());
+        indexed_project.id = project.id.clone();
+        indexed_project.slug = project.slug.clone();
+        indexed_project.root_path = Some(local_path.to_string_lossy().to_string());
+        if project.is_remote() {
+            indexed_project.auto_commit_enabled = Some(false);
+        }
+
         let total = files.len();
         let mut indexed = 0i32;
         let mut failed = 0i32;
@@ -817,11 +826,14 @@ impl JobWorker {
                 return Err(Error::Internal("CANCELLED".to_string()));
             }
 
+            let full_path = local_path.join(file_path);
             match self
-                .index_file_from_local(&local_path, &project, file_path)
+                .inner
+                .indexer
+                .index_file(&full_path, &indexed_project, &local_path, Some("system"))
                 .await
             {
-                Ok(()) => {
+                Ok(_) => {
                     indexed += 1;
                     debug!(job_id, file = %file_path, "Indexed file");
                 }
@@ -868,111 +880,6 @@ impl JobWorker {
         )
         .await?;
 
-        Ok(())
-    }
-
-    /// Index a single file from local clone.
-    async fn index_file_from_local(
-        &self,
-        local_path: &std::path::Path,
-        project: &db::Project,
-        file_path: &str,
-    ) -> Result<()> {
-        use crate::services::IndexerService;
-        use sha2::{Digest, Sha256};
-
-        // Skip .fold/ metadata files to prevent feedback loops
-        if file_path.starts_with(".fold/") || file_path.starts_with(".fold\\") {
-            return Ok(());
-        }
-
-        // Skip non-code files
-        let lang = IndexerService::detect_language(file_path);
-        if lang.is_empty() {
-            return Ok(());
-        }
-
-        let full_path = local_path.join(file_path);
-
-        // Read file content from local clone
-        let content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
-            Error::Internal(format!("Failed to read {}: {}", full_path.display(), e))
-        })?;
-
-        // Skip empty files
-        if content.trim().is_empty() {
-            return Ok(());
-        }
-
-        // Skip large files (100KB)
-        if content.len() > 100_000 {
-            debug!(file = %file_path, size = content.len(), "Skipping large file");
-            return Ok(());
-        }
-
-        // Generate stable memory ID from path
-        let memory_id = IndexerService::path_hash(&project.slug, file_path);
-
-        // Check if memory already exists with the same content hash (skip unchanged files)
-        let content_hash = {
-            let mut hasher = Sha256::new();
-            hasher.update(content.as_bytes());
-            hex::encode(hasher.finalize())
-        };
-
-        if let Ok(Some(existing_hash)) = self
-            .inner
-            .memory
-            .get_content_hash(&project.id, &memory_id)
-            .await
-        {
-            if existing_hash == content_hash {
-                debug!(file = %file_path, "Skipping unchanged file (db hit)");
-                return Ok(());
-            }
-        }
-
-        // Create memory for the file
-        let title = file_path.split('/').last().unwrap_or(file_path).to_string();
-
-        let mut metadata = std::collections::HashMap::new();
-        metadata.insert(
-            "content_hash".to_string(),
-            serde_json::Value::String(content_hash.clone()),
-        );
-
-        self.inner
-            .memory
-            .add(
-                &project.id,
-                &project.slug,
-                crate::models::MemoryCreate {
-                    id: Some(memory_id),
-                    slug: None,
-                    memory_type: crate::models::MemoryType::Codebase,
-                    content,
-                    embedding_content: None,
-                    author: Some("system".to_string()),
-                    source: Some(crate::models::MemorySource::File),
-                    title: Some(title),
-                    keywords: vec![],
-                    tags: vec![lang.clone(), "code".to_string()],
-                    context: None,
-                    file_path: Some(file_path.to_string()),
-                    language: Some(lang),
-                    line_start: None,
-                    line_end: None,
-                    status: None,
-                    assignee: None,
-                    metadata,
-                    created_at: None,
-                    updated_at: None,
-                },
-                true, // auto_metadata
-            )
-            .await?;
-
-        debug!(file = %file_path, "Indexed file from local clone");
         Ok(())
     }
 

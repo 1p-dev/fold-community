@@ -83,7 +83,7 @@ fn rss_label() -> String {
 }
 
 use crate::error::{Error, Result};
-use crate::models::{Memory, MemoryCreate, MemorySource, MemoryType, Project};
+use crate::models::{MemoryCreate, MemorySource, MemoryType, Project};
 
 use super::{
     ChunkerService, FoldStorageService, LinkerService,
@@ -609,7 +609,7 @@ impl IndexerService {
     /// 1. Change detection - skip unchanged files
     /// 2. Memory ID - derive from first 16 chars of hash
     /// 3. Fold storage path - fold/a/b/hash.md
-    async fn index_file(
+    pub async fn index_file(
         &self,
         file_path: &Path,
         project: &Project,
@@ -1140,199 +1140,6 @@ impl IndexerService {
         );
 
         Ok(true)
-    }
-
-    /// Index a single file by path (for webhook-triggered updates).
-    ///
-    /// Uses path-based hash for memory ID (stable across content changes). Summary is stored in SQLite.
-    pub async fn index_single_file(
-        &self,
-        project: &Project,
-        file_path: &str,
-        content: &str,
-        author: Option<&str>,
-    ) -> Result<Memory> {
-        let language = Self::detect_language(file_path);
-
-        // Calculate content hash for change detection and metadata
-        let content_hash_value = Self::content_hash(content);
-
-        // Generate stable memory ID from path
-        let memory_id = Self::path_hash(&project.slug, file_path);
-
-        // Generate summary using LLM - fail if LLM is unavailable (no dumb fallbacks)
-        if !self.llm.is_available().await {
-            return Err(Error::Llm(
-                "LLM service is unavailable - cannot index without summarization".to_string(),
-            ));
-        }
-
-        let code_summary = self
-            .llm
-            .summarize_code(content, file_path, &language)
-            .await?;
-
-        let title = code_summary.title;
-        let summary_content = code_summary.summary;
-        let keywords = code_summary.keywords;
-        let tags = code_summary.tags;
-        let created_date = code_summary.created_date;
-
-        // Ensure we got a real summary, not empty
-        if summary_content.trim().is_empty() {
-            return Err(Error::Llm(
-                "LLM returned empty summary - cannot index without proper summarization"
-                    .to_string(),
-            ));
-        }
-
-        // Include hash and file stats in metadata
-        let mut metadata = HashMap::new();
-        metadata.insert(
-            "content_hash".to_string(),
-            serde_json::Value::String(content_hash_value.clone()),
-        );
-        metadata.insert(
-            "file_size".to_string(),
-            serde_json::Value::Number(content.len().into()),
-        );
-        metadata.insert(
-            "line_count".to_string(),
-            serde_json::Value::Number((content.lines().count()).into()),
-        );
-        if let Some(ref date) = created_date {
-            metadata.insert(
-                "original_date".to_string(),
-                serde_json::Value::String(date.clone()),
-            );
-        }
-
-        // Resolve creation date from LLM-extracted date
-        // (no filesystem access here — content is passed directly)
-        let resolved_date = created_date.as_deref().and_then(|d| {
-            NaiveDate::parse_from_str(d, "%Y-%m-%d")
-                .ok()
-                .and_then(|naive| naive.and_hms_opt(0, 0, 0))
-                .map(|dt| DateTime::from_naive_utc_and_offset(dt, Utc))
-        });
-
-        let create = MemoryCreate {
-            id: Some(memory_id),
-            memory_type: MemoryType::Codebase,
-            content: summary_content.clone(),
-            author: author.map(String::from),
-            title: Some(title),
-            keywords,
-            tags,
-            context: Some(format!("Source file: {}", file_path)),
-            file_path: Some(file_path.to_string()),
-            language: if language.is_empty() {
-                None
-            } else {
-                Some(language.clone())
-            },
-            source: Some(MemorySource::File),
-            metadata,
-            created_at: resolved_date,
-            ..Default::default()
-        };
-
-        // Add memory to database and vector store
-        let memory = self
-            .memory_service
-            .add(&project.id, &project.slug, create, false)
-            .await?;
-
-        // Auto-link to related memories for holographic context
-        if let Some(ref linker) = self.linker {
-            info!(memory_id = %memory.id, "Starting auto-link for memory");
-            match linker
-                .auto_link(&project.id, &project.slug, &memory.id, 0.70)
-                .await
-            {
-                Ok(result) => {
-                    info!(
-                        memory_id = %memory.id,
-                        links_created = result.links_created,
-                        suggestions = result.suggestions.len(),
-                        "Auto-link completed"
-                    );
-                }
-                Err(e) => {
-                    warn!(memory_id = %memory.id, error = %e, "Auto-linking failed");
-                }
-            }
-        } else {
-            debug!(memory_id = %memory.id, "No linker configured, skipping auto-link");
-        }
-
-        // Create chunk memories for fine-grained search
-        let code_chunks = self.chunker.chunk(content, &language);
-        if !code_chunks.is_empty() {
-            let chunk_count = code_chunks.len();
-            for (i, chunk) in code_chunks.iter().enumerate() {
-                let chunk_memory_id = Self::path_hash(&project.slug, &format!("{}#chunk-{}", file_path, i));
-                let chunk_title = chunk.node_name.clone()
-                    .unwrap_or_else(|| format!("Chunk {}", i + 1));
-
-                let mut chunk_metadata = HashMap::new();
-                chunk_metadata.insert(
-                    "content_hash".to_string(),
-                    serde_json::Value::String(content_hash_value.clone()),
-                );
-                chunk_metadata.insert(
-                    "chunk_index".to_string(),
-                    serde_json::Value::Number(i.into()),
-                );
-                chunk_metadata.insert(
-                    "node_type".to_string(),
-                    serde_json::Value::String(chunk.node_type.clone()),
-                );
-
-                let chunk_create = MemoryCreate {
-                    id: Some(chunk_memory_id),
-                    memory_type: MemoryType::Codebase,
-                    content: chunk.content.clone(),
-                    author: author.map(String::from),
-                    title: Some(chunk_title),
-                    keywords: Vec::new(),
-                    tags: Vec::new(),
-                    context: Some(format!("Chunk {} of {}: {}", i + 1, chunk_count, file_path)),
-                    file_path: Some(file_path.to_string()),
-                    language: if language.is_empty() {
-                        None
-                    } else {
-                        Some(language.clone())
-                    },
-                    source: Some(MemorySource::File),
-                    metadata: chunk_metadata,
-                    line_start: Some(chunk.start_line as i32),
-                    line_end: Some(chunk.end_line as i32),
-                    created_at: resolved_date,
-                    ..Default::default()
-                };
-
-                if let Err(e) = self
-                    .memory_service
-                    .add(&project.id, &project.slug, chunk_create, false)
-                    .await
-                {
-                    warn!(
-                        file = %file_path,
-                        chunk = i + 1,
-                        error = %e,
-                        "Failed to create chunk memory (non-fatal)"
-                    );
-                }
-            }
-            debug!(
-                memory_id = %memory.id,
-                chunks = chunk_count,
-                "Created chunk memories"
-            );
-        }
-
-        Ok(memory)
     }
 
     /// Search indexed codebase.
