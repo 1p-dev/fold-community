@@ -1134,6 +1134,21 @@ async fn execute_github_project_create(
 
     let params: Params = serde_json::from_value(args)?;
 
+    // Validate branch name if provided
+    if let Some(ref branch) = params.branch {
+        if branch.is_empty()
+            || branch.contains("..")
+            || branch.contains('\0')
+            || branch.starts_with('-')
+            || branch.starts_with('.')
+            || branch.ends_with('.')
+            || branch.ends_with(".lock")
+            || branch.contains(|c: char| c.is_ascii_control() || c == ' ' || c == '~' || c == '^' || c == ':')
+        {
+            return Err(Error::Validation(format!("Invalid branch name: {}", branch)));
+        }
+    }
+
     // Parse owner/repo from URL
     let url = params.repo_url.trim_end_matches('/').trim_end_matches(".git");
     let parts: Vec<&str> = url.split('/').collect();

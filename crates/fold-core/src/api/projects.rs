@@ -11,7 +11,8 @@
 
 use axum::{
     extract::{Path, Query, State},
-    routing::{get, post},
+    middleware,
+    routing::{get, post, put},
     Json, Router,
 };
 use chrono::{DateTime, Utc};
@@ -20,27 +21,44 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{AppState, Error, Result};
+use crate::middleware::{require_auth, require_project_read, require_project_write};
 
 use super::normalize_path;
 
 /// Build project routes.
 pub fn routes(state: AppState) -> Router<AppState> {
-    Router::new()
+    let auth_layer = middleware::from_fn_with_state(state.clone(), require_auth);
+
+    // Collection routes (no project-level auth, just require_auth)
+    let collection = Router::new()
         .route("/", get(list_projects).post(create_project))
-        .route(
-            "/:id",
-            get(get_project).put(update_project).delete(delete_project),
-        )
+        .layer(auth_layer.clone());
+
+    // Project-scoped read routes
+    let read_routes = Router::new()
+        .route("/:id", get(get_project))
         .route("/:id/stats", get(get_project_stats))
         .route("/:id/status", get(get_project_status))
+        .route("/:id/branches", get(list_project_branches))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_project_read,
+        ))
+        .layer(auth_layer.clone());
+
+    // Project-scoped write routes
+    let write_routes = Router::new()
+        .route("/:id", put(update_project).delete(delete_project))
         .route("/:id/reindex", post(reindex_project))
         .route("/:id/sync", post(sync_project))
         .route("/:id/sync-commits", post(sync_commits))
-        .route("/:id/branches", get(list_project_branches))
-        .layer(axum::middleware::from_fn_with_state(
-            state,
-            crate::middleware::require_auth,
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_project_write,
         ))
+        .layer(auth_layer);
+
+    collection.merge(read_routes).merge(write_routes)
 }
 
 // ============================================================================
@@ -770,6 +788,21 @@ async fn update_project(
 ) -> Result<Json<ProjectResponse>> {
     // First fetch the project to get its actual ID (in case user passed a slug)
     let existing = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
+
+    // Validate branch name if provided
+    if let Some(ref branch) = request.remote_branch {
+        if branch.is_empty()
+            || branch.contains("..")
+            || branch.contains('\0')
+            || branch.starts_with('-')
+            || branch.starts_with('.')
+            || branch.ends_with('.')
+            || branch.ends_with(".lock")
+            || branch.contains(|c: char| c.is_ascii_control() || c == ' ' || c == '~' || c == '^' || c == ':')
+        {
+            return Err(Error::Validation(format!("Invalid branch name: {}", branch)));
+        }
+    }
 
     // Serialize ignored_commit_authors if provided
     let ignored_authors_json = request
