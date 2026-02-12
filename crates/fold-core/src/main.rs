@@ -74,6 +74,14 @@ async fn main() -> Result<()> {
     let _job_worker_handle = job_worker.start().await;
     tracing::info!("Background job worker started");
 
+    // Start file watcher for local projects
+    let file_watcher = services::FileWatcher::new(
+        state.db.clone(),
+        state.events.clone(),
+    );
+    let _file_watcher_handle = file_watcher.start().await;
+    tracing::info!("File watcher started for local projects");
+
     // Start MCP session cleanup task
     api::mcp::start_session_cleanup();
     tracing::debug!("MCP session cleanup task started");

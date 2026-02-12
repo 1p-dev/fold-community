@@ -29,6 +29,7 @@ mod embeddings_bridge;
 mod event_broadcaster;
 pub mod events;
 pub mod file_source;
+mod file_watcher;
 pub mod fold_storage;
 mod git;
 mod git_local;
@@ -60,6 +61,7 @@ pub use fold_embeddings::{
     EmbeddingProviderConfig, Error as EmbeddingError, NoOpCallbacks, RuntimeEmbeddingProvider,
 };
 pub use file_source::{FileSourceProvider, ProviderRegistry};
+pub use file_watcher::FileWatcher;
 pub use fold_storage::{
     storage_error_to_error, storage_memory_to_memory, FoldStorageExt, FoldStorageService,
     MemoryData, MemoryFrontmatter, StorageMemory,

@@ -8,8 +8,8 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 
 use super::events::{
-    FoldEvent, HeartbeatEvent, IndexingEvent, IndexingProgressEvent, JobEvent, JobFailedEvent,
-    JobLogEvent, JobProgressEvent, ProviderEvent,
+    FileChangedEvent, FoldEvent, HeartbeatEvent, IndexingEvent, IndexingProgressEvent, JobEvent,
+    JobFailedEvent, JobLogEvent, JobProgressEvent, ProjectLifecycleEvent, ProviderEvent,
 };
 
 /// Channel capacity for event broadcasting.
@@ -254,6 +254,58 @@ impl EventBroadcaster {
             level: level.to_string(),
             message: message.to_string(),
             metadata,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        }));
+    }
+
+    /// Emit a file changed event for a local project.
+    pub fn file_changed(
+        &self,
+        project_id: &str,
+        project_name: &str,
+        files_created: Vec<String>,
+        files_modified: Vec<String>,
+        files_deleted: Vec<String>,
+    ) {
+        self.emit(FoldEvent::FileChanged(FileChangedEvent {
+            project_id: project_id.to_string(),
+            project_name: project_name.to_string(),
+            files_created,
+            files_modified,
+            files_deleted,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        }));
+    }
+
+    /// Emit a project created event.
+    pub fn project_created(
+        &self,
+        project_id: &str,
+        project_name: &str,
+        provider: &str,
+        root_path: Option<&str>,
+    ) {
+        self.emit(FoldEvent::ProjectCreated(ProjectLifecycleEvent {
+            project_id: project_id.to_string(),
+            project_name: project_name.to_string(),
+            provider: provider.to_string(),
+            root_path: root_path.map(String::from),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        }));
+    }
+
+    /// Emit a project deleted event.
+    pub fn project_deleted(
+        &self,
+        project_id: &str,
+        project_name: &str,
+        provider: &str,
+    ) {
+        self.emit(FoldEvent::ProjectDeleted(ProjectLifecycleEvent {
+            project_id: project_id.to_string(),
+            project_name: project_name.to_string(),
+            provider: provider.to_string(),
+            root_path: None,
             timestamp: chrono::Utc::now().to_rfc3339(),
         }));
     }

@@ -42,6 +42,15 @@ pub enum FoldEvent {
 
     /// Job log entry (admin-only)
     JobLog(JobLogEvent),
+
+    /// File changes detected in a local project (before indexing)
+    FileChanged(FileChangedEvent),
+
+    /// A new project was created
+    ProjectCreated(ProjectLifecycleEvent),
+
+    /// A project was deleted
+    ProjectDeleted(ProjectLifecycleEvent),
 }
 
 impl FoldEvent {
@@ -62,6 +71,9 @@ impl FoldEvent {
             FoldEvent::HealthStatusChanged(_) => "health:changed",
             FoldEvent::Heartbeat(_) => "heartbeat",
             FoldEvent::JobLog(_) => "job:log",
+            FoldEvent::FileChanged(_) => "file:changed",
+            FoldEvent::ProjectCreated(_) => "project:created",
+            FoldEvent::ProjectDeleted(_) => "project:deleted",
         }
     }
 
@@ -78,11 +90,14 @@ impl FoldEvent {
             FoldEvent::IndexingProgress(e) => Some(&e.project_id),
             FoldEvent::IndexingCompleted(e) => Some(&e.project_id),
             FoldEvent::JobLog(e) => e.project_id.as_deref(),
-            // Provider and health events are global
+            FoldEvent::FileChanged(e) => Some(&e.project_id),
+            // Provider, health, and lifecycle events are global
             FoldEvent::ProviderAvailable(_) => None,
             FoldEvent::ProviderUnavailable(_) => None,
             FoldEvent::HealthStatusChanged(_) => None,
             FoldEvent::Heartbeat(_) => None,
+            FoldEvent::ProjectCreated(_) => None,
+            FoldEvent::ProjectDeleted(_) => None,
         }
     }
 
@@ -94,6 +109,8 @@ impl FoldEvent {
                 | FoldEvent::ProviderUnavailable(_)
                 | FoldEvent::HealthStatusChanged(_)
                 | FoldEvent::Heartbeat(_)
+                | FoldEvent::ProjectCreated(_)
+                | FoldEvent::ProjectDeleted(_)
         )
     }
 
@@ -202,5 +219,26 @@ pub struct JobLogEvent {
     pub level: String,
     pub message: String,
     pub metadata: Option<serde_json::Value>,
+    pub timestamp: String,
+}
+
+/// File change detection event for real-time UI feedback.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileChangedEvent {
+    pub project_id: String,
+    pub project_name: String,
+    pub files_created: Vec<String>,
+    pub files_modified: Vec<String>,
+    pub files_deleted: Vec<String>,
+    pub timestamp: String,
+}
+
+/// Project lifecycle event for dynamic service management.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectLifecycleEvent {
+    pub project_id: String,
+    pub project_name: String,
+    pub provider: String,
+    pub root_path: Option<String>,
     pub timestamp: String,
 }

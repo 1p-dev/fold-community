@@ -712,6 +712,14 @@ async fn create_project(
         }
     }
 
+    // Notify services (e.g. FileWatcher) about the new project
+    state.events.project_created(
+        &project.id,
+        &project.name,
+        &project.provider,
+        Some(project.root_path.as_str()),
+    );
+
     let ignored_authors = project
         .ignored_commit_authors
         .as_ref()
@@ -935,6 +943,13 @@ async fn delete_project(
     let existing = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
 
     info!(project_id = %existing.id, slug = %existing.slug, "Deleting project and all associated data");
+
+    // Notify services (e.g. FileWatcher) before data is removed
+    state.events.project_deleted(
+        &existing.id,
+        &existing.name,
+        &existing.provider,
+    );
 
     // 1. Cancel all pending/running jobs for this project
     let cancelled_jobs = crate::db::cancel_project_jobs(&state.db, &existing.id).await?;

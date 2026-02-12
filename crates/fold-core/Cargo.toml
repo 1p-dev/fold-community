@@ -118,6 +118,9 @@ mime_guess = "2.0"
 tempfile = "3.9"
 dirs = "5.0"
 
+# File system watching
+notify = "7"
+
 [dev-dependencies]
 # Testing
 tokio-test = "0.4"
