@@ -156,6 +156,11 @@ pub struct StorageConfig {
 pub struct IndexingConfig {
     /// Maximum number of files to index in parallel (default: 4)
     pub concurrency_limit: usize,
+    /// Maximum number of indexing jobs (IndexRepo, ReindexRepo) to run
+    /// concurrently across all projects. Each project still runs at most
+    /// one indexing job at a time, but this controls how many projects
+    /// can index simultaneously. (default: 3)
+    pub max_concurrent_indexing: usize,
 }
 
 impl Config {
@@ -219,6 +224,9 @@ impl Config {
             },
             indexing: IndexingConfig {
                 concurrency_limit: env_or("INDEXING_CONCURRENCY", "4").parse().unwrap_or(4),
+                max_concurrent_indexing: env_or("JOB_MAX_CONCURRENT_INDEXING", "3")
+                    .parse()
+                    .unwrap_or(3),
             },
         }
     }

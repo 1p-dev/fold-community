@@ -150,7 +150,7 @@ Description=Session Watcher — converts JSONL transcripts to markdown for Fold
 
 [Service]
 Type=simple
-ExecStart=/path/to/skills/agent-fold/scripts/session-watcher.sh
+ExecStart=/path/to/skills/fold-memory/scripts/session-watcher.sh
 Restart=on-failure
 RestartSec=10
 

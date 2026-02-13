@@ -17,6 +17,7 @@ use tokio::sync::RwLock;
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
+use crate::config;
 use crate::db::{self, DbPool, JobType, LogLevel};
 use crate::error::{Error, Result};
 use crate::services::{
@@ -39,10 +40,9 @@ const STALE_CHECK_INTERVAL_SECS: u64 = 60;
 /// How often to check for provider availability and resume paused jobs (seconds)
 const PROVIDER_CHECK_INTERVAL_SECS: u64 = 30;
 
-/// Maximum indexing jobs to run concurrently across all projects.
-/// Indexing jobs (IndexRepo, ReindexRepo) are memory-intensive, so they are
-/// serialised to prevent OOM when multiple projects trigger indexing at once.
-const MAX_CONCURRENT_INDEXING_JOBS: usize = 1;
+/// Default maximum indexing jobs to run concurrently across all projects.
+/// Overridden by `JOB_MAX_CONCURRENT_INDEXING` env var via config.
+const DEFAULT_MAX_CONCURRENT_INDEXING_JOBS: usize = 3;
 
 /// Background job worker service.
 #[derive(Clone)]
@@ -64,6 +64,8 @@ struct JobWorkerInner {
     active_jobs: RwLock<usize>,
     /// Number of memory-heavy indexing jobs currently running
     active_indexing_jobs: AtomicUsize,
+    /// Maximum indexing jobs allowed concurrently (from config)
+    max_concurrent_indexing: usize,
     worker_id: String,
     /// Tracks whether providers are currently available
     providers_available: RwLock<bool>,
@@ -88,6 +90,8 @@ impl JobWorker {
         // Generate unique worker ID
         let worker_id = format!("worker-{}-{}", hostname(), nanoid::nanoid!(8));
 
+        let max_concurrent_indexing = config::config().indexing.max_concurrent_indexing;
+
         Self {
             inner: Arc::new(JobWorkerInner {
                 db,
@@ -102,6 +106,7 @@ impl JobWorker {
                 running: RwLock::new(false),
                 active_jobs: RwLock::new(0),
                 active_indexing_jobs: AtomicUsize::new(0),
+                max_concurrent_indexing,
                 worker_id,
                 providers_available: RwLock::new(true),
                 repos_path,
@@ -181,7 +186,11 @@ impl JobWorker {
             provider_worker.run_provider_check_loop().await;
         });
 
-        info!(worker_id = %self.inner.worker_id, "Job worker started");
+        info!(
+            worker_id = %self.inner.worker_id,
+            max_concurrent_indexing = self.inner.max_concurrent_indexing,
+            "Job worker started"
+        );
 
         JobWorkerHandle {
             worker: self.clone(),
@@ -321,13 +330,14 @@ impl JobWorker {
 
     /// Atomically claim a job and process it.
     ///
-    /// Serialises indexing jobs: when an indexing job is already running,
-    /// only lightweight (non-indexing) jobs will be claimed. This prevents
-    /// multiple projects from indexing simultaneously and exhausting memory.
+    /// Limits concurrent indexing jobs to `max_concurrent_indexing` (default 3,
+    /// configurable via `JOB_MAX_CONCURRENT_INDEXING`). When the indexing slots
+    /// are full, only lightweight (non-indexing) jobs will be claimed.
     async fn claim_and_process(&self) -> Result<bool> {
         // Check if we can accept another indexing job
         let indexing_active = self.inner.active_indexing_jobs.load(Ordering::Relaxed);
-        let job = if indexing_active >= MAX_CONCURRENT_INDEXING_JOBS {
+        let max_indexing = self.inner.max_concurrent_indexing;
+        let job = if indexing_active >= max_indexing {
             // Indexing slot full -- only claim lightweight jobs
             match db::claim_non_indexing_job(&self.inner.db, &self.inner.worker_id).await? {
                 Some(job) => job,
@@ -500,7 +510,7 @@ impl JobWorker {
     }
 
     /// Check if a job type is a memory-heavy indexing job.
-    /// These are serialised (max 1 at a time) to prevent OOM.
+    /// These are limited to `max_concurrent_indexing` at a time to prevent OOM.
     fn is_indexing_job(job_type: &str) -> bool {
         matches!(
             JobType::from_str(job_type),
