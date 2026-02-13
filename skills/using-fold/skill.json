@@ -1,6 +1,0 @@
-{
-  "name": "using-fold",
-  "version": "1.0.0",
-  "description": "Query and store project knowledge through Fold's API. Search memories, get AI-ready context, and manage projects.",
-  "triggers": ["fold search", "memory search", "project context", "codebase search", "semantic search"]
-}
