@@ -393,6 +393,8 @@ pub struct FilesystemStats {
     pub fold_dir_exists: bool,
     /// Number of files matching index patterns (estimate)
     pub indexable_files_estimate: u64,
+    /// Number of distinct files that have been indexed (from DB)
+    pub indexed_files_count: u64,
     /// Total size of fold/ directory in bytes
     pub fold_dir_size_bytes: u64,
 }
@@ -1351,6 +1353,11 @@ async fn get_project_status(
             0
         };
 
+        // Count distinct files already indexed in the DB
+        let indexed_files = crate::db::count_distinct_indexed_files(&state.db, &project.id)
+            .await
+            .unwrap_or(0) as u64;
+
         // Get fold/ directory size
         let fold_size = if fold_dir_exists {
             dir_size(&fold_dir).unwrap_or(0)
@@ -1362,6 +1369,7 @@ async fn get_project_status(
             root_exists,
             fold_dir_exists,
             indexable_files_estimate: indexable_estimate,
+            indexed_files_count: indexed_files,
             fold_dir_size_bytes: fold_size,
         })
     };

@@ -817,6 +817,17 @@ pub async fn count_project_memories_by_source(
     Ok(count)
 }
 
+/// Count distinct file paths indexed for a project.
+pub async fn count_distinct_indexed_files(pool: &DbPool, project_id: &str) -> Result<i64> {
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(DISTINCT file_path) FROM memories WHERE project_id = ? AND file_path IS NOT NULL",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}
+
 /// Get the most recently created memory for a project.
 pub async fn get_latest_project_memory(pool: &DbPool, project_id: &str) -> Result<Memory> {
     sqlx::query_as::<_, Memory>(
