@@ -157,7 +157,7 @@ Claude: memory_search("authentication patterns")
   → Writes code matching your actual patterns
 ```
 
-See [MCP Tools Reference](https://github.com/1p-dev/fold-community/wiki/MCP-Tools-Reference) for all available tools.
+See [MCP Tools Reference](https://github.com/1p-dev/fold-community/wiki/MCP-Tools-Reference) for all available tools, and [Claude Code Integration](https://github.com/1p-dev/fold-community/wiki/Claude-Code-Integration) for a global CLAUDE.md template that loads Fold context automatically at session start.
 
 ---
 
@@ -211,6 +211,7 @@ Full documentation on the [GitHub Wiki](https://github.com/1p-dev/fold-community
 | [Core Concepts](https://github.com/1p-dev/fold-community/wiki/Core-Concepts) | Memories, embeddings, knowledge graph |
 | [API Reference](https://github.com/1p-dev/fold-community/wiki/API-Reference) | REST API documentation |
 | [MCP Tools Reference](https://github.com/1p-dev/fold-community/wiki/MCP-Tools-Reference) | AI agent integration |
+| [Claude Code Integration](https://github.com/1p-dev/fold-community/wiki/Claude-Code-Integration) | Global CLAUDE.md template for automatic Fold context |
 | [OpenClaw Integration](https://github.com/1p-dev/fold-community/wiki/OpenClaw-Integration) | Persistent memory for OpenClaw agents |
 | [Deployment & Operations](https://github.com/1p-dev/fold-community/wiki/Deployment-Operations) | Production setup, scaling, monitoring |
 

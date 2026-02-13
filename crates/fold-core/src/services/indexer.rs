@@ -774,6 +774,44 @@ impl IndexerService {
         let mut code_chunks = self.chunker.chunk(content, language);
         if code_chunks.is_empty() {
             warn!(file = %rel_path, "File produced no chunks");
+
+            // Cache the hash so we don't re-process this file on every scan.
+            // 1. In-memory cache (survives within this server session)
+            {
+                let mut hashes = self.file_hashes.write().await;
+                let project_hashes = hashes
+                    .entry(project.slug.clone())
+                    .or_insert_with(HashMap::new);
+                project_hashes.insert(rel_path.to_string(), content_hash_value.to_string());
+            }
+            // 2. Lightweight DB record (survives server restarts).
+            //    skip_embedding=true so no Qdrant vector is created.
+            let mut skip_metadata = HashMap::new();
+            skip_metadata.insert(
+                "content_hash".to_string(),
+                serde_json::Value::String(content_hash_value.to_string()),
+            );
+            skip_metadata.insert(
+                "no_chunks".to_string(),
+                serde_json::Value::Bool(true),
+            );
+            let skip_create = MemoryCreate {
+                id: Some(memory_id.to_string()),
+                memory_type: MemoryType::Codebase,
+                content: "(no indexable content)".to_string(),
+                file_path: Some(rel_path.to_string()),
+                source: Some(MemorySource::File),
+                metadata: skip_metadata,
+                ..Default::default()
+            };
+            if let Err(e) = self
+                .memory_service
+                .add(&project.id, &project.slug, skip_create, true)
+                .await
+            {
+                warn!(file = %rel_path, error = %e, "Failed to persist skip marker for unchunkable file");
+            }
+
             return Ok(false);
         }
 
