@@ -50,8 +50,6 @@ pub mod types {
         DotProduct,
     }
 
-    
-
     /// Search result from vector store.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct VectorSearchResult {

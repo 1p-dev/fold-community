@@ -364,7 +364,10 @@ impl LinkerService {
                 "#,
             )
             .bind(project_id)
-            .bind(format!("%{}", source_path.split('/').next_back().unwrap_or("")))
+            .bind(format!(
+                "%{}",
+                source_path.split('/').next_back().unwrap_or("")
+            ))
             .fetch_optional(&self.db)
             .await?;
 

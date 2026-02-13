@@ -48,18 +48,15 @@ fn floor_char_boundary(s: &str, index: usize) -> usize {
 }
 
 /// Result of LLM content analysis.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ContentAnalysis {
     pub keywords: Vec<String>,
     pub context: String,
     pub tags: Vec<String>,
 }
 
-
 /// LLM decision about memory evolution.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct EvolutionDecision {
     should_evolve: bool,
     #[serde(default)]
@@ -73,7 +70,6 @@ struct EvolutionDecision {
     #[serde(default)]
     new_tags_neighbourhood: Vec<Vec<String>>,
 }
-
 
 /// Search result with optional neighbour flag.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -172,16 +172,15 @@ impl PermissionService {
         token_project_ids: &[String],
     ) -> Result<ProjectAccess> {
         // If token has project_ids, check if this project is in scope
-        if !token_project_ids.is_empty()
-            && !token_project_ids.contains(&project_id.to_string()) {
-                debug!(
-                    user_id = %user_id,
-                    project_id = %project_id,
-                    token_project_count = token_project_ids.len(),
-                    "Token project_ids restriction blocks access"
-                );
-                return Ok(ProjectAccess::NoAccess);
-            }
+        if !token_project_ids.is_empty() && !token_project_ids.contains(&project_id.to_string()) {
+            debug!(
+                user_id = %user_id,
+                project_id = %project_id,
+                token_project_count = token_project_ids.len(),
+                "Token project_ids restriction blocks access"
+            );
+            return Ok(ProjectAccess::NoAccess);
+        }
 
         // Then check membership-based access
         self.check_project_access(user_id, project_id).await

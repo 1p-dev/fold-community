@@ -770,11 +770,12 @@ async fn create_project(
 
     // For remote providers, require owner and repo
     if request.provider != "local"
-        && (request.remote_owner.is_none() || request.remote_repo.is_none()) {
-            return Err(Error::Validation(
-                "remote_owner and remote_repo are required for github/gitlab providers".into(),
-            ));
-        }
+        && (request.remote_owner.is_none() || request.remote_repo.is_none())
+    {
+        return Err(Error::Validation(
+            "remote_owner and remote_repo are required for github/gitlab providers".into(),
+        ));
+    }
 
     // For local provider, root_path is required
     if request.provider == "local" && request.root_path.is_none() {

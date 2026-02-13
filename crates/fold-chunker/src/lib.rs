@@ -12,7 +12,6 @@
 //! let chunks = service.chunk("fn hello() { }", "rust");
 //! ```
 
-
 use regex::Regex;
 use tracing::{debug, info, warn};
 

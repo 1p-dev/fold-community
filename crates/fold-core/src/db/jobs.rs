@@ -111,8 +111,7 @@ impl JobStatus {
 }
 
 /// Job priority levels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum JobPriority {
     Low = 0,
     #[default]
@@ -126,7 +125,6 @@ impl JobPriority {
         *self as i32
     }
 }
-
 
 /// Job record from the database.
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]

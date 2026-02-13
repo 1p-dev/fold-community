@@ -38,7 +38,6 @@ impl UserRole {
     }
 }
 
-
 /// A user of the memory system
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "sqlx", derive(FromRow))]
