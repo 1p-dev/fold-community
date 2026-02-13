@@ -667,7 +667,7 @@ async fn handle_tools_list(
     if is_admin {
         tools.push(ToolDefinition {
             name: "github_project_create".into(),
-            description: "Create a new project from a GitHub repository. If no access_token is provided, use list_connections first to find available GitHub accounts and pass the connected_account_id.".into(),
+            description: "Create a new project from a GitHub repository. IMPORTANT: Before creating, confirm the correct branch with the user -- repositories may use 'main', 'master', 'develop', or another default. If no access_token is provided, use list_connections first to find available GitHub accounts and pass the connected_account_id. Use list_branches to verify branch names.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
