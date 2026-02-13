@@ -1289,6 +1289,100 @@ Return JSON:
         Ok(count)
     }
 
+    /// Flush all memories whose file_path matches a regex pattern.
+    ///
+    /// Queries distinct file paths for the project, filters with the regex,
+    /// then deletes each matching path's memories from SQLite and Qdrant.
+    /// Cleans up orphaned memory_links afterwards.
+    ///
+    /// If `dry_run` is true, returns matched paths and estimated counts
+    /// without deleting anything.
+    ///
+    /// Returns (total_memories_deleted, matched_file_paths).
+    pub async fn flush_by_pattern(
+        &self,
+        project_id: &str,
+        project_slug: &str,
+        pattern: &str,
+        dry_run: bool,
+    ) -> Result<(usize, Vec<String>)> {
+        // Compile the regex
+        let re = regex::Regex::new(pattern).map_err(|e| {
+            Error::Validation(format!("Invalid regex pattern: {}", e))
+        })?;
+
+        // Get all distinct file paths for this project
+        let rows: Vec<(String,)> = sqlx::query_as(
+            r#"
+            SELECT DISTINCT file_path FROM memories
+            WHERE project_id = ? AND file_path IS NOT NULL
+            "#,
+        )
+        .bind(project_id)
+        .fetch_all(&self.db)
+        .await?;
+
+        // Filter paths matching the regex
+        let matched_paths: Vec<String> = rows
+            .into_iter()
+            .map(|(path,)| path)
+            .filter(|path| re.is_match(path))
+            .collect();
+
+        if matched_paths.is_empty() {
+            return Ok((0, vec![]));
+        }
+
+        if dry_run {
+            // Count memories that would be deleted without actually deleting
+            let mut total = 0usize;
+            for path in &matched_paths {
+                let (count,): (i64,) = sqlx::query_as(
+                    "SELECT COUNT(*) FROM memories WHERE project_id = ? AND file_path = ?",
+                )
+                .bind(project_id)
+                .bind(path)
+                .fetch_one(&self.db)
+                .await?;
+                total += count as usize;
+            }
+            return Ok((total, matched_paths));
+        }
+
+        // Delete memories for each matching path
+        let mut total_deleted = 0usize;
+        for path in &matched_paths {
+            let count = self
+                .delete_by_file_path(project_id, project_slug, path)
+                .await?;
+            total_deleted += count;
+        }
+
+        // Clean up orphaned memory_links (delete_by_file_path does not remove links)
+        if total_deleted > 0 {
+            sqlx::query(
+                r#"
+                DELETE FROM memory_links
+                WHERE project_id = ?
+                  AND (source_id NOT IN (SELECT id FROM memories)
+                    OR target_id NOT IN (SELECT id FROM memories))
+                "#,
+            )
+            .bind(project_id)
+            .execute(&self.db)
+            .await?;
+        }
+
+        info!(
+            pattern = %pattern,
+            files = matched_paths.len(),
+            memories = total_deleted,
+            "Flushed memories by file pattern"
+        );
+
+        Ok((total_deleted, matched_paths))
+    }
+
     // =========================================================================
     // Search Methods
     // =========================================================================

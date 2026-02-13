@@ -18,7 +18,7 @@ use axum::{
     middleware,
     response::Response,
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,9 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::db;
-use crate::middleware::{require_project_read, require_project_write, AuthContext};
+use crate::middleware::{
+    require_project_read, require_project_write, AuthContext, ProjectAccessContext,
+};
 use crate::models::{MemoryCreate, MemorySource, MemoryType, MemoryUpdate};
 use crate::{AppState, Error, Result};
 
@@ -41,12 +43,13 @@ pub fn routes(state: AppState) -> Router<AppState> {
             state.clone(),
             require_project_read,
         ))
-        // Write operations (create, update, delete)
+        // Write operations (create, update, delete, flush)
         .route("/", get(list_memories).post(create_memory))
         .route(
             "/:memory_id",
             get(get_memory).put(update_memory).delete(delete_memory),
         )
+        .route("/flush", post(flush_memories))
         .layer(middleware::from_fn_with_state(state, require_project_write))
 }
 
@@ -303,6 +306,29 @@ pub struct SimilarMemory {
     pub title: Option<String>,
     pub content_preview: String,
     pub score: f32,
+}
+
+/// Request to flush memories by file path pattern.
+#[derive(Debug, Deserialize)]
+pub struct FlushMemoriesRequest {
+    /// Regex pattern to match against file_path (e.g. `\.md$`).
+    pub pattern: String,
+    /// If true, return matched files and counts without deleting.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Response from flush operation.
+#[derive(Debug, Serialize)]
+pub struct FlushMemoriesResponse {
+    /// Total number of memories deleted (or that would be deleted in dry_run).
+    pub deleted_memories: usize,
+    /// File paths that matched the pattern.
+    pub matched_files: Vec<String>,
+    /// Number of files matched.
+    pub matched_file_count: usize,
+    /// Whether this was a dry run.
+    pub dry_run: bool,
 }
 
 // ============================================================================
@@ -1076,4 +1102,50 @@ async fn download_source_file(
         .map_err(|e| Error::Internal(format!("Failed to build response: {}", e)))?;
 
     Ok(response)
+}
+
+/// Flush memories matching a file path regex pattern.
+///
+/// POST /projects/:project_id/memories/flush
+///
+/// Admin-only. Deletes all memories whose file_path matches the given regex
+/// from SQLite, Qdrant, and memory_links. Supports dry_run to preview.
+#[axum::debug_handler]
+async fn flush_memories(
+    State(state): State<AppState>,
+    Path(path): Path<ProjectPath>,
+    Extension(ctx): Extension<ProjectAccessContext>,
+    Json(request): Json<FlushMemoriesRequest>,
+) -> Result<Json<FlushMemoriesResponse>> {
+    // Admin-only
+    if ctx.user_role != "admin" {
+        return Err(Error::Forbidden);
+    }
+
+    // Resolve project
+    let project = db::get_project_by_id_or_slug(&state.db, &path.project_id).await?;
+
+    // Validate pattern is not empty
+    if request.pattern.trim().is_empty() {
+        return Err(Error::Validation("Pattern cannot be empty".into()));
+    }
+
+    let (deleted_count, matched_paths) = state
+        .memory
+        .flush_by_pattern(
+            &project.id,
+            &project.slug,
+            &request.pattern,
+            request.dry_run,
+        )
+        .await?;
+
+    let matched_file_count = matched_paths.len();
+
+    Ok(Json(FlushMemoriesResponse {
+        deleted_memories: deleted_count,
+        matched_files: matched_paths,
+        matched_file_count,
+        dry_run: request.dry_run,
+    }))
 }

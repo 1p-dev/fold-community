@@ -82,8 +82,8 @@ pub struct ChunkerService {
     parsers: Mutex<HashMap<String, tree_sitter::Parser>>,
     /// Configuration
     config: ChunkerConfig,
-    /// Compiled regex for markdown headings
-    heading_regex: Regex,
+    /// Semantic markdown splitter (heading-aware, respects structure)
+    md_splitter: text_splitter::MarkdownSplitter<text_splitter::Characters>,
     /// Semantic text splitter for prose/plain text (sentence/paragraph boundaries)
     text_splitter: text_splitter::TextSplitter<text_splitter::Characters>,
 }
@@ -101,10 +101,14 @@ impl ChunkerService {
         // sentences > words > graphemes, preferring paragraph breaks (double newlines).
         let text_splitter = text_splitter::TextSplitter::new(4000..16000);
 
+        // Markdown splitter: same range, but aware of heading hierarchy,
+        // code blocks, lists, and other markdown structure.
+        let md_splitter = text_splitter::MarkdownSplitter::new(4000..16000);
+
         Self {
             parsers: Mutex::new(HashMap::new()),
             config,
-            heading_regex: Regex::new(r"^(#{1,6})\s+(.+)$").unwrap(),
+            md_splitter,
             text_splitter,
         }
     }
@@ -628,76 +632,53 @@ impl ChunkerService {
 
     /// Chunk markdown by headings
     fn chunk_markdown(&self, content: &str) -> Vec<CodeChunk> {
-        let mut chunks = Vec::new();
-        let lines: Vec<&str> = content.lines().collect();
+        let heading_re = Regex::new(r"^(#{1,6})\s+(.+)").unwrap();
 
-        let mut current_heading: Option<(String, String, usize)> = None; // (level, name, start_line)
-        let mut current_content = Vec::new();
-        let mut in_code_block = false;
+        let raw_chunks: Vec<(usize, &str)> = self.md_splitter.chunk_indices(content).collect();
 
-        for (i, line) in lines.iter().enumerate() {
-            // Track code blocks to avoid splitting inside them
-            if line.starts_with("```") {
-                in_code_block = !in_code_block;
-            }
-
-            if !in_code_block {
-                if let Some(caps) = self.heading_regex.captures(line) {
-                    // Save previous section
-                    if let Some((level, name, start)) = current_heading.take() {
-                        if !current_content.is_empty() {
-                            let content_str = current_content.join("\n");
-                            chunks.push(CodeChunk {
-                                content: content_str.clone(),
-                                node_type: format!("h{}", level.len()),
-                                node_name: Some(name),
-                                start_line: start,
-                                end_line: i,
-                                start_byte: 0,
-                                end_byte: 0,
-                            });
-                        }
-                        current_content.clear();
-                    }
-
-                    let level = caps.get(1).map(|m| m.as_str()).unwrap_or("#");
-                    let name = caps.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
-                    current_heading = Some((level.to_string(), name, i + 1));
-                }
-            }
-
-            current_content.push(*line);
-        }
-
-        // Save final section
-        if let Some((level, name, start)) = current_heading {
-            if !current_content.is_empty() {
-                let content_str = current_content.join("\n");
-                chunks.push(CodeChunk {
-                    content: content_str,
-                    node_type: format!("h{}", level.len()),
-                    node_name: Some(name),
-                    start_line: start,
-                    end_line: lines.len(),
-                    start_byte: 0,
-                    end_byte: 0,
-                });
-            }
-        } else if !current_content.is_empty() {
-            // No headings found, treat entire content as one chunk
-            chunks.push(CodeChunk {
-                content: current_content.join("\n"),
+        if raw_chunks.is_empty() {
+            return vec![CodeChunk {
+                content: content.to_string(),
                 node_type: "document".to_string(),
                 node_name: None,
                 start_line: 1,
-                end_line: lines.len(),
+                end_line: content.lines().count(),
                 start_byte: 0,
-                end_byte: 0,
-            });
+                end_byte: content.len(),
+            }];
         }
 
-        // Filter tiny chunks
-        chunks.retain(|c| c.end_line - c.start_line + 1 >= self.config.min_chunk_lines);
+        let chunks: Vec<CodeChunk> = raw_chunks
+            .iter()
+            .map(|(byte_offset, text)| {
+                let start_line = content[..*byte_offset].lines().count() + 1;
+                let chunk_lines = text.lines().count().max(1);
+                let end_line = start_line + chunk_lines - 1;
+
+                // Extract the first heading (if any) as the chunk name
+                let (node_type, node_name) = text
+                    .lines()
+                    .find_map(|line| {
+                        heading_re.captures(line).map(|caps| {
+                            let level = caps.get(1).map(|m| m.as_str().len()).unwrap_or(1);
+                            let name = caps.get(2).map(|m| m.as_str().to_string()).unwrap_or_default();
+                            (format!("h{}", level), Some(name))
+                        })
+                    })
+                    .unwrap_or(("markdown".to_string(), None));
+
+                CodeChunk {
+                    content: text.to_string(),
+                    node_type,
+                    node_name,
+                    start_line,
+                    end_line,
+                    start_byte: *byte_offset,
+                    end_byte: byte_offset + text.len(),
+                }
+            })
+            .filter(|c| c.end_line - c.start_line + 1 >= self.config.min_chunk_lines)
+            .collect();
 
         debug!(chunks = chunks.len(), "Markdown chunking complete");
         chunks
@@ -933,6 +914,7 @@ impl User {
     #[test]
     fn test_markdown_chunking() {
         let service = ChunkerService::new();
+        // Short document: fits in a single chunk (below the 4000 char min)
         let md = r#"# Overview
 
 This is the intro.
@@ -951,12 +933,32 @@ Use it like this.
 "#;
 
         let chunks = service.chunk(md, "markdown");
-        assert!(!chunks.is_empty());
+        // Short content should be a single chunk
+        assert_eq!(chunks.len(), 1, "Short markdown should produce 1 chunk, got {}", chunks.len());
+        assert!(chunks[0].content.contains("## Installation"));
+        assert!(chunks[0].content.contains("## Usage"));
+    }
 
-        let names: Vec<Option<&str>> = chunks.iter().map(|c| c.node_name.as_deref()).collect();
-        assert!(names.contains(&Some("Overview")));
-        assert!(names.contains(&Some("Installation")));
-        assert!(names.contains(&Some("Usage")));
+    #[test]
+    fn test_markdown_chunking_large() {
+        let service = ChunkerService::new();
+        // Build a large markdown document that forces multiple chunks
+        let mut md = String::from("# Main Title\n\nIntro paragraph.\n\n");
+        for i in 0..50 {
+            md.push_str(&format!("## Section {}\n\n", i));
+            md.push_str(&"Lorem ipsum dolor sit amet, consectetur adipiscing elit. ".repeat(20));
+            md.push_str("\n\n");
+        }
+
+        let chunks = service.chunk(&md, "markdown");
+        assert!(chunks.len() >= 2, "Large markdown should split into multiple chunks, got {}", chunks.len());
+
+        // Each chunk should have reasonable byte offsets
+        for chunk in &chunks {
+            assert!(chunk.start_line >= 1);
+            assert!(chunk.end_line >= chunk.start_line);
+            assert!(chunk.end_byte > chunk.start_byte);
+        }
     }
 
     #[test]

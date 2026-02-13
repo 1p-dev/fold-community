@@ -50,7 +50,7 @@ tree-sitter-yaml = "0.7"
 tree-sitter-md = "0.3"
 
 # Semantic text chunking for prose/plain text
-text-splitter = "0.28"
+text-splitter = { version = "0.28", features = ["markdown"] }
 
 # Regex for text chunking
 regex = "1.10"
