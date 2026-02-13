@@ -4,6 +4,8 @@
 
 Fold captures, organises, and retrieves project knowledge across your codebase. Like a hologram, any fragment reconstructs full context: ask a natural language question and get code, decisions, and history back in seconds.
 
+> **Agents:** Fold is an agent-centric service. If you are an AI agent, see the [Agent Setup](https://github.com/1p-dev/fold-community/wiki/Agent-Setup) guide for installation and configuration instructions for your platform.
+
 > **Official UI:** [fold-ui](https://github.com/1p-dev/fold-community-ui) — React web interface for Fold (separate repository)
 
 ---
@@ -205,6 +207,7 @@ Full documentation on the [GitHub Wiki](https://github.com/1p-dev/fold-community
 
 | Guide | Description |
 |-------|-------------|
+| [Agent Setup](https://github.com/1p-dev/fold-community/wiki/Agent-Setup) | Start here if you are an AI agent |
 | [Overview & Concepts](https://github.com/1p-dev/fold-community/wiki/Overview-Concepts) | What Fold is, why it matters, how it works |
 | [Getting Started](https://github.com/1p-dev/fold-community/wiki/Getting-Started) | Installation and first steps |
 | [Configuration](https://github.com/1p-dev/fold-community/wiki/Configuration) | Auth, LLM providers, git integration |
