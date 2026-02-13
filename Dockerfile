@@ -1,16 +1,41 @@
-# Build stage
-FROM rust:1.85-bookworm AS builder
+# Use cargo-chef for dependency caching
+# This splits the build into 3 stages:
+# 1. Plan the build (extract dependency info)
+# 2. Build dependencies (cached until Cargo.* changes)
+# 3. Build the application (only rebuilds when source changes)
 
+FROM rust:1.85-bookworm AS chef
+RUN cargo install cargo-chef
 WORKDIR /app
 
-# Copy manifests and all crates
+# ============================================================================
+# Stage 1: Analyze dependencies
+# ============================================================================
+FROM chef AS planner
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+RUN cargo chef prepare --recipe-path recipe.json
 
-# Build release binary
+# ============================================================================
+# Stage 2: Build dependencies (CACHED - only rebuilds when Cargo.* changes)
+# ============================================================================
+FROM chef AS builder
+COPY --from=planner /app/recipe.json recipe.json
+
+# Build dependencies - this layer is cached!
+RUN cargo chef cook --release --recipe-path recipe.json -p fold-core
+
+# ============================================================================
+# Stage 3: Build application (only rebuilds when source code changes)
+# ============================================================================
+# Copy source and build (dependencies already compiled)
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
 RUN cargo build --release -p fold-core
 
-# Runtime stage
+# ============================================================================
+# Runtime stage (minimal final image)
+# ============================================================================
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y \

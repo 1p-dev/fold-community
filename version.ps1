@@ -4,9 +4,10 @@
     Version management for Fold backend
 
 .EXAMPLE
-    .\version.ps1 0.2.0           # Update version only
-    .\version.ps1 0.2.0 -Build    # Update + build Docker
-    .\version.ps1 0.2.0 -All      # Update + build + tag + push
+    .\version.ps1 0.2.0                    # Update version only
+    .\version.ps1 0.2.0 -Build             # Update + build Docker (optimized)
+    .\version.ps1 0.2.0 -Build -Buildkit   # Update + build with BuildKit cache mounts (fastest)
+    .\version.ps1 0.2.0 -All               # Update + build + tag + push
 #>
 
 param(
@@ -38,7 +39,7 @@ Write-Host "  workspace.package.version = `"$Version`""
 
 # Build
 if ($Build -or $All) {
-    Write-Host "`nBuilding Docker image..." -ForegroundColor Yellow
+    Write-Host "`nBuilding Docker image (with cargo-chef caching)..." -ForegroundColor Yellow
     docker buildx build --platform linux/amd64 `
         -t "ghcr.io/1p-dev/fold-community:$Version" `
         -t "ghcr.io/1p-dev/fold-community:latest" `

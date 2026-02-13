@@ -1,0 +1,42 @@
+# Build artifacts
+target/
+**/target/
+*.pdb
+
+# Data and runtime
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Git
+.git/
+.gitignore
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Scripts
+*.ps1
+start-server.ps1
+stop-server.ps1
+version.ps1
+
+# Logs
+*.log
+logs/
+
+# Environment
+.env
+.env.*
+
+# Documentation
+*.md
+docs/
+
+# Tests that don't need to be in the image
+tests/
+benches/
