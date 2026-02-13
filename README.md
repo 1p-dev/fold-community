@@ -191,6 +191,14 @@ For detailed backend documentation, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ---
 
+## Connect OpenClaw
+
+Give your [OpenClaw](https://github.com/1p-dev/openclaw) agent persistent semantic memory with Fold. The integration guide walks through creating a memory project, choosing between a lightweight API layer or a full three-layer memory system, and getting your agent set up end to end.
+
+See the [OpenClaw Integration](https://github.com/1p-dev/fold-community/wiki/OpenClaw-Integration) guide on the wiki.
+
+---
+
 ## Documentation
 
 Full documentation on the [GitHub Wiki](https://github.com/1p-dev/fold-community/wiki):
@@ -203,6 +211,7 @@ Full documentation on the [GitHub Wiki](https://github.com/1p-dev/fold-community
 | [Core Concepts](https://github.com/1p-dev/fold-community/wiki/Core-Concepts) | Memories, embeddings, knowledge graph |
 | [API Reference](https://github.com/1p-dev/fold-community/wiki/API-Reference) | REST API documentation |
 | [MCP Tools Reference](https://github.com/1p-dev/fold-community/wiki/MCP-Tools-Reference) | AI agent integration |
+| [OpenClaw Integration](https://github.com/1p-dev/fold-community/wiki/OpenClaw-Integration) | Persistent memory for OpenClaw agents |
 | [Deployment & Operations](https://github.com/1p-dev/fold-community/wiki/Deployment-Operations) | Production setup, scaling, monitoring |
 
 ---
