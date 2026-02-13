@@ -10,7 +10,7 @@ Fold captures, organises, and retrieves project knowledge across your codebase. 
 
 ## My use cases
 
-I use Fold to give my [OpenClaw](https://github.com/1p-dev/openclaw) assistant full memory of all my work and knowledge base. I pair it with Claude Code to increase the speed and accuracy with which my agent understands context. I moved from Augment a while back; Fold is what replaced it.
+I use Fold to give my [OpenClaw](https://openclaw.ai) assistant full memory of all my work and knowledge base. I pair it with Claude Code to increase the speed and accuracy with which my agent understands context. I moved from Augment a while back; Fold is what replaced it.
 
 **Note:** It's quite expensive to run LLMs on API pricing, much cheaper on a subscription (ClaudeCode etc). You can use projects such as [Cli Proxy Api](https://github.com/router-for-me/CLIProxyAPI) and our OpenAi (v1) compatible LLM provider to do that.
 
@@ -193,7 +193,7 @@ For detailed backend documentation, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Connect OpenClaw
 
-Give your [OpenClaw](https://github.com/1p-dev/openclaw) agent persistent semantic memory with Fold. The integration guide walks through creating a memory project, choosing between a lightweight API layer or a full three-layer memory system, and getting your agent set up end to end.
+Give your [OpenClaw](https://openclaw.ai) agent persistent semantic memory with Fold. The integration guide walks through creating a memory project, choosing between a lightweight API layer or a full three-layer memory system, and getting your agent set up end to end.
 
 See the [OpenClaw Integration](https://github.com/1p-dev/fold-community/wiki/OpenClaw-Integration) guide on the wiki.
 

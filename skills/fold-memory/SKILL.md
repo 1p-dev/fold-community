@@ -5,7 +5,7 @@ description: Persistent memory system for AI agents using Fold semantic search a
 
 # Agent Memory with Fold
 
-Persistent memory for AI agents with filesystem access. Designed primarily for [OpenClaw](https://openclaw.org) agents, but works with any agent that can read and write files. Fold provides semantic search over markdown files -- write files, Fold indexes them automatically.
+Persistent memory for AI agents with filesystem access. Designed primarily for [OpenClaw](https://openclaw.ai) agents, but works with any agent that can read and write files. Fold provides semantic search over markdown files -- write files, Fold indexes them automatically.
 
 ## Requirements
 
