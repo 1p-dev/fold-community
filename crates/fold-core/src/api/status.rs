@@ -187,7 +187,15 @@ pub struct JobInfo {
     pub id: Uuid,
     pub job_type: String,
     pub status: JobStatus,
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
     pub progress: Option<u32>,
+    pub processed_items: Option<i32>,
+    pub total_items: Option<i32>,
+    pub failed_items: Option<i32>,
+    pub priority: Option<i32>,
+    pub retry_count: Option<i32>,
+    pub max_retries: Option<i32>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
@@ -209,9 +217,14 @@ pub enum JobStatus {
 }
 
 /// Query parameters for listing jobs.
+///
+/// The `status` field supports:
+/// - A single status: "pending", "running", "completed", "failed", "retry", "cancelled", "paused"
+/// - The virtual status "active" which maps to pending + running + retry + paused
+/// - Omitted: returns all jobs
 #[derive(Debug, Deserialize, Default)]
 pub struct ListJobsQuery {
-    pub status: Option<JobStatus>,
+    pub status: Option<String>,
     pub job_type: Option<String>,
     #[serde(default)]
     pub offset: u32,
@@ -230,6 +243,7 @@ pub struct ListJobsResponse {
     pub total: u32,
     pub offset: u32,
     pub limit: u32,
+    pub counts: crate::db::JobStatusCounts,
 }
 
 // ============================================================================
@@ -372,6 +386,32 @@ async fn system_status(State(state): State<AppState>) -> Result<Json<SystemStatu
     }))
 }
 
+/// Parse the status query parameter into a list of db statuses.
+fn parse_status_filter(status: &Option<String>) -> Vec<crate::db::JobStatus> {
+    match status.as_deref() {
+        None => vec![], // all jobs
+        Some("active") => vec![
+            crate::db::JobStatus::Pending,
+            crate::db::JobStatus::Running,
+            crate::db::JobStatus::Retry,
+            crate::db::JobStatus::Paused,
+        ],
+        Some(s) => {
+            let parsed = match s {
+                "pending" => Some(crate::db::JobStatus::Pending),
+                "running" => Some(crate::db::JobStatus::Running),
+                "completed" => Some(crate::db::JobStatus::Completed),
+                "failed" => Some(crate::db::JobStatus::Failed),
+                "retry" => Some(crate::db::JobStatus::Retry),
+                "cancelled" => Some(crate::db::JobStatus::Cancelled),
+                "paused" => Some(crate::db::JobStatus::Paused),
+                _ => None,
+            };
+            parsed.into_iter().collect()
+        }
+    }
+}
+
 /// List background jobs.
 ///
 /// GET /status/jobs
@@ -383,16 +423,8 @@ async fn list_jobs(
     let limit = query.limit.min(100) as i64;
     let offset = query.offset as i64;
 
-    // Convert query status to db status
-    let db_status = query.status.map(|s| match s {
-        JobStatus::Pending => crate::db::JobStatus::Pending,
-        JobStatus::Running => crate::db::JobStatus::Running,
-        JobStatus::Completed => crate::db::JobStatus::Completed,
-        JobStatus::Failed => crate::db::JobStatus::Failed,
-        JobStatus::Retry => crate::db::JobStatus::Retry,
-        JobStatus::Cancelled => crate::db::JobStatus::Cancelled,
-        JobStatus::Paused => crate::db::JobStatus::Paused,
-    });
+    // Parse status filter (supports "active" virtual status)
+    let db_statuses = parse_status_filter(&query.status);
 
     // Convert query job_type to db job_type
     let db_job_type = query
@@ -400,56 +432,83 @@ async fn list_jobs(
         .as_ref()
         .and_then(|t| crate::db::JobType::from_str(t));
 
-    // Fetch jobs from database
-    let jobs = crate::db::list_jobs(&state.db, db_status, db_job_type, limit, offset).await?;
+    // Fetch jobs and counts in parallel
+    let jobs_fut = crate::db::list_jobs(&state.db, &db_statuses, db_job_type, limit, offset);
+    let total_fut = crate::db::count_jobs(&state.db, &db_statuses, db_job_type);
+    let counts_fut = crate::db::get_job_status_counts(&state.db);
+
+    let (jobs, total, counts) = tokio::try_join!(jobs_fut, total_fut, counts_fut)?;
+
+    // Collect unique project_ids and look up project names
+    let project_ids: Vec<&str> = jobs
+        .iter()
+        .filter_map(|j| j.project_id.as_deref())
+        .collect::<std::collections::HashSet<&str>>()
+        .into_iter()
+        .collect();
+
+    let mut project_names: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for pid in &project_ids {
+        if let Ok(project) = crate::db::get_project(&state.db, pid).await {
+            project_names.insert(pid.to_string(), project.name);
+        }
+    }
 
     // Convert to API response format
     let job_infos: Vec<JobInfo> = jobs
         .into_iter()
-        .map(|j| JobInfo {
-            id: Uuid::parse_str(&j.id).unwrap_or_else(|_| Uuid::new_v4()),
-            job_type: j.job_type,
-            status: match j.status.as_str() {
-                "pending" => JobStatus::Pending,
-                "running" => JobStatus::Running,
-                "completed" => JobStatus::Completed,
-                "failed" => JobStatus::Failed,
-                "retry" => JobStatus::Retry,
-                "cancelled" => JobStatus::Cancelled,
-                "paused" => JobStatus::Paused,
-                _ => JobStatus::Pending,
-            },
-            progress: j.total_items.map(|total| {
-                if total == 0 {
-                    100
-                } else {
-                    ((j.processed_items as f64 / total as f64) * 100.0) as u32
-                }
-            }),
-            created_at: parse_datetime(&j.created_at),
-            started_at: j.started_at.map(|s| parse_datetime(&s)),
-            completed_at: j.completed_at.map(|s| parse_datetime(&s)),
-            error: j.error,
-            metadata: j
-                .payload
-                .and_then(|p| serde_json::from_str(&p).ok())
-                .unwrap_or(serde_json::json!({})),
+        .map(|j| {
+            let project_name = j
+                .project_id
+                .as_ref()
+                .and_then(|pid| project_names.get(pid).cloned());
+            JobInfo {
+                id: Uuid::parse_str(&j.id).unwrap_or_else(|_| Uuid::new_v4()),
+                job_type: j.job_type,
+                status: match j.status.as_str() {
+                    "pending" => JobStatus::Pending,
+                    "running" => JobStatus::Running,
+                    "completed" => JobStatus::Completed,
+                    "failed" => JobStatus::Failed,
+                    "retry" => JobStatus::Retry,
+                    "cancelled" => JobStatus::Cancelled,
+                    "paused" => JobStatus::Paused,
+                    _ => JobStatus::Pending,
+                },
+                project_id: j.project_id,
+                project_name,
+                processed_items: Some(j.processed_items),
+                total_items: j.total_items,
+                failed_items: Some(j.failed_items),
+                priority: j.priority,
+                retry_count: j.retry_count,
+                max_retries: j.max_retries,
+                progress: j.total_items.map(|total| {
+                    if total == 0 {
+                        100
+                    } else {
+                        ((j.processed_items as f64 / total as f64) * 100.0) as u32
+                    }
+                }),
+                created_at: parse_datetime(&j.created_at),
+                started_at: j.started_at.map(|s| parse_datetime(&s)),
+                completed_at: j.completed_at.map(|s| parse_datetime(&s)),
+                error: j.error,
+                metadata: j
+                    .payload
+                    .and_then(|p| serde_json::from_str(&p).ok())
+                    .unwrap_or(serde_json::json!({})),
+            }
         })
         .collect();
 
-    // Get total count for pagination
-    let total = crate::db::count_jobs_by_status(
-        &state.db,
-        db_status.unwrap_or(crate::db::JobStatus::Pending),
-    )
-    .await
-    .unwrap_or(job_infos.len() as i64) as u32;
-
     Ok(Json(ListJobsResponse {
         jobs: job_infos,
-        total,
+        total: total as u32,
         offset: query.offset,
         limit: limit as u32,
+        counts,
     }))
 }
 
@@ -464,6 +523,15 @@ async fn get_job(
     let job_id = path.job_id.to_string();
     let job = crate::db::get_job(&state.db, &job_id).await?;
 
+    let project_name = if let Some(ref pid) = job.project_id {
+        crate::db::get_project(&state.db, pid)
+            .await
+            .ok()
+            .map(|p| p.name)
+    } else {
+        None
+    };
+
     Ok(Json(JobInfo {
         id: path.job_id,
         job_type: job.job_type,
@@ -477,6 +545,14 @@ async fn get_job(
             "paused" => JobStatus::Paused,
             _ => JobStatus::Pending,
         },
+        project_id: job.project_id,
+        project_name,
+        processed_items: Some(job.processed_items),
+        total_items: job.total_items,
+        failed_items: Some(job.failed_items),
+        priority: job.priority,
+        retry_count: job.retry_count,
+        max_retries: job.max_retries,
         progress: job.total_items.map(|total| {
             if total == 0 {
                 100
@@ -591,10 +667,27 @@ async fn cancel_job(
     let job_id = path.job_id.to_string();
     let job = crate::db::cancel_job(&state.db, &job_id).await?;
 
+    let project_name = if let Some(ref pid) = job.project_id {
+        crate::db::get_project(&state.db, pid)
+            .await
+            .ok()
+            .map(|p| p.name)
+    } else {
+        None
+    };
+
     Ok(Json(JobInfo {
         id: path.job_id,
         job_type: job.job_type,
         status: JobStatus::Cancelled,
+        project_id: job.project_id,
+        project_name,
+        processed_items: Some(job.processed_items),
+        total_items: job.total_items,
+        failed_items: Some(job.failed_items),
+        priority: job.priority,
+        retry_count: job.retry_count,
+        max_retries: job.max_retries,
         progress: job.total_items.map(|total| {
             if total == 0 { 100 } else { ((job.processed_items as f64 / total as f64) * 100.0) as u32 }
         }),

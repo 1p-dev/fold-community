@@ -1036,7 +1036,7 @@ pub async fn delete_job(pool: &DbPool, id: &str) -> Result<()> {
 /// List jobs with optional filters.
 pub async fn list_jobs(
     pool: &DbPool,
-    status: Option<JobStatus>,
+    statuses: &[JobStatus],
     job_type: Option<JobType>,
     limit: i64,
     offset: i64,
@@ -1044,13 +1044,16 @@ pub async fn list_jobs(
     let mut conditions = Vec::new();
     let mut bindings: Vec<String> = Vec::new();
 
-    if let Some(s) = status {
-        conditions.push("status = ?");
-        bindings.push(s.as_str().to_string());
+    if !statuses.is_empty() {
+        let placeholders: Vec<&str> = statuses.iter().map(|_| "?").collect();
+        conditions.push(format!("status IN ({})", placeholders.join(", ")));
+        for s in statuses {
+            bindings.push(s.as_str().to_string());
+        }
     }
 
     if let Some(t) = job_type {
-        conditions.push("type = ?");
+        conditions.push("type = ?".to_string());
         bindings.push(t.as_str().to_string());
     }
 
@@ -1291,6 +1294,98 @@ pub async fn count_jobs_by_status(pool: &DbPool, status: JobStatus) -> Result<i6
         .fetch_one(pool)
         .await?;
     Ok(count)
+}
+
+/// Count jobs with the same filter logic as list_jobs (for correct pagination totals).
+pub async fn count_jobs(
+    pool: &DbPool,
+    statuses: &[JobStatus],
+    job_type: Option<JobType>,
+) -> Result<i64> {
+    let mut conditions = Vec::new();
+    let mut bindings: Vec<String> = Vec::new();
+
+    if !statuses.is_empty() {
+        let placeholders: Vec<&str> = statuses.iter().map(|_| "?").collect();
+        conditions.push(format!("status IN ({})", placeholders.join(", ")));
+        for s in statuses {
+            bindings.push(s.as_str().to_string());
+        }
+    }
+
+    if let Some(t) = job_type {
+        conditions.push("type = ?".to_string());
+        bindings.push(t.as_str().to_string());
+    }
+
+    let where_clause = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", conditions.join(" AND "))
+    };
+
+    let query = format!("SELECT COUNT(*) FROM jobs {}", where_clause);
+
+    let mut q = sqlx::query_as::<_, (i64,)>(&query);
+    for binding in &bindings {
+        q = q.bind(binding);
+    }
+
+    let (count,) = q.fetch_one(pool).await?;
+    Ok(count)
+}
+
+/// Counts of jobs grouped by status, returned in a single query.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobStatusCounts {
+    pub total: i64,
+    pub pending: i64,
+    pub running: i64,
+    pub completed: i64,
+    pub failed: i64,
+    pub cancelled: i64,
+    pub paused: i64,
+    pub retry: i64,
+}
+
+/// Get all job status counts in a single query.
+pub async fn get_job_status_counts(pool: &DbPool) -> Result<JobStatusCounts> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        r#"
+        SELECT status, COUNT(*) as cnt
+        FROM jobs
+        GROUP BY status
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut counts = JobStatusCounts {
+        total: 0,
+        pending: 0,
+        running: 0,
+        completed: 0,
+        failed: 0,
+        cancelled: 0,
+        paused: 0,
+        retry: 0,
+    };
+
+    for (status, cnt) in &rows {
+        counts.total += cnt;
+        match status.as_str() {
+            "pending" => counts.pending = *cnt,
+            "running" => counts.running = *cnt,
+            "completed" => counts.completed = *cnt,
+            "failed" => counts.failed = *cnt,
+            "cancelled" => counts.cancelled = *cnt,
+            "paused" => counts.paused = *cnt,
+            "retry" => counts.retry = *cnt,
+            _ => {}
+        }
+    }
+
+    Ok(counts)
 }
 
 /// Project-level job statistics.
