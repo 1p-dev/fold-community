@@ -5,6 +5,7 @@
 
 mod auth;
 mod events;
+pub mod files;
 pub mod groups;
 pub mod mcp;
 mod memories;
@@ -87,6 +88,7 @@ fn protected_routes(state: AppState) -> Router<AppState> {
         .merge(projects::group_members_routes())
         // Nested project resources
         .nest("/:project_id/memories", memories::routes(state.clone()))
+        .nest("/:project_id/files", files::routes(state.clone()))
         .nest("/:project_id/config", projects::config_routes())
         // Search and context endpoints
         .merge(search::routes(state.clone()))

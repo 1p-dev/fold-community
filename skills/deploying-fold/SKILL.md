@@ -731,3 +731,113 @@ curl -X POST http://localhost:6333/collections/fold_memories/snapshots
 - [ ] No conflicting static Traefik configs in dynamic directory
 - [ ] Local paths mounted if using local provider
 - [ ] API token created and tested
+- [ ] AI agent configured with Fold MCP (see below)
+
+# Configuring AI Agents
+
+After deploying Fold and indexing a project, configure your AI coding agent (Claude Code, Cursor, etc.) to use it.
+
+## MCP Server Setup
+
+Add Fold as an MCP server in your agent's configuration. The MCP server connects your agent to Fold's semantic search.
+
+**Claude Code** (`~/.claude/settings.json` or project `.mcp.json`):
+```json
+{
+  "mcpServers": {
+    "pepper": {
+      "command": "npx",
+      "args": ["-y", "@anthropic/pepper-mcp", "--base-url", "https://fold.example.com"]
+    }
+  }
+}
+```
+
+Replace `https://fold.example.com` with your Fold instance URL.
+
+## Agent Instructions Template
+
+Add these sections to the project's agent instructions file (`CLAUDE.md`, `.cursorrules`, or equivalent). Replace `my-project-slug` with the actual project slug from Fold.
+
+### Remember (Persist Progress to Fold)
+
+For git-indexed projects, do NOT call `memory_add`, `memory_update`, or `memory_delete` -- these MCP tools only work for local projects and will fail with a session error. Instead, write `build-chat/*.md` files and commit them. Fold indexes them automatically on push.
+
+Capture the session's progress into a `build-chat/` markdown file. This preserves decisions, ideas, and context so that future sessions (and Fold's semantic index) can recall what happened.
+
+**Build-chat directory:** Write session files to `build-chat/` at the repository root. This directory is tracked in the git repository and indexed by Fold automatically on push.
+
+**When to remember:**
+- When the user says "remember", "save progress", "save session", or similar
+- Before committing -- capture what was done and why
+- After context compression -- when conversation context is about to be truncated
+- At natural breakpoints -- finishing a feature, resolving a bug, completing a design discussion
+- When important decisions are made -- architectural choices, trade-offs, things ruled out
+
+**Procedure:**
+
+1. Pick a slug -- a short kebab-case name describing the session's main topic.
+2. Write the file to `build-chat/<slug>.md` with three sections:
+
+```markdown
+# <Title>
+
+## Summary
+<Short paragraph: what was the goal, what happened, what was the result>
+
+## Transcript
+<Compressed chronological walkthrough of the session. Write it as a narrative
+of what was done, not a chat log. Include the key back-and-forth, what was
+tried, what worked, what failed, and why. Keep it tight but complete enough
+that a reader can follow the full story without the original conversation.>
+
+## Decisions
+<Bulleted list of every notable choice, decision, or conclusion reached
+during the session. Include rationale where it is not obvious. Cover
+architectural choices, trade-offs, things that were explicitly ruled out,
+and anything a future session should know.>
+```
+
+3. Be compressed -- strip filler, greetings, and repetition. Keep only what matters.
+
+### Fold -- Semantic Codebase Search
+
+```markdown
+## Fold -- Semantic Codebase Search
+
+This project is indexed in Fold under the project slug `my-project-slug`.
+Use Fold's semantic search to understand the codebase before making changes.
+
+### How to search
+
+Call `memory_search` with:
+- **project**: `my-project-slug`
+- **query**: A natural-language description of what you are looking for.
+  Descriptive phrases work far better than keywords.
+- **limit**: Number of results (default 10, raise if needed).
+- **source** (optional): Filter by `"file"` for indexed source files,
+  `"agent"` for session memories, or `"git"` for commit-derived context.
+
+### Tips for effective queries
+- Be specific and context-rich: "React component that renders the settings
+  page with form validation" beats "settings component".
+- Search multiple angles in parallel when exploring a feature.
+- Results include `file_path`, `title`, `content` (summary), and a
+  relevance `score`. Use the file paths to then read the actual source.
+- Agent-source memories contain session summaries, architectural decisions,
+  and specs saved during previous coding sessions.
+
+### Other useful Fold tools
+- `memory_list` -- browse memories by date, tags, or author.
+- `project_stats` -- check indexing status and memory counts.
+```
+
+## Finding Your Project Slug
+
+After creating a project in Fold, find its slug via the API:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/projects | jq '.[].slug'
+```
+
+Or check the Fold UI's project settings page.
