@@ -349,7 +349,14 @@ async fn create_llm(
     Json(req): Json<CreateLlmProviderRequest>,
 ) -> Result<Json<LlmProviderResponse>> {
     // Validate provider name
-    let valid_names = ["gemini", "openai", "anthropic", "openrouter", "claudecode", "openai_compat"];
+    let valid_names = [
+        "gemini",
+        "openai",
+        "anthropic",
+        "openrouter",
+        "claudecode",
+        "openai_compat",
+    ];
     if !valid_names.contains(&req.name.as_str()) {
         return Err(Error::Validation(format!(
             "Invalid provider name '{}'. Must be one of: {:?}",
@@ -529,7 +536,11 @@ async fn test_llm(
     let provider_type_for_cred = provider
         .config_json()
         .ok()
-        .and_then(|c| c.get("provider_type").and_then(|t| t.as_str()).map(String::from))
+        .and_then(|c| {
+            c.get("provider_type")
+                .and_then(|t| t.as_str())
+                .map(String::from)
+        })
         .unwrap_or_else(|| provider.name.clone());
 
     // Check if provider has credentials (some types like openai_compat don't require them)
@@ -582,7 +593,10 @@ async fn test_llm(
         }
         _ => Err((
             "UNSUPPORTED_PROVIDER".to_string(),
-            format!("Unknown provider type: {} (name: {})", provider_type_for_cred, provider.name),
+            format!(
+                "Unknown provider type: {} (name: {})",
+                provider_type_for_cred, provider.name
+            ),
         )),
     };
 
@@ -760,9 +774,7 @@ async fn test_openai_compat_llm(
 
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
 
-    let mut request = client
-        .post(&url)
-        .header("Content-Type", "application/json");
+    let mut request = client.post(&url).header("Content-Type", "application/json");
 
     // Only add auth header if an API key is provided
     if !api_key.is_empty() {
@@ -1415,7 +1427,9 @@ async fn test_openrouter_embedding(
         return Err((format!("HTTP_{}", status), error_text));
     }
 
-    let json: JsonValue = response.json().await
+    let json: JsonValue = response
+        .json()
+        .await
         .map_err(|e| ("PARSE_ERROR".to_string(), e.to_string()))?;
 
     let embedding = json["data"][0]["embedding"].as_array().ok_or_else(|| {
@@ -1468,21 +1482,27 @@ async fn test_ollama_embedding(
     // Try batch format first
     if let Some(embeddings) = json.get("embeddings").and_then(|e| e.as_array()) {
         if let Some(first) = embeddings.first().and_then(|e| e.as_array()) {
-            return Ok((first.len(), ProviderTestUsage {
-                input_tokens: None,
-                output_tokens: None,
-                total_tokens: None,
-            }));
+            return Ok((
+                first.len(),
+                ProviderTestUsage {
+                    input_tokens: None,
+                    output_tokens: None,
+                    total_tokens: None,
+                },
+            ));
         }
     }
 
     // Try single format
     if let Some(embedding) = json.get("embedding").and_then(|e| e.as_array()) {
-        return Ok((embedding.len(), ProviderTestUsage {
-            input_tokens: None,
-            output_tokens: None,
-            total_tokens: None,
-        }));
+        return Ok((
+            embedding.len(),
+            ProviderTestUsage {
+                input_tokens: None,
+                output_tokens: None,
+                total_tokens: None,
+            },
+        ));
     }
 
     Err((

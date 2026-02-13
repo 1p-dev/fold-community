@@ -373,9 +373,7 @@ impl Config {
         // Works with CLI Proxy API, LiteLLM, LocalAI, vLLM, etc.
         if let Ok(base_url) = env::var("OPENAI_COMPAT_BASE_URL") {
             let api_key = env::var("OPENAI_COMPAT_API_KEY").unwrap_or_default();
-            let priority = env_or("OPENAI_COMPAT_PRIORITY", "4")
-                .parse()
-                .unwrap_or(4);
+            let priority = env_or("OPENAI_COMPAT_PRIORITY", "4").parse().unwrap_or(4);
             providers.push(LlmProvider {
                 name: "openai_compat".to_string(),
                 provider_type: Some("openai_compat".to_string()),
@@ -387,8 +385,7 @@ impl Config {
         }
 
         // Dynamic providers: LLM_PROVIDER_{LABEL}_{FIELD}
-        let mut label_names: std::collections::BTreeSet<String> =
-            std::collections::BTreeSet::new();
+        let mut label_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
         for (key, _) in env::vars() {
             if let Some(rest) = key.strip_prefix("LLM_PROVIDER_") {
@@ -490,12 +487,8 @@ impl Config {
 
         // Ollama embeddings - local/self-hosted (priority 10 for index, 1 for search)
         if let Ok(ollama_url) = env::var("OLLAMA_URL") {
-            let priority = env_or("OLLAMA_PRIORITY", "10")
-                .parse()
-                .unwrap_or(10);
-            let search_priority = env_or("OLLAMA_SEARCH_PRIORITY", "1")
-                .parse()
-                .unwrap_or(1);
+            let priority = env_or("OLLAMA_PRIORITY", "10").parse().unwrap_or(10);
+            let search_priority = env_or("OLLAMA_SEARCH_PRIORITY", "1").parse().unwrap_or(1);
             providers.push(EmbeddingProvider {
                 name: "ollama".to_string(),
                 base_url: ollama_url,

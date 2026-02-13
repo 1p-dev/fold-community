@@ -153,7 +153,9 @@ impl QdrantService {
                 .client
                 .delete_collection(&collection_name)
                 .await
-                .map_err(|e| Error::VectorStore(format!("Failed to delete mismatched collection: {}", e)))?;
+                .map_err(|e| {
+                    Error::VectorStore(format!("Failed to delete mismatched collection: {}", e))
+                })?;
         }
 
         // Create collection using builder

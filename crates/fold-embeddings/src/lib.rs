@@ -812,7 +812,9 @@ impl EmbeddingService {
             provider.base_url, provider.model, auth_token
         );
 
-        let dimension = provider.dimension.unwrap_or(*self.inner.dimension.read().await);
+        let dimension = provider
+            .dimension
+            .unwrap_or(*self.inner.dimension.read().await);
         let body = json!({
             "model": format!("models/{}", provider.model),
             "content": {
@@ -831,8 +833,7 @@ impl EmbeddingService {
             .map_err(|e| Error::Internal(format!("Gemini request failed: {}", e)))?;
 
         let status = response.status();
-        let resp: GeminiEmbedResponse =
-            Self::read_json_response(response, "Gemini embed").await?;
+        let resp: GeminiEmbedResponse = Self::read_json_response(response, "Gemini embed").await?;
 
         if let Some(error) = resp.error {
             return Err(Error::Provider(format!(
@@ -937,8 +938,7 @@ impl EmbeddingService {
             .await
             .map_err(|e| Error::Internal(format!("OpenAI request failed: {}", e)))?;
 
-        let resp: OpenAIEmbedResponse =
-            Self::read_json_response(response, "OpenAI embed").await?;
+        let resp: OpenAIEmbedResponse = Self::read_json_response(response, "OpenAI embed").await?;
 
         if let Some(error) = resp.error {
             return Err(Error::Provider(format!("OpenAI error: {}", error.message)));
@@ -1029,8 +1029,7 @@ impl EmbeddingService {
             .await
             .map_err(|e| Error::Internal(format!("Ollama request failed: {}", e)))?;
 
-        let resp: OllamaEmbedResponse =
-            Self::read_json_response(response, "Ollama embed").await?;
+        let resp: OllamaEmbedResponse = Self::read_json_response(response, "Ollama embed").await?;
 
         if let Some(error) = resp.error {
             return Err(Error::Provider(format!("Ollama error: {}", error)));
@@ -1204,7 +1203,10 @@ mod tests {
             "https://generativelanguage.googleapis.com/v1beta"
         );
         assert_eq!(default_endpoint("openai"), "https://api.openai.com/v1");
-        assert_eq!(default_endpoint("openrouter"), "https://openrouter.ai/api/v1");
+        assert_eq!(
+            default_endpoint("openrouter"),
+            "https://openrouter.ai/api/v1"
+        );
         assert_eq!(default_endpoint("ollama"), "http://localhost:11434");
     }
 

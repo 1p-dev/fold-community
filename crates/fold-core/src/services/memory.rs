@@ -31,8 +31,8 @@ use super::decay::{
 };
 use super::fold_storage::FoldStorageService;
 use super::EmbeddingService;
-use fold_qdrant::{QdrantService, SearchFilter};
 use super::LlmService;
+use fold_qdrant::{QdrantService, SearchFilter};
 
 /// Safe floor char boundary (stable alternative to str::floor_char_boundary)
 fn floor_char_boundary(s: &str, index: usize) -> usize {
@@ -261,7 +261,12 @@ Return only the title, nothing else."#,
                 let title = response.trim().trim_matches('"').trim();
                 // Ensure it's not too long
                 let title = if title.len() > 60 {
-                    title.chars().take(60).collect::<String>().trim_end().to_string()
+                    title
+                        .chars()
+                        .take(60)
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
                 } else {
                     title.to_string()
                 };
@@ -814,7 +819,9 @@ Return JSON:
                 self.fold_storage
                     .init_fold_directory(&project_root, project_id, project_slug, &project.name)
                     .await
-                    .map_err(|e| Error::Internal(format!("Failed to init fold directory: {}", e)))?;
+                    .map_err(|e| {
+                        Error::Internal(format!("Failed to init fold directory: {}", e))
+                    })?;
             }
 
             self.fold_storage
@@ -1307,9 +1314,8 @@ Return JSON:
         dry_run: bool,
     ) -> Result<(usize, Vec<String>)> {
         // Compile the regex
-        let re = regex::Regex::new(pattern).map_err(|e| {
-            Error::Validation(format!("Invalid regex pattern: {}", e))
-        })?;
+        let re = regex::Regex::new(pattern)
+            .map_err(|e| Error::Validation(format!("Invalid regex pattern: {}", e)))?;
 
         // Get all distinct file paths for this project
         let rows: Vec<(String,)> = sqlx::query_as(

@@ -20,8 +20,8 @@ use fold_core::db::{self, DbPool};
 use fold_core::services::{
     AuthService, ContentResolverService, EmbeddingService, EventBroadcaster, FoldStorageService,
     GitHubService, GitLabService, GitLocalService, GitService, GraphService, IndexerService,
-    LinkerService, LlmService, MemoryService, MetaStorageService, ProjectService,
-    ProviderRegistry, QdrantService,
+    LinkerService, LlmService, MemoryService, MetaStorageService, ProjectService, ProviderRegistry,
+    QdrantService,
 };
 use fold_core::AppState;
 
@@ -152,14 +152,9 @@ async fn build_test_state(pool: DbPool) -> AppState {
         .expect("Failed to create embedding service"),
     );
     let llm = Arc::new(
-        LlmService::new(
-            pool.clone(),
-            &LlmConfig {
-                providers: vec![],
-            },
-        )
-        .await
-        .expect("Failed to create LLM service"),
+        LlmService::new(pool.clone(), &LlmConfig { providers: vec![] })
+            .await
+            .expect("Failed to create LLM service"),
     );
     let github = Arc::new(GitHubService::new());
     let gitlab = Arc::new(GitLabService::new());
@@ -293,7 +288,11 @@ async fn test_read_file_full() {
 
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
-        resp.headers().get("x-total-lines").unwrap().to_str().unwrap(),
+        resp.headers()
+            .get("x-total-lines")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "20"
     );
     assert!(resp.headers().get("x-file-size").is_some());
@@ -386,10 +385,7 @@ async fn test_read_nested_file() {
     let (app, _pool, token, _dir) = setup().await;
 
     let resp = app
-        .oneshot(get_request(
-            "/projects/file-test/files/src/lib.rs",
-            &token,
-        ))
+        .oneshot(get_request("/projects/file-test/files/src/lib.rs", &token))
         .await
         .unwrap();
 
@@ -438,10 +434,7 @@ async fn test_read_binary_file() {
     let (app, _pool, token, _dir) = setup().await;
 
     let resp = app
-        .oneshot(get_request(
-            "/projects/file-test/files/image.png",
-            &token,
-        ))
+        .oneshot(get_request("/projects/file-test/files/image.png", &token))
         .await
         .unwrap();
 
@@ -602,5 +595,8 @@ async fn test_mcp_file_read_numbered() {
     let parsed: Value = serde_json::from_str(content_text).unwrap();
 
     let content = parsed["content"].as_str().unwrap();
-    assert!(content.contains("\t"), "Should contain tab-separated line numbers");
+    assert!(
+        content.contains("\t"),
+        "Should contain tab-separated line numbers"
+    );
 }

@@ -310,10 +310,7 @@ impl Default for GitLocalService {
 /// commit that touched that file.
 ///
 /// Returns `None` if the file has no git history or the repo cannot be opened.
-pub fn get_file_first_commit_date(
-    repo_root: &Path,
-    file_path: &Path,
-) -> Option<DateTime<Utc>> {
+pub fn get_file_first_commit_date(repo_root: &Path, file_path: &Path) -> Option<DateTime<Utc>> {
     let repo = GitRepo::open(repo_root).ok()?;
 
     // file_path should be relative to repo root
@@ -388,10 +385,7 @@ pub fn get_file_first_commit_date(
 /// Get the author date of the most recent commit that touched a file.
 ///
 /// Returns `None` if the file has no git history or the repo cannot be opened.
-pub fn get_file_last_commit_date(
-    repo_root: &Path,
-    file_path: &Path,
-) -> Option<DateTime<Utc>> {
+pub fn get_file_last_commit_date(repo_root: &Path, file_path: &Path) -> Option<DateTime<Utc>> {
     let repo = GitRepo::open(repo_root).ok()?;
 
     let rel_path = file_path.strip_prefix(repo_root).unwrap_or(file_path);
@@ -424,11 +418,10 @@ pub fn get_file_last_commit_date(
             if let Ok(parent_tree) = parent.tree() {
                 match parent_tree.get_path(dominated_path) {
                     Err(_) => true,
-                    Ok(parent_entry) => {
-                        tree.get_path(dominated_path)
-                            .ok()
-                            .map_or(false, |e| e.id() != parent_entry.id())
-                    }
+                    Ok(parent_entry) => tree
+                        .get_path(dominated_path)
+                        .ok()
+                        .map_or(false, |e| e.id() != parent_entry.id()),
                 }
             } else {
                 false
@@ -460,10 +453,7 @@ pub struct GitFileDates {
 /// More efficient than calling `get_file_first_commit_date` and
 /// `get_file_last_commit_date` separately since it only walks the
 /// history once.
-pub fn get_file_dates(
-    repo_root: &Path,
-    file_path: &Path,
-) -> Option<GitFileDates> {
+pub fn get_file_dates(repo_root: &Path, file_path: &Path) -> Option<GitFileDates> {
     let repo = GitRepo::open(repo_root).ok()?;
 
     let rel_path = file_path.strip_prefix(repo_root).unwrap_or(file_path);
@@ -498,11 +488,10 @@ pub fn get_file_dates(
             if let Ok(parent_tree) = parent.tree() {
                 match parent_tree.get_path(dominated_path) {
                     Err(_) => true,
-                    Ok(parent_entry) => {
-                        tree.get_path(dominated_path)
-                            .ok()
-                            .map_or(false, |e| e.id() != parent_entry.id())
-                    }
+                    Ok(parent_entry) => tree
+                        .get_path(dominated_path)
+                        .ok()
+                        .map_or(false, |e| e.id() != parent_entry.id()),
                 }
             } else {
                 false
@@ -529,10 +518,7 @@ pub fn get_file_dates(
 }
 
 /// Async wrapper for `get_file_dates` that runs in a blocking task.
-pub async fn get_file_dates_async(
-    repo_root: PathBuf,
-    file_path: PathBuf,
-) -> Option<GitFileDates> {
+pub async fn get_file_dates_async(repo_root: PathBuf, file_path: PathBuf) -> Option<GitFileDates> {
     tokio::task::spawn_blocking(move || get_file_dates(&repo_root, &file_path))
         .await
         .ok()

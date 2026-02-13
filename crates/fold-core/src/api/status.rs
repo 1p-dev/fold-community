@@ -689,13 +689,20 @@ async fn cancel_job(
         retry_count: job.retry_count,
         max_retries: job.max_retries,
         progress: job.total_items.map(|total| {
-            if total == 0 { 100 } else { ((job.processed_items as f64 / total as f64) * 100.0) as u32 }
+            if total == 0 {
+                100
+            } else {
+                ((job.processed_items as f64 / total as f64) * 100.0) as u32
+            }
         }),
         created_at: parse_datetime(&job.created_at),
         started_at: job.started_at.map(|s| parse_datetime(&s)),
         completed_at: job.completed_at.map(|s| parse_datetime(&s)),
         error: job.error,
-        metadata: job.payload.and_then(|p| serde_json::from_str(&p).ok()).unwrap_or(serde_json::json!({})),
+        metadata: job
+            .payload
+            .and_then(|p| serde_json::from_str(&p).ok())
+            .unwrap_or(serde_json::json!({})),
     }))
 }
 

@@ -860,7 +860,11 @@ Return JSON:
 
 ONLY valid JSON."#,
             path = path,
-            language = if language.is_empty() { "unknown" } else { language },
+            language = if language.is_empty() {
+                "unknown"
+            } else {
+                language
+            },
             content = &content[..floor_char_boundary(&content, content.len().min(4000))]
         );
 
@@ -911,7 +915,8 @@ ONLY valid JSON."#,
         total_chunks: usize,
         file_path: &str,
     ) -> Result<(String, String)> {
-        let truncated = &chunk_content[..floor_char_boundary(chunk_content, chunk_content.len().min(16000))];
+        let truncated =
+            &chunk_content[..floor_char_boundary(chunk_content, chunk_content.len().min(16000))];
 
         let prompt = format!(
             r#"Summarise this section of a larger document. Be brief and specific.
@@ -937,7 +942,10 @@ ONLY valid JSON."#,
         let response = self.complete(&prompt, 200).await?;
         let json = self.extract_json(&response).unwrap_or_else(|| json!({}));
 
-        let title = json["title"].as_str().unwrap_or("Untitled section").to_string();
+        let title = json["title"]
+            .as_str()
+            .unwrap_or("Untitled section")
+            .to_string();
         let summary = json["summary"].as_str().unwrap_or("").to_string();
 
         Ok((title, summary))
@@ -986,7 +994,11 @@ Return JSON:
 
 ONLY valid JSON."#,
             path = path,
-            language = if language.is_empty() { "text" } else { language },
+            language = if language.is_empty() {
+                "text"
+            } else {
+                language
+            },
             total_size = total_size,
             section_count = section_count,
             outline = outline_truncated,

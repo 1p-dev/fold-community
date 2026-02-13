@@ -68,21 +68,21 @@ pub async fn read_file_from_project(
     let full_path = project_root.join(file_path);
 
     // Security: canonicalize and verify containment
-    let canonical_root = project_root.canonicalize().map_err(|e| {
-        Error::Internal(format!("Failed to resolve project root: {}", e))
-    })?;
-    let canonical_path = full_path.canonicalize().map_err(|_| {
-        Error::FileNotFound(format!("File not found: {}", file_path))
-    })?;
+    let canonical_root = project_root
+        .canonicalize()
+        .map_err(|e| Error::Internal(format!("Failed to resolve project root: {}", e)))?;
+    let canonical_path = full_path
+        .canonicalize()
+        .map_err(|_| Error::FileNotFound(format!("File not found: {}", file_path)))?;
 
     if !canonical_path.starts_with(&canonical_root) {
         return Err(Error::Validation("Invalid file path".into()));
     }
 
     // Check it's a file, not a directory
-    let metadata = tokio::fs::metadata(&canonical_path).await.map_err(|_| {
-        Error::FileNotFound(format!("File not found: {}", file_path))
-    })?;
+    let metadata = tokio::fs::metadata(&canonical_path)
+        .await
+        .map_err(|_| Error::FileNotFound(format!("File not found: {}", file_path)))?;
     if metadata.is_dir() {
         return Err(Error::Validation("Path is a directory, not a file".into()));
     }
@@ -101,9 +101,9 @@ pub async fn read_file_from_project(
         .to_string();
 
     // Read file
-    let bytes = tokio::fs::read(&canonical_path).await.map_err(|e| {
-        Error::FileNotFound(format!("Failed to read file: {}", e))
-    })?;
+    let bytes = tokio::fs::read(&canonical_path)
+        .await
+        .map_err(|e| Error::FileNotFound(format!("Failed to read file: {}", e)))?;
 
     // Binary detection: scan first 8KB for null bytes
     let is_binary = is_binary_content(&bytes);
@@ -231,13 +231,8 @@ async fn read_file(
         numbered: query.numbered.unwrap_or(false),
     };
 
-    let result = read_file_from_project(
-        &state.db,
-        &params.project_id,
-        &params.path,
-        read_params,
-    )
-    .await?;
+    let result =
+        read_file_from_project(&state.db, &params.project_id, &params.path, read_params).await?;
 
     if result.is_binary {
         return Ok(Response::builder()

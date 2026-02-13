@@ -52,11 +52,7 @@ fn process_memory_mb() -> Option<f64> {
     unsafe {
         let mut counters = std::mem::MaybeUninit::<ProcessMemoryCounters>::zeroed().assume_init();
         counters.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
-        let result = K32GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            &mut counters,
-            counters.cb,
-        );
+        let result = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb);
         if result != 0 {
             Some(counters.working_set_size as f64 / (1024.0 * 1024.0))
         } else {
@@ -67,12 +63,15 @@ fn process_memory_mb() -> Option<f64> {
 
 #[cfg(not(windows))]
 fn process_memory_mb() -> Option<f64> {
-    std::fs::read_to_string("/proc/self/status").ok().and_then(|status| {
-        status.lines()
-            .find(|l| l.starts_with("VmRSS:"))
-            .and_then(|line| line.split_whitespace().nth(1)?.parse::<f64>().ok())
-            .map(|kb| kb / 1024.0)
-    })
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|line| line.split_whitespace().nth(1)?.parse::<f64>().ok())
+                .map(|kb| kb / 1024.0)
+        })
 }
 
 /// Format RSS for log output, e.g. "142.3 MB".
@@ -85,10 +84,7 @@ fn rss_label() -> String {
 use crate::error::{Error, Result};
 use crate::models::{MemoryCreate, MemorySource, MemoryType, Project};
 
-use super::{
-    ChunkerService, FoldStorageService, LinkerService,
-    LlmService, MemoryService,
-};
+use super::{ChunkerService, FoldStorageService, LinkerService, LlmService, MemoryService};
 
 /// Maximum file size to index (2MB)
 const MAX_FILE_SIZE: usize = 2_000_000;
@@ -499,11 +495,8 @@ impl IndexerService {
         let mut updated_at: Option<DateTime<Utc>> = None;
 
         // 1. Git history (most reliable for cloned repos where filesystem dates are meaningless)
-        if let Some(git_dates) = fold_git::get_file_dates_async(
-            repo_root.to_path_buf(),
-            file_path.to_path_buf(),
-        )
-        .await
+        if let Some(git_dates) =
+            fold_git::get_file_dates_async(repo_root.to_path_buf(), file_path.to_path_buf()).await
         {
             if let Some(first) = git_dates.first_commit {
                 created_candidates.push(first);
@@ -791,10 +784,7 @@ impl IndexerService {
                 "content_hash".to_string(),
                 serde_json::Value::String(content_hash_value.to_string()),
             );
-            skip_metadata.insert(
-                "no_chunks".to_string(),
-                serde_json::Value::Bool(true),
-            );
+            skip_metadata.insert("no_chunks".to_string(), serde_json::Value::Bool(true));
             let skip_create = MemoryCreate {
                 id: Some(memory_id.to_string()),
                 memory_type: MemoryType::Codebase,
@@ -891,17 +881,10 @@ impl IndexerService {
         let created_date = code_summary.created_date;
 
         if summary_content.trim().is_empty() {
-            return Err(Error::Llm(
-                "LLM returned empty summary".to_string(),
-            ));
+            return Err(Error::Llm("LLM returned empty summary".to_string()));
         }
 
-        let resolved = Self::resolve_file_dates(
-            file_path,
-            root,
-            created_date.as_deref(),
-        )
-        .await;
+        let resolved = Self::resolve_file_dates(file_path, root, created_date.as_deref()).await;
 
         // Step 5-6: Only create a file-level sentinel memory when there are
         // multiple chunks. For single-chunk files the chunk IS the file —
@@ -912,10 +895,7 @@ impl IndexerService {
                 "content_hash".to_string(),
                 serde_json::Value::String(content_hash_value.to_string()),
             );
-            metadata.insert(
-                "is_file_summary".to_string(),
-                serde_json::Value::Bool(true),
-            );
+            metadata.insert("is_file_summary".to_string(), serde_json::Value::Bool(true));
             metadata.insert(
                 "chunk_count".to_string(),
                 serde_json::Value::Number(total_chunks.into()),
@@ -935,7 +915,12 @@ impl IndexerService {
                 title: Some(title),
                 keywords,
                 tags,
-                context: Some(format!("Source file: {} ({} chunks, {} bytes)", rel_path, total_chunks, content.len())),
+                context: Some(format!(
+                    "Source file: {} ({} chunks, {} bytes)",
+                    rel_path,
+                    total_chunks,
+                    content.len()
+                )),
                 file_path: Some(rel_path.to_string()),
                 language: if language.is_empty() {
                     None
@@ -991,12 +976,18 @@ impl IndexerService {
             } else {
                 Self::path_hash(&project.slug, &format!("{}#chunk-{}", rel_path, i))
             };
-            let (chunk_title, chunk_summary) = chunk_summaries.get(i)
+            let (chunk_title, chunk_summary) = chunk_summaries
+                .get(i)
                 .map(|(t, s)| (t.clone(), s.clone()))
-                .unwrap_or_else(|| (
-                    chunk.node_name.clone().unwrap_or_else(|| format!("Chunk {}", i + 1)),
-                    String::new(),
-                ));
+                .unwrap_or_else(|| {
+                    (
+                        chunk
+                            .node_name
+                            .clone()
+                            .unwrap_or_else(|| format!("Chunk {}", i + 1)),
+                        String::new(),
+                    )
+                });
 
             // Memory content = LLM summary (matching system convention: content is the summary,
             // file_path + line_start/line_end point to the source).
@@ -1144,8 +1135,8 @@ impl IndexerService {
         }
 
         // Convert memory type from string
-        let memory_type = MemoryType::from_str(&storage_memory.memory_type)
-            .unwrap_or(MemoryType::General);
+        let memory_type =
+            MemoryType::from_str(&storage_memory.memory_type).unwrap_or(MemoryType::General);
 
         // Parse tags from storage memory
         let tags = storage_memory.tags_vec();

@@ -156,10 +156,7 @@ pub async fn list_user_connected_accounts_by_provider(
 }
 
 /// Get a connected account by ID.
-pub async fn get_connected_account(
-    pool: &DbPool,
-    id: &str,
-) -> Result<Option<ConnectedAccount>> {
+pub async fn get_connected_account(pool: &DbPool, id: &str) -> Result<Option<ConnectedAccount>> {
     sqlx::query_as::<_, ConnectedAccount>("SELECT * FROM connected_accounts WHERE id = ?")
         .bind(id)
         .fetch_optional(pool)
@@ -242,18 +239,12 @@ pub async fn update_connected_account_tokens(
 /// Delete a connected account.
 ///
 /// Only deletes if it belongs to the specified user.
-pub async fn delete_connected_account(
-    pool: &DbPool,
-    id: &str,
-    user_id: &str,
-) -> Result<bool> {
-    let result = sqlx::query(
-        "DELETE FROM connected_accounts WHERE id = ? AND user_id = ?",
-    )
-    .bind(id)
-    .bind(user_id)
-    .execute(pool)
-    .await?;
+pub async fn delete_connected_account(pool: &DbPool, id: &str, user_id: &str) -> Result<bool> {
+    let result = sqlx::query("DELETE FROM connected_accounts WHERE id = ? AND user_id = ?")
+        .bind(id)
+        .bind(user_id)
+        .execute(pool)
+        .await?;
 
     Ok(result.rows_affected() > 0)
 }

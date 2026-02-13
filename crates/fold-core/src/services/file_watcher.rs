@@ -163,7 +163,10 @@ impl FileWatcher {
             Ok(projects) => {
                 let local_projects: Vec<_> =
                     projects.into_iter().filter(|p| p.is_local()).collect();
-                info!(count = local_projects.len(), "Found local projects to watch");
+                info!(
+                    count = local_projects.len(),
+                    "Found local projects to watch"
+                );
 
                 for project in &local_projects {
                     Self::watch_project_inner(&self.inner, project).await;
@@ -234,83 +237,84 @@ impl FileWatcher {
         let tx = inner.event_tx.clone();
 
         // Create the notify watcher with a callback that bridges into our async channel
-        let watcher_result = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
-            match res {
-                Ok(event) => {
-                    // Helper: filter a path and send a WatchEvent if it passes.
-                    let send_event = |path: &std::path::Path, kind: WatchEventKind| {
-                        let rel = match path.strip_prefix(&root_for_callback) {
-                            Ok(r) => r,
-                            Err(_) => return,
+        let watcher_result =
+            notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+                match res {
+                    Ok(event) => {
+                        // Helper: filter a path and send a WatchEvent if it passes.
+                        let send_event = |path: &std::path::Path, kind: WatchEventKind| {
+                            let rel = match path.strip_prefix(&root_for_callback) {
+                                Ok(r) => r,
+                                Err(_) => return,
+                            };
+                            let rel_str = rel.to_string_lossy().replace('\\', "/");
+                            if path.is_dir() {
+                                return;
+                            }
+                            if ignore_patterns.iter().any(|p| p.matches(&rel_str)) {
+                                return;
+                            }
+                            if !index_patterns.is_empty()
+                                && !index_patterns.iter().any(|p| p.matches(&rel_str))
+                            {
+                                return;
+                            }
+                            let _ = tx.send(WatchEvent {
+                                project_id: project_id.clone(),
+                                kind,
+                                path: rel_str,
+                            });
                         };
-                        let rel_str = rel.to_string_lossy().replace('\\', "/");
-                        if path.is_dir() {
-                            return;
-                        }
-                        if ignore_patterns.iter().any(|p| p.matches(&rel_str)) {
-                            return;
-                        }
-                        if !index_patterns.is_empty()
-                            && !index_patterns.iter().any(|p| p.matches(&rel_str))
-                        {
-                            return;
-                        }
-                        let _ = tx.send(WatchEvent {
-                            project_id: project_id.clone(),
-                            kind,
-                            path: rel_str,
-                        });
-                    };
 
-                    // Rename events (Modify::Name) need special handling:
-                    //   From → old path is gone (Deleted)
-                    //   To   → new path appeared (Created)
-                    //   Both → paths[0]=old (Deleted), paths[1]=new (Created)
-                    //   Any  → check if path exists on disk to infer direction
-                    match event.kind {
-                        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
-                            if let Some(old_path) = event.paths.first() {
-                                send_event(old_path, WatchEventKind::Deleted);
-                            }
-                            if let Some(new_path) = event.paths.get(1) {
-                                send_event(new_path, WatchEventKind::Created);
-                            }
-                        }
-                        _ => {
-                            let kind = match event.kind {
-                                EventKind::Create(_) => Some(WatchEventKind::Created),
-                                EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
-                                    Some(WatchEventKind::Deleted)
+                        // Rename events (Modify::Name) need special handling:
+                        //   From → old path is gone (Deleted)
+                        //   To   → new path appeared (Created)
+                        //   Both → paths[0]=old (Deleted), paths[1]=new (Created)
+                        //   Any  → check if path exists on disk to infer direction
+                        match event.kind {
+                            EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
+                                if let Some(old_path) = event.paths.first() {
+                                    send_event(old_path, WatchEventKind::Deleted);
                                 }
-                                EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
-                                    Some(WatchEventKind::Created)
+                                if let Some(new_path) = event.paths.get(1) {
+                                    send_event(new_path, WatchEventKind::Created);
                                 }
-                                EventKind::Modify(ModifyKind::Name(_)) => {
-                                    // RenameMode::Any or Other -- infer from disk state
-                                    if event.paths.first().is_some_and(|p| p.exists()) {
-                                        Some(WatchEventKind::Created)
-                                    } else {
+                            }
+                            _ => {
+                                let kind = match event.kind {
+                                    EventKind::Create(_) => Some(WatchEventKind::Created),
+                                    EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
                                         Some(WatchEventKind::Deleted)
                                     }
-                                }
-                                EventKind::Modify(_) => Some(WatchEventKind::Modified),
-                                EventKind::Remove(_) => Some(WatchEventKind::Deleted),
-                                _ => None,
-                            };
+                                    EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
+                                        Some(WatchEventKind::Created)
+                                    }
+                                    EventKind::Modify(ModifyKind::Name(_)) => {
+                                        // RenameMode::Any or Other -- infer from disk state
+                                        if event.paths.first().is_some_and(|p| p.exists()) {
+                                            Some(WatchEventKind::Created)
+                                        } else {
+                                            Some(WatchEventKind::Deleted)
+                                        }
+                                    }
+                                    EventKind::Modify(_) => Some(WatchEventKind::Modified),
+                                    EventKind::Remove(_) => Some(WatchEventKind::Deleted),
+                                    _ => None,
+                                };
 
-                            if let Some(kind) = kind {
-                                for path in &event.paths {
-                                    send_event(path, kind);
+                                if let Some(kind) = kind {
+                                    for path in &event.paths {
+                                        send_event(path, kind);
+                                    }
                                 }
                             }
                         }
                     }
+                    Err(e) => {
+                        warn!(error = %e, "File watcher error");
+                    }
                 }
-                Err(e) => {
-                    warn!(error = %e, "File watcher error");
-                }
-            }
-        });
+            });
 
         match watcher_result {
             Ok(mut watcher) => {
@@ -437,8 +441,7 @@ impl FileWatcher {
 
     /// Flush a debounced batch: log, emit SSE, create IndexRepo job.
     async fn flush_batch(inner: &FileWatcherInner, batch: PendingBatch) {
-        let _total_changes =
-            batch.created.len() + batch.modified.len() + batch.deleted.len();
+        let _total_changes = batch.created.len() + batch.modified.len() + batch.deleted.len();
 
         // Log the summary
         info!(
@@ -581,7 +584,10 @@ impl FileWatcher {
                     // Ignore other events
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(missed = n, "File watcher lifecycle listener lagged, some events missed");
+                    warn!(
+                        missed = n,
+                        "File watcher lifecycle listener lagged, some events missed"
+                    );
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     info!("Event broadcaster closed, shutting down lifecycle listener");

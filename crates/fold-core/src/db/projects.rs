@@ -1060,31 +1060,94 @@ pub async fn list_project_group_members_with_groups(
 
 fn default_index_patterns() -> Vec<String> {
     vec![
-        "**/*.rs", "**/*.c", "**/*.h", "**/*.cpp", "**/*.cc", "**/*.cxx",
-        "**/*.hpp", "**/*.hxx", "**/*.zig",
-        "**/*.java", "**/*.kt", "**/*.kts", "**/*.scala",
-        "**/*.cs", "**/*.fs",
-        "**/*.py", "**/*.rb", "**/*.php", "**/*.lua", "**/*.ex", "**/*.exs", "**/*.sh",
-        "**/*.js", "**/*.mjs", "**/*.jsx", "**/*.ts", "**/*.mts", "**/*.tsx",
-        "**/*.html", "**/*.css", "**/*.scss", "**/*.vue", "**/*.svelte",
-        "**/*.swift", "**/*.m",
-        "**/*.go", "**/*.dart", "**/*.clj",
-        "**/*.json", "**/*.toml", "**/*.yaml", "**/*.yml",
-        "**/*.md", "**/*.mdx", "**/*.rst", "**/*.txt",
-        "**/*.xml", "**/*.sql", "**/*.graphql", "**/*.gql", "**/*.proto",
-        "**/*.dockerfile", "**/Dockerfile", "**/*.tf", "**/*.tfvars", "**/*.hcl",
-        "**/Makefile", "**/Cargo.toml", "**/package.json", "**/tsconfig.json",
+        "**/*.rs",
+        "**/*.c",
+        "**/*.h",
+        "**/*.cpp",
+        "**/*.cc",
+        "**/*.cxx",
+        "**/*.hpp",
+        "**/*.hxx",
+        "**/*.zig",
+        "**/*.java",
+        "**/*.kt",
+        "**/*.kts",
+        "**/*.scala",
+        "**/*.cs",
+        "**/*.fs",
+        "**/*.py",
+        "**/*.rb",
+        "**/*.php",
+        "**/*.lua",
+        "**/*.ex",
+        "**/*.exs",
+        "**/*.sh",
+        "**/*.js",
+        "**/*.mjs",
+        "**/*.jsx",
+        "**/*.ts",
+        "**/*.mts",
+        "**/*.tsx",
+        "**/*.html",
+        "**/*.css",
+        "**/*.scss",
+        "**/*.vue",
+        "**/*.svelte",
+        "**/*.swift",
+        "**/*.m",
+        "**/*.go",
+        "**/*.dart",
+        "**/*.clj",
+        "**/*.json",
+        "**/*.toml",
+        "**/*.yaml",
+        "**/*.yml",
+        "**/*.md",
+        "**/*.mdx",
+        "**/*.rst",
+        "**/*.txt",
+        "**/*.xml",
+        "**/*.sql",
+        "**/*.graphql",
+        "**/*.gql",
+        "**/*.proto",
+        "**/*.dockerfile",
+        "**/Dockerfile",
+        "**/*.tf",
+        "**/*.tfvars",
+        "**/*.hcl",
+        "**/Makefile",
+        "**/Cargo.toml",
+        "**/package.json",
+        "**/tsconfig.json",
         "**/.env.example",
-    ].into_iter().map(String::from).collect()
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
 }
 
 fn default_ignore_patterns() -> Vec<String> {
     vec![
-        "**/node_modules/**", "**/.git/**", "**/dist/**", "**/build/**",
-        "**/__pycache__/**", "**/bin/**", "**/obj/**", "**/target/**",
-        "**/vendor/**", "**/*.min.js", "**/*.min.css", "**/*.generated.*",
-        "**/*.g.cs", "**/*.designer.cs", ".fold/**",
-    ].into_iter().map(String::from).collect()
+        "**/node_modules/**",
+        "**/.git/**",
+        "**/dist/**",
+        "**/build/**",
+        "**/__pycache__/**",
+        "**/bin/**",
+        "**/obj/**",
+        "**/target/**",
+        "**/vendor/**",
+        "**/*.min.js",
+        "**/*.min.css",
+        "**/*.generated.*",
+        "**/*.g.cs",
+        "**/*.designer.cs",
+        ".fold/**",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
 }
 
 #[cfg(test)]
@@ -1134,9 +1197,12 @@ mod tests {
     async fn test_get_project_by_slug() {
         let pool = setup_test_db().await;
 
-        create_project(&pool, test_create_input("proj-1", "my-project", "My Project"))
-            .await
-            .unwrap();
+        create_project(
+            &pool,
+            test_create_input("proj-1", "my-project", "My Project"),
+        )
+        .await
+        .unwrap();
 
         let project = get_project_by_slug(&pool, "my-project").await.unwrap();
         assert!(project.is_some());
@@ -1147,11 +1213,18 @@ mod tests {
     async fn test_duplicate_slug_error() {
         let pool = setup_test_db().await;
 
-        create_project(&pool, test_create_input("proj-1", "unique-slug", "Project 1"))
-            .await
-            .unwrap();
+        create_project(
+            &pool,
+            test_create_input("proj-1", "unique-slug", "Project 1"),
+        )
+        .await
+        .unwrap();
 
-        let result = create_project(&pool, test_create_input("proj-2", "unique-slug", "Project 2")).await;
+        let result = create_project(
+            &pool,
+            test_create_input("proj-2", "unique-slug", "Project 2"),
+        )
+        .await;
 
         assert!(matches!(result, Err(Error::AlreadyExists(_))));
     }
@@ -1163,7 +1236,11 @@ mod tests {
         for i in 1..=3 {
             create_project(
                 &pool,
-                test_create_input(&format!("proj-{}", i), &format!("project-{}", i), &format!("Project {}", i)),
+                test_create_input(
+                    &format!("proj-{}", i),
+                    &format!("project-{}", i),
+                    &format!("Project {}", i),
+                ),
             )
             .await
             .unwrap();

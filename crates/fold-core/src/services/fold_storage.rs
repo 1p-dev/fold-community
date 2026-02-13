@@ -30,26 +30,25 @@ pub trait FoldStorageExt {
 
 impl FoldStorageExt for FoldStorageService {
     async fn read_memory_ext(&self, project_root: &Path, hash: &str) -> Result<(Memory, String)> {
-        let (storage_memory, content) = self.read_memory(project_root, hash).await.map_err(|e| {
-            match e {
-                StorageError::FileNotFound(msg) => Error::FileNotFound(msg),
-                StorageError::InvalidInput(msg) => Error::InvalidInput(msg),
-                StorageError::Internal(msg) => Error::Internal(msg),
-                StorageError::Io(e) => Error::Internal(e.to_string()),
-            }
-        })?;
+        let (storage_memory, content) =
+            self.read_memory(project_root, hash)
+                .await
+                .map_err(|e| match e {
+                    StorageError::FileNotFound(msg) => Error::FileNotFound(msg),
+                    StorageError::InvalidInput(msg) => Error::InvalidInput(msg),
+                    StorageError::Internal(msg) => Error::Internal(msg),
+                    StorageError::Io(e) => Error::Internal(e.to_string()),
+                })?;
 
         Ok((storage_memory_to_memory(storage_memory), content))
     }
 
     fn parse_memory_file_ext(&self, content: &str) -> Result<(Memory, String)> {
-        let (storage_memory, body) = self.parse_memory_file(content).map_err(|e| {
-            match e {
-                StorageError::FileNotFound(msg) => Error::FileNotFound(msg),
-                StorageError::InvalidInput(msg) => Error::InvalidInput(msg),
-                StorageError::Internal(msg) => Error::Internal(msg),
-                StorageError::Io(e) => Error::Internal(e.to_string()),
-            }
+        let (storage_memory, body) = self.parse_memory_file(content).map_err(|e| match e {
+            StorageError::FileNotFound(msg) => Error::FileNotFound(msg),
+            StorageError::InvalidInput(msg) => Error::InvalidInput(msg),
+            StorageError::Internal(msg) => Error::Internal(msg),
+            StorageError::Io(e) => Error::Internal(e.to_string()),
         })?;
 
         Ok((storage_memory_to_memory(storage_memory), body))

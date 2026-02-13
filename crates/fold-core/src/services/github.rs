@@ -622,10 +622,7 @@ impl GitHubService {
     ///
     /// Uses GET /user/installations which returns installations the user has access to
     /// via the GitHub App user access token.
-    pub async fn list_user_installations(
-        &self,
-        token: &str,
-    ) -> Result<Vec<Installation>> {
+    pub async fn list_user_installations(&self, token: &str) -> Result<Vec<Installation>> {
         let url = format!("{}/user/installations?per_page=100", GITHUB_API_URL);
 
         let response = self
@@ -817,12 +814,17 @@ pub async fn refresh_github_token(
 
     if let Some(ref err) = resp.error {
         let desc = resp.error_description.as_deref().unwrap_or("");
-        return Err(Error::GitHub(format!("Token refresh error: {} {}", err, desc)));
+        return Err(Error::GitHub(format!(
+            "Token refresh error: {} {}",
+            err, desc
+        )));
     }
 
-    let access_token = resp.access_token
+    let access_token = resp
+        .access_token
         .ok_or_else(|| Error::GitHub("Refresh returned no access_token".into()))?;
-    let new_refresh = resp.refresh_token
+    let new_refresh = resp
+        .refresh_token
         .ok_or_else(|| Error::GitHub("Refresh returned no refresh_token".into()))?;
 
     let now = chrono::Utc::now();
@@ -862,11 +864,15 @@ pub async fn get_valid_token(
     }
 
     // Need to refresh
-    let refresh_token = account.refresh_token.as_ref()
-        .ok_or_else(|| Error::Internal("GitHub token expired but no refresh token available".into()))?;
+    let refresh_token = account.refresh_token.as_ref().ok_or_else(|| {
+        Error::Internal("GitHub token expired but no refresh token available".into())
+    })?;
 
     let config = crate::config();
-    let github_provider = config.auth.providers.values()
+    let github_provider = config
+        .auth
+        .providers
+        .values()
         .find(|p| matches!(p.provider_type, crate::config::AuthProviderType::GitHub))
         .ok_or_else(|| Error::Internal("GitHub auth provider not configured".into()))?;
 
@@ -874,7 +880,8 @@ pub async fn get_valid_token(
         &github_provider.client_id,
         &github_provider.client_secret,
         refresh_token,
-    ).await?;
+    )
+    .await?;
 
     // Persist new tokens to DB
     crate::db::update_connected_account_tokens(
@@ -884,7 +891,8 @@ pub async fn get_valid_token(
         &result.refresh_token,
         &result.token_expires_at.to_rfc3339(),
         &result.refresh_token_expires_at.to_rfc3339(),
-    ).await?;
+    )
+    .await?;
 
     Ok(result.access_token)
 }

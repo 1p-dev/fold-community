@@ -258,9 +258,13 @@ impl ChunkerService {
             "php" => parser.set_language(&tree_sitter_php::LANGUAGE_PHP.into()),
             "lua" => parser.set_language(&tree_sitter_lua::LANGUAGE.into()),
             "elixir" | "ex" | "exs" => parser.set_language(&tree_sitter_elixir::LANGUAGE.into()),
-            "bash" | "sh" | "shell" | "zsh" => parser.set_language(&tree_sitter_bash::LANGUAGE.into()),
+            "bash" | "sh" | "shell" | "zsh" => {
+                parser.set_language(&tree_sitter_bash::LANGUAGE.into())
+            }
             // Web languages
-            "typescript" | "ts" => parser.set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+            "typescript" | "ts" => {
+                parser.set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+            }
             "tsx" => parser.set_language(&tree_sitter_typescript::LANGUAGE_TSX.into()),
             "javascript" | "js" => parser.set_language(&tree_sitter_javascript::LANGUAGE.into()),
             "jsx" => parser.set_language(&tree_sitter_javascript::LANGUAGE.into()), // JSX uses same grammar
@@ -356,12 +360,7 @@ impl ChunkerService {
                 "class_definition",
                 "decorated_definition",
             ],
-            "ruby" | "rb" => vec![
-                "method",
-                "singleton_method",
-                "class",
-                "module",
-            ],
+            "ruby" | "rb" => vec!["method", "singleton_method", "class", "module"],
             "php" => vec![
                 "function_definition",
                 "method_declaration",
@@ -378,9 +377,7 @@ impl ChunkerService {
             "elixir" | "ex" | "exs" => vec![
                 "call", // def, defp, defmodule are all calls in Elixir AST
             ],
-            "bash" | "sh" | "shell" | "zsh" => vec![
-                "function_definition",
-            ],
+            "bash" | "sh" | "shell" | "zsh" => vec!["function_definition"],
             // Web languages
             "typescript" | "ts" => vec![
                 "function_declaration",
@@ -414,11 +411,7 @@ impl ChunkerService {
                 "export_statement",
                 "jsx_element",
             ],
-            "html" | "htm" => vec![
-                "element",
-                "script_element",
-                "style_element",
-            ],
+            "html" | "htm" => vec!["element", "script_element", "style_element"],
             "css" | "scss" | "sass" => vec![
                 "rule_set",
                 "media_statement",
@@ -521,8 +514,11 @@ impl ChunkerService {
     fn normalise_node_type(&self, node_type: &str) -> String {
         match node_type {
             // Functions
-            "function_item" | "function_declaration" | "function_definition" |
-            "local_function" | "preproc_function_def" => "function",
+            "function_item"
+            | "function_declaration"
+            | "function_definition"
+            | "local_function"
+            | "preproc_function_def" => "function",
             // Methods
             "method_definition" | "method_declaration" | "method" | "singleton_method" => "method",
             // Classes
@@ -590,7 +586,11 @@ impl ChunkerService {
             return vec![chunk.clone()];
         }
 
-        let stride = self.config.line_chunk_size.saturating_sub(self.config.line_overlap).max(1);
+        let stride = self
+            .config
+            .line_chunk_size
+            .saturating_sub(self.config.line_overlap)
+            .max(1);
         let mut result = Vec::new();
         let mut i = 0;
         let mut part = 1;
@@ -661,7 +661,10 @@ impl ChunkerService {
                     .find_map(|line| {
                         heading_re.captures(line).map(|caps| {
                             let level = caps.get(1).map(|m| m.as_str().len()).unwrap_or(1);
-                            let name = caps.get(2).map(|m| m.as_str().to_string()).unwrap_or_default();
+                            let name = caps
+                                .get(2)
+                                .map(|m| m.as_str().to_string())
+                                .unwrap_or_default();
                             (format!("h{}", level), Some(name))
                         })
                     })
@@ -728,20 +731,17 @@ impl ChunkerService {
                 let end_line = byte_to_line(end_byte.saturating_sub(1)).max(start_line);
 
                 // Extract a title from the first non-blank line
-                let title = text
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .map(|l| {
-                        let t = l.trim();
-                        if t.len() <= 120 {
-                            t.to_string()
-                        } else {
-                            format!(
-                                "{}...",
-                                &t[..t.char_indices().nth(80).map(|(i, _)| i).unwrap_or(t.len())]
-                            )
-                        }
-                    });
+                let title = text.lines().find(|l| !l.trim().is_empty()).map(|l| {
+                    let t = l.trim();
+                    if t.len() <= 120 {
+                        t.to_string()
+                    } else {
+                        format!(
+                            "{}...",
+                            &t[..t.char_indices().nth(80).map(|(i, _)| i).unwrap_or(t.len())]
+                        )
+                    }
+                });
 
                 CodeChunk {
                     content: text.to_string(),
@@ -934,7 +934,12 @@ Use it like this.
 
         let chunks = service.chunk(md, "markdown");
         // Short content should be a single chunk
-        assert_eq!(chunks.len(), 1, "Short markdown should produce 1 chunk, got {}", chunks.len());
+        assert_eq!(
+            chunks.len(),
+            1,
+            "Short markdown should produce 1 chunk, got {}",
+            chunks.len()
+        );
         assert!(chunks[0].content.contains("## Installation"));
         assert!(chunks[0].content.contains("## Usage"));
     }
@@ -951,7 +956,11 @@ Use it like this.
         }
 
         let chunks = service.chunk(&md, "markdown");
-        assert!(chunks.len() >= 2, "Large markdown should split into multiple chunks, got {}", chunks.len());
+        assert!(
+            chunks.len() >= 2,
+            "Large markdown should split into multiple chunks, got {}",
+            chunks.len()
+        );
 
         // Each chunk should have reasonable byte offsets
         for chunk in &chunks {
@@ -973,7 +982,11 @@ Use it like this.
         let text = paragraph.repeat(150); // ~150 paragraphs, well over 16000 chars
 
         let chunks = service.chunk(&text, "text");
-        assert!(chunks.len() >= 2, "Expected multiple chunks, got {}", chunks.len());
+        assert!(
+            chunks.len() >= 2,
+            "Expected multiple chunks, got {}",
+            chunks.len()
+        );
         assert!(chunks.iter().all(|c| c.node_type == "text"));
 
         // Every chunk should have line numbers

@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::{AppState, Error, Result};
 use crate::middleware::{require_auth, require_project_read, require_project_write};
+use crate::{AppState, Error, Result};
 
 use super::normalize_path;
 
@@ -222,14 +222,8 @@ pub(crate) async fn setup_project_post_creation(
     }
 
     // Add the creating user as a member with write access
-    let _ = crate::db::add_project_member(
-        &state.db,
-        &project.id,
-        user_id,
-        "member",
-        Some(user_id),
-    )
-    .await;
+    let _ = crate::db::add_project_member(&state.db, &project.id, user_id, "member", Some(user_id))
+        .await;
 
     // Initialize Qdrant collection for project (non-blocking)
     match state
@@ -257,9 +251,15 @@ pub(crate) async fn setup_project_post_creation(
         )
         .await
         {
-            Ok(r) if r.is_created() => info!(project_slug = %project.slug, job_id, "Queued auto commit sync for new project"),
-            Ok(r) => info!(project_slug = %project.slug, existing_job_id = %r.job().id, "Commit sync already queued for project"),
-            Err(e) => warn!(error = %e, project_slug = %project.slug, "Failed to queue commit sync job"),
+            Ok(r) if r.is_created() => {
+                info!(project_slug = %project.slug, job_id, "Queued auto commit sync for new project")
+            }
+            Ok(r) => {
+                info!(project_slug = %project.slug, existing_job_id = %r.job().id, "Commit sync already queued for project")
+            }
+            Err(e) => {
+                warn!(error = %e, project_slug = %project.slug, "Failed to queue commit sync job")
+            }
         }
 
         // Clone and index all files for remote projects
@@ -279,7 +279,9 @@ pub(crate) async fn setup_project_post_creation(
                 info!(project_slug = %project.slug, existing_job_id = %r.job().id, "Reindex already queued for project");
                 reindex_job = Some(r.into_job());
             }
-            Err(e) => warn!(error = %e, project_slug = %project.slug, "Failed to queue reindex job"),
+            Err(e) => {
+                warn!(error = %e, project_slug = %project.slug, "Failed to queue reindex job")
+            }
         }
     }
 
@@ -360,7 +362,11 @@ pub(crate) async fn setup_project_post_creation(
     );
 
     PostCreationResult {
-        webhook_registered: if project.is_remote() { Some(webhook_registered_flag) } else { None },
+        webhook_registered: if project.is_remote() {
+            Some(webhook_registered_flag)
+        } else {
+            None
+        },
         reindex_job,
     }
 }
@@ -634,7 +640,11 @@ async fn list_projects(
                     .as_ref()
                     .and_then(|s| serde_json::from_str(s).ok())
                     .unwrap_or_default();
-                let webhook_registered = if p.is_remote() { Some(p.webhook_id.is_some()) } else { None };
+                let webhook_registered = if p.is_remote() {
+                    Some(p.webhook_id.is_some())
+                } else {
+                    None
+                };
                 ProjectResponse {
                     id: p.id.parse().unwrap_or_default(),
                     slug: p.slug,
@@ -699,7 +709,11 @@ async fn list_projects(
                 .as_ref()
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default();
-            let webhook_registered = if p.is_remote() { Some(p.webhook_id.is_some()) } else { None };
+            let webhook_registered = if p.is_remote() {
+                Some(p.webhook_id.is_some())
+            } else {
+                None
+            };
             ProjectResponse {
                 id: p.id.parse().unwrap_or_default(),
                 slug: p.slug,
@@ -804,9 +818,10 @@ async fn create_project(
     let (resolved_token, resolved_account_id) = if request.access_token.is_some() {
         (request.access_token, None)
     } else if let Some(ref account_id) = request.connected_account_id {
-        let account = crate::db::get_connected_account_for_user(&state.db, account_id, &auth.user_id)
-            .await
-            .unwrap_or(None);
+        let account =
+            crate::db::get_connected_account_for_user(&state.db, account_id, &auth.user_id)
+                .await
+                .unwrap_or(None);
         if let Some(account) = account {
             let token = crate::services::get_valid_token(&state.db, &account)
                 .await
@@ -885,7 +900,11 @@ async fn get_project(
         .await
         .unwrap_or(0) as u32;
 
-    let webhook_registered = if project.is_remote() { Some(project.webhook_id.is_some()) } else { None };
+    let webhook_registered = if project.is_remote() {
+        Some(project.webhook_id.is_some())
+    } else {
+        None
+    };
 
     Ok(Json(ProjectResponse {
         id: project.id.parse().unwrap_or_default(),
@@ -928,9 +947,14 @@ async fn update_project(
             || branch.starts_with('.')
             || branch.ends_with('.')
             || branch.ends_with(".lock")
-            || branch.contains(|c: char| c.is_ascii_control() || c == ' ' || c == '~' || c == '^' || c == ':')
+            || branch.contains(|c: char| {
+                c.is_ascii_control() || c == ' ' || c == '~' || c == '^' || c == ':'
+            })
         {
-            return Err(Error::Validation(format!("Invalid branch name: {}", branch)));
+            return Err(Error::Validation(format!(
+                "Invalid branch name: {}",
+                branch
+            )));
         }
     }
 
@@ -941,9 +965,10 @@ async fn update_project(
         .flatten();
 
     // Check if branch is changing (triggers reindex)
-    let branch_changed = request.remote_branch.as_ref().is_some_and(|new_branch| {
-        existing.remote_branch.as_deref() != Some(new_branch.as_str())
-    });
+    let branch_changed = request
+        .remote_branch
+        .as_ref()
+        .is_some_and(|new_branch| existing.remote_branch.as_deref() != Some(new_branch.as_str()));
 
     let input = crate::db::UpdateProject {
         slug: None, // Don't allow slug changes via this endpoint
@@ -989,7 +1014,11 @@ async fn update_project(
         .await
         .unwrap_or(0) as u32;
 
-    let webhook_registered = if project.is_remote() { Some(project.webhook_id.is_some()) } else { None };
+    let webhook_registered = if project.is_remote() {
+        Some(project.webhook_id.is_some())
+    } else {
+        None
+    };
 
     Ok(Json(ProjectResponse {
         id: project.id.parse().unwrap_or_default(),
@@ -1024,14 +1053,22 @@ async fn list_project_branches(
     let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
 
     if project.provider == "local" {
-        return Err(Error::Validation("Branch listing is not available for local projects".into()));
+        return Err(Error::Validation(
+            "Branch listing is not available for local projects".into(),
+        ));
     }
 
-    let account_id = project.connected_account_id.as_deref()
+    let account_id = project
+        .connected_account_id
+        .as_deref()
         .ok_or_else(|| Error::Validation("Project has no connected account".into()))?;
-    let owner = project.remote_owner.as_deref()
+    let owner = project
+        .remote_owner
+        .as_deref()
         .ok_or_else(|| Error::Validation("Project has no remote owner".into()))?;
-    let repo = project.remote_repo.as_deref()
+    let repo = project
+        .remote_repo
+        .as_deref()
         .ok_or_else(|| Error::Validation("Project has no remote repository".into()))?;
 
     let account = crate::db::get_connected_account(&state.db, account_id)
@@ -1079,11 +1116,9 @@ async fn delete_project(
     info!(project_id = %existing.id, slug = %existing.slug, "Deleting project and all associated data");
 
     // Notify services (e.g. FileWatcher) before data is removed
-    state.events.project_deleted(
-        &existing.id,
-        &existing.name,
-        &existing.provider,
-    );
+    state
+        .events
+        .project_deleted(&existing.id, &existing.name, &existing.provider);
 
     // Clean up webhook on the remote provider (best-effort)
     if existing.is_remote() {
@@ -1095,15 +1130,23 @@ async fn delete_project(
                 {
                     let result = match existing.provider.as_str() {
                         "github" => {
-                            state.github.delete_webhook(owner, repo, wh_id, &token).await
+                            state
+                                .github
+                                .delete_webhook(owner, repo, wh_id, &token)
+                                .await
                         }
                         "gitlab" => {
-                            state.gitlab.delete_webhook(owner, repo, wh_id, &token).await
+                            state
+                                .gitlab
+                                .delete_webhook(owner, repo, wh_id, &token)
+                                .await
                         }
                         _ => Ok(()),
                     };
                     match result {
-                        Ok(()) => info!(project_id = %existing.id, "Deleted webhook from remote provider"),
+                        Ok(()) => {
+                            info!(project_id = %existing.id, "Deleted webhook from remote provider")
+                        }
                         Err(e) => warn!(
                             project_id = %existing.id,
                             error = %e,
@@ -1165,32 +1208,74 @@ async fn get_project_stats(
     let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
 
     // Get total memories
-    let total_memories =
-        crate::db::count_project_memories(&state.db, &project.id).await? as u64;
+    let total_memories = crate::db::count_project_memories(&state.db, &project.id).await? as u64;
 
     // Get memories by type
     use crate::db::MemoryType;
     let memories_by_type = MemoryTypeCounts {
-        codebase: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Codebase).await.unwrap_or(0) as u64,
-        session: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Session).await.unwrap_or(0) as u64,
-        decision: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Decision).await.unwrap_or(0) as u64,
-        spec: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Spec).await.unwrap_or(0) as u64,
-        commit: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Commit).await.unwrap_or(0) as u64,
-        pr: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Pr).await.unwrap_or(0) as u64,
-        task: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Task).await.unwrap_or(0) as u64,
-        general: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::General).await.unwrap_or(0) as u64,
+        codebase: crate::db::count_project_memories_by_type(
+            &state.db,
+            &project.id,
+            MemoryType::Codebase,
+        )
+        .await
+        .unwrap_or(0) as u64,
+        session: crate::db::count_project_memories_by_type(
+            &state.db,
+            &project.id,
+            MemoryType::Session,
+        )
+        .await
+        .unwrap_or(0) as u64,
+        decision: crate::db::count_project_memories_by_type(
+            &state.db,
+            &project.id,
+            MemoryType::Decision,
+        )
+        .await
+        .unwrap_or(0) as u64,
+        spec: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Spec)
+            .await
+            .unwrap_or(0) as u64,
+        commit: crate::db::count_project_memories_by_type(
+            &state.db,
+            &project.id,
+            MemoryType::Commit,
+        )
+        .await
+        .unwrap_or(0) as u64,
+        pr: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Pr)
+            .await
+            .unwrap_or(0) as u64,
+        task: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Task)
+            .await
+            .unwrap_or(0) as u64,
+        general: crate::db::count_project_memories_by_type(
+            &state.db,
+            &project.id,
+            MemoryType::General,
+        )
+        .await
+        .unwrap_or(0) as u64,
     };
 
     // Get memories by source
     let memories_by_source = MemorySourceCounts {
-        file: crate::db::count_project_memories_by_source(&state.db, &project.id, "file").await.unwrap_or(0) as u64,
-        agent: crate::db::count_project_memories_by_source(&state.db, &project.id, "agent").await.unwrap_or(0) as u64,
-        git: crate::db::count_project_memories_by_source(&state.db, &project.id, "git").await.unwrap_or(0) as u64,
+        file: crate::db::count_project_memories_by_source(&state.db, &project.id, "file")
+            .await
+            .unwrap_or(0) as u64,
+        agent: crate::db::count_project_memories_by_source(&state.db, &project.id, "agent")
+            .await
+            .unwrap_or(0) as u64,
+        git: crate::db::count_project_memories_by_source(&state.db, &project.id, "git")
+            .await
+            .unwrap_or(0) as u64,
     };
 
     // Get total links
-    let total_links =
-        crate::db::count_project_links(&state.db, &project.id).await.unwrap_or(0) as u64;
+    let total_links = crate::db::count_project_links(&state.db, &project.id)
+        .await
+        .unwrap_or(0) as u64;
 
     // Get vector count from Qdrant
     let total_vectors = state
@@ -1248,31 +1333,74 @@ async fn get_project_status(
     // ========================================================================
     // Database Stats
     // ========================================================================
-    let total_memories =
-        crate::db::count_project_memories(&state.db, &project.id).await? as u64;
+    let total_memories = crate::db::count_project_memories(&state.db, &project.id).await? as u64;
 
     use crate::db::MemoryType;
     let memories_by_type = MemoryTypeCounts {
-        codebase: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Codebase).await.unwrap_or(0) as u64,
-        session: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Session).await.unwrap_or(0) as u64,
-        decision: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Decision).await.unwrap_or(0) as u64,
-        spec: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Spec).await.unwrap_or(0) as u64,
-        commit: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Commit).await.unwrap_or(0) as u64,
-        pr: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Pr).await.unwrap_or(0) as u64,
-        task: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Task).await.unwrap_or(0) as u64,
-        general: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::General).await.unwrap_or(0) as u64,
+        codebase: crate::db::count_project_memories_by_type(
+            &state.db,
+            &project.id,
+            MemoryType::Codebase,
+        )
+        .await
+        .unwrap_or(0) as u64,
+        session: crate::db::count_project_memories_by_type(
+            &state.db,
+            &project.id,
+            MemoryType::Session,
+        )
+        .await
+        .unwrap_or(0) as u64,
+        decision: crate::db::count_project_memories_by_type(
+            &state.db,
+            &project.id,
+            MemoryType::Decision,
+        )
+        .await
+        .unwrap_or(0) as u64,
+        spec: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Spec)
+            .await
+            .unwrap_or(0) as u64,
+        commit: crate::db::count_project_memories_by_type(
+            &state.db,
+            &project.id,
+            MemoryType::Commit,
+        )
+        .await
+        .unwrap_or(0) as u64,
+        pr: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Pr)
+            .await
+            .unwrap_or(0) as u64,
+        task: crate::db::count_project_memories_by_type(&state.db, &project.id, MemoryType::Task)
+            .await
+            .unwrap_or(0) as u64,
+        general: crate::db::count_project_memories_by_type(
+            &state.db,
+            &project.id,
+            MemoryType::General,
+        )
+        .await
+        .unwrap_or(0) as u64,
     };
 
     let memories_by_source = MemorySourceCounts {
-        file: crate::db::count_project_memories_by_source(&state.db, &project.id, "file").await.unwrap_or(0) as u64,
-        agent: crate::db::count_project_memories_by_source(&state.db, &project.id, "agent").await.unwrap_or(0) as u64,
-        git: crate::db::count_project_memories_by_source(&state.db, &project.id, "git").await.unwrap_or(0) as u64,
+        file: crate::db::count_project_memories_by_source(&state.db, &project.id, "file")
+            .await
+            .unwrap_or(0) as u64,
+        agent: crate::db::count_project_memories_by_source(&state.db, &project.id, "agent")
+            .await
+            .unwrap_or(0) as u64,
+        git: crate::db::count_project_memories_by_source(&state.db, &project.id, "git")
+            .await
+            .unwrap_or(0) as u64,
     };
 
-    let total_links =
-        crate::db::count_project_links(&state.db, &project.id).await.unwrap_or(0) as u64;
-    let total_attachments =
-        crate::db::count_project_attachments(&state.db, &project.id).await.unwrap_or(0) as u64;
+    let total_links = crate::db::count_project_links(&state.db, &project.id)
+        .await
+        .unwrap_or(0) as u64;
+    let total_attachments = crate::db::count_project_attachments(&state.db, &project.id)
+        .await
+        .unwrap_or(0) as u64;
 
     // Estimate database size (rough calculation based on row counts)
     let estimated_db_size = (total_memories * 2048) + (total_links * 128);
@@ -1320,13 +1448,51 @@ async fn get_project_status(
 
     use crate::db::JobType;
     let jobs_by_type = JobTypeCounts {
-        index_repo: crate::db::count_project_jobs_by_type(&state.db, &project.id, JobType::IndexRepo).await.unwrap_or(0) as u64,
-        reindex_repo: crate::db::count_project_jobs_by_type(&state.db, &project.id, JobType::ReindexRepo).await.unwrap_or(0) as u64,
-        index_history: crate::db::count_project_jobs_by_type(&state.db, &project.id, JobType::IndexHistory).await.unwrap_or(0) as u64,
-        sync_metadata: crate::db::count_project_jobs_by_type(&state.db, &project.id, JobType::SyncMetadata).await.unwrap_or(0) as u64,
-        process_webhook: crate::db::count_project_jobs_by_type(&state.db, &project.id, JobType::ProcessWebhook).await.unwrap_or(0) as u64,
-        generate_summary: crate::db::count_project_jobs_by_type(&state.db, &project.id, JobType::GenerateSummary).await.unwrap_or(0) as u64,
-        custom: crate::db::count_project_jobs_by_type(&state.db, &project.id, JobType::Custom).await.unwrap_or(0) as u64,
+        index_repo: crate::db::count_project_jobs_by_type(
+            &state.db,
+            &project.id,
+            JobType::IndexRepo,
+        )
+        .await
+        .unwrap_or(0) as u64,
+        reindex_repo: crate::db::count_project_jobs_by_type(
+            &state.db,
+            &project.id,
+            JobType::ReindexRepo,
+        )
+        .await
+        .unwrap_or(0) as u64,
+        index_history: crate::db::count_project_jobs_by_type(
+            &state.db,
+            &project.id,
+            JobType::IndexHistory,
+        )
+        .await
+        .unwrap_or(0) as u64,
+        sync_metadata: crate::db::count_project_jobs_by_type(
+            &state.db,
+            &project.id,
+            JobType::SyncMetadata,
+        )
+        .await
+        .unwrap_or(0) as u64,
+        process_webhook: crate::db::count_project_jobs_by_type(
+            &state.db,
+            &project.id,
+            JobType::ProcessWebhook,
+        )
+        .await
+        .unwrap_or(0) as u64,
+        generate_summary: crate::db::count_project_jobs_by_type(
+            &state.db,
+            &project.id,
+            JobType::GenerateSummary,
+        )
+        .await
+        .unwrap_or(0) as u64,
+        custom: crate::db::count_project_jobs_by_type(&state.db, &project.id, JobType::Custom)
+            .await
+            .unwrap_or(0) as u64,
     };
 
     let job_stats = JobStats {
@@ -1408,12 +1574,8 @@ async fn get_project_status(
     // ========================================================================
     // Indexing Status
     // ========================================================================
-    let running_index_job = crate::db::get_running_project_job(
-        &state.db,
-        &project.id,
-        JobType::ReindexRepo,
-    )
-    .await?;
+    let running_index_job =
+        crate::db::get_running_project_job(&state.db, &project.id, JobType::ReindexRepo).await?;
 
     let (indexing_in_progress, current_job_id, index_progress) = match &running_index_job {
         Some(job) => {
@@ -1433,7 +1595,9 @@ async fn get_project_status(
     let last_index_job = crate::db::list_project_jobs(&state.db, &project.id, 50, 0)
         .await?
         .into_iter()
-        .find(|j| (j.job_type == "reindex_repo" || j.job_type == "index_repo") && j.status == "completed");
+        .find(|j| {
+            (j.job_type == "reindex_repo" || j.job_type == "index_repo") && j.status == "completed"
+        });
 
     let (last_indexed_at, last_duration_secs) = match last_index_job {
         Some(job) => {
@@ -1482,10 +1646,16 @@ async fn get_project_status(
     // The sync_status fields (expected_count, vector_count, difference) are already
     // exposed in the API response for the UI to show as a percentage.
     if job_stats_raw.failed_24h > 0 {
-        issues.push(format!("{} failed jobs in last 24h", job_stats_raw.failed_24h));
+        issues.push(format!(
+            "{} failed jobs in last 24h",
+            job_stats_raw.failed_24h
+        ));
     }
     if job_stats_raw.paused > 0 {
-        issues.push(format!("{} jobs paused (waiting for resources)", job_stats_raw.paused));
+        issues.push(format!(
+            "{} jobs paused (waiting for resources)",
+            job_stats_raw.paused
+        ));
     }
 
     let health_status = if issues.is_empty() {
@@ -1511,7 +1681,9 @@ async fn get_project_status(
     // Timestamps
     // ========================================================================
     // Get last memory created timestamp
-    let last_memory = crate::db::get_latest_project_memory(&state.db, &project.id).await.ok();
+    let last_memory = crate::db::get_latest_project_memory(&state.db, &project.id)
+        .await
+        .ok();
     let last_memory_created_at = last_memory.map(|m| parse_datetime(&m.created_at));
 
     let timestamps = ProjectTimestamps {
@@ -1603,7 +1775,13 @@ fn count_indexable_files(
 
     let mut count = 0u64;
     let root_path = std::path::Path::new(root);
-    visit_dir(root_path, root_path, include_patterns, exclude_patterns, &mut count);
+    visit_dir(
+        root_path,
+        root_path,
+        include_patterns,
+        exclude_patterns,
+        &mut count,
+    );
     Some(count)
 }
 
@@ -1970,8 +2148,7 @@ async fn list_group_members(
     Path(project_id): Path<String>,
 ) -> Result<Json<ListGroupMembersResponse>> {
     let project = crate::db::get_project_by_id_or_slug(&state.db, &project_id).await?;
-    let members =
-        crate::db::list_project_group_members_with_groups(&state.db, &project.id).await?;
+    let members = crate::db::list_project_group_members_with_groups(&state.db, &project.id).await?;
 
     let group_members: Vec<GroupMemberResponse> = members
         .into_iter()
@@ -2118,8 +2295,7 @@ async fn remove_group_member(
 ) -> Result<Json<serde_json::Value>> {
     let project = crate::db::get_project_by_id_or_slug(&state.db, &project_id).await?;
 
-    let removed =
-        crate::db::remove_project_group_member(&state.db, &project.id, &group_id).await?;
+    let removed = crate::db::remove_project_group_member(&state.db, &project.id, &group_id).await?;
 
     if !removed {
         return Err(Error::NotFound(format!(
@@ -2322,7 +2498,10 @@ async fn reindex_project(
             existing_job_id = %job.id,
             "Reindex already queued for project"
         );
-        format!("Reindex already in progress for project {} (job {})", project.slug, job.id)
+        format!(
+            "Reindex already in progress for project {} (job {})",
+            project.slug, job.id
+        )
     };
 
     Ok(Json(ReindexResponse {
@@ -2373,7 +2552,10 @@ async fn sync_project(
                     existing_job_id = %job.id,
                     "Index already queued for local project"
                 );
-                format!("Index already in progress for project {} (job {})", project.slug, job.id)
+                format!(
+                    "Index already in progress for project {} (job {})",
+                    project.slug, job.id
+                )
             };
 
             Ok(Json(SyncResponse {
@@ -2385,12 +2567,14 @@ async fn sync_project(
         }
         "github" | "gitlab" => {
             // For remote providers, sync with the remote
-            let owner = project.remote_owner.as_deref().ok_or_else(|| {
-                Error::Validation("Remote owner not configured".to_string())
-            })?;
-            let repo = project.remote_repo.as_deref().ok_or_else(|| {
-                Error::Validation("Remote repo not configured".to_string())
-            })?;
+            let owner = project
+                .remote_owner
+                .as_deref()
+                .ok_or_else(|| Error::Validation("Remote owner not configured".to_string()))?;
+            let repo = project
+                .remote_repo
+                .as_deref()
+                .ok_or_else(|| Error::Validation("Remote repo not configured".to_string()))?;
             let branch = project.remote_branch.as_deref().unwrap_or("main");
             let token = project.access_token.as_deref().unwrap_or("");
 
@@ -2415,7 +2599,8 @@ async fn sync_project(
 
             // Update last_commit_sha
             if let Some(newest) = commits.first() {
-                crate::db::update_project_sync(&state.db, &project.id, Some(&newest.sha), None).await?;
+                crate::db::update_project_sync(&state.db, &project.id, Some(&newest.sha), None)
+                    .await?;
             }
 
             // Queue index job (deduplicated)
@@ -2674,8 +2859,18 @@ async fn register_webhook(
     if let Some(ref webhook_id_str) = project.webhook_id {
         if let Ok(wh_id) = webhook_id_str.parse::<i64>() {
             let _ = match project.provider.as_str() {
-                "github" => state.github.delete_webhook(&owner, &repo, wh_id, &token).await,
-                "gitlab" => state.gitlab.delete_webhook(&owner, &repo, wh_id, &token).await,
+                "github" => {
+                    state
+                        .github
+                        .delete_webhook(&owner, &repo, wh_id, &token)
+                        .await
+                }
+                "gitlab" => {
+                    state
+                        .gitlab
+                        .delete_webhook(&owner, &repo, wh_id, &token)
+                        .await
+                }
                 _ => Ok(()),
             };
         }
@@ -2707,8 +2902,13 @@ async fn register_webhook(
 
     match result {
         Ok(wh_id) => {
-            crate::db::set_webhook_info(&state.db, &project.id, Some(&wh_id), Some(&webhook_secret))
-                .await?;
+            crate::db::set_webhook_info(
+                &state.db,
+                &project.id,
+                Some(&wh_id),
+                Some(&webhook_secret),
+            )
+            .await?;
 
             info!(
                 project_slug = %project.slug,
@@ -2722,10 +2922,7 @@ async fn register_webhook(
                 "webhook_url": webhook_url,
             })))
         }
-        Err(e) => Err(Error::Webhook(format!(
-            "Failed to register webhook: {}",
-            e
-        ))),
+        Err(e) => Err(Error::Webhook(format!("Failed to register webhook: {}", e))),
     }
 }
 
@@ -2760,8 +2957,18 @@ async fn delete_webhook(
 
     if let (Some(owner), Some(repo)) = (&project.remote_owner, &project.remote_repo) {
         let result = match project.provider.as_str() {
-            "github" => state.github.delete_webhook(owner, repo, wh_id, &token).await,
-            "gitlab" => state.gitlab.delete_webhook(owner, repo, wh_id, &token).await,
+            "github" => {
+                state
+                    .github
+                    .delete_webhook(owner, repo, wh_id, &token)
+                    .await
+            }
+            "gitlab" => {
+                state
+                    .gitlab
+                    .delete_webhook(owner, repo, wh_id, &token)
+                    .await
+            }
             _ => Ok(()),
         };
 

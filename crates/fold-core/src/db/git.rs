@@ -150,14 +150,12 @@ pub async fn get_git_commit_by_sha(
     project_id: &str,
     sha: &str,
 ) -> Result<Option<GitCommit>> {
-    sqlx::query_as::<_, GitCommit>(
-        "SELECT * FROM git_commits WHERE project_id = ? AND sha = ?",
-    )
-    .bind(project_id)
-    .bind(sha)
-    .fetch_optional(pool)
-    .await
-    .map_err(Error::Database)
+    sqlx::query_as::<_, GitCommit>("SELECT * FROM git_commits WHERE project_id = ? AND sha = ?")
+        .bind(project_id)
+        .bind(sha)
+        .fetch_optional(pool)
+        .await
+        .map_err(Error::Database)
 }
 
 /// List commits for a project.

@@ -295,12 +295,7 @@ impl EventBroadcaster {
     }
 
     /// Emit a project deleted event.
-    pub fn project_deleted(
-        &self,
-        project_id: &str,
-        project_name: &str,
-        provider: &str,
-    ) {
+    pub fn project_deleted(&self, project_id: &str, project_name: &str, provider: &str) {
         self.emit(FoldEvent::ProjectDeleted(ProjectLifecycleEvent {
             project_id: project_id.to_string(),
             project_name: project_name.to_string(),

@@ -461,7 +461,12 @@ async fn list_memories(
     let required_tags: Vec<String> = query
         .tags
         .as_ref()
-        .map(|t| t.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+        .map(|t| {
+            t.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
 
     // Build filter (without tag - we'll filter in-memory for AND logic)
@@ -506,7 +511,9 @@ async fn list_memories(
         memories.retain(|m| {
             let memory_tags = m.tags_vec();
             required_tags.iter().all(|required_tag| {
-                memory_tags.iter().any(|t| t.eq_ignore_ascii_case(required_tag))
+                memory_tags
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(required_tag))
             })
         });
     }
@@ -544,7 +551,8 @@ async fn create_memory(
     // Git-sourced projects do not allow agent memory writes
     if db_project.is_remote() {
         return Err(Error::Validation(
-            "Cannot add memories to git-sourced projects. Memories are managed by the indexer.".into(),
+            "Cannot add memories to git-sourced projects. Memories are managed by the indexer."
+                .into(),
         ));
     }
 
@@ -633,7 +641,8 @@ async fn update_memory(
     // Git-sourced projects do not allow agent memory writes
     if project.is_remote() {
         return Err(Error::Validation(
-            "Cannot update memories on git-sourced projects. Memories are managed by the indexer.".into(),
+            "Cannot update memories on git-sourced projects. Memories are managed by the indexer."
+                .into(),
         ));
     }
 
@@ -652,7 +661,12 @@ async fn update_memory(
     // Use memory service which handles both SQLite and fold/ storage
     let memory = state
         .memory
-        .update(&project.id, &project.slug, &path.memory_id.to_string(), update)
+        .update(
+            &project.id,
+            &project.slug,
+            &path.memory_id.to_string(),
+            update,
+        )
         .await?;
 
     Ok(Json(memory_to_response_from_model(memory)))
@@ -672,7 +686,8 @@ async fn delete_memory(
     // Git-sourced projects do not allow agent memory writes
     if project.is_remote() {
         return Err(Error::Validation(
-            "Cannot delete memories on git-sourced projects. Memories are managed by the indexer.".into(),
+            "Cannot delete memories on git-sourced projects. Memories are managed by the indexer."
+                .into(),
         ));
     }
 
@@ -738,7 +753,8 @@ async fn search_memories(
         .filter(|r| {
             // Check source filter
             if let Some(source) = request.source {
-                let matches_source = r.memory
+                let matches_source = r
+                    .memory
                     .source
                     .as_deref()
                     .and_then(MemorySource::from_str)
@@ -1054,30 +1070,30 @@ async fn download_source_file(
     }
 
     // Check if memory has a file_path
-    let file_path = memory.file_path.ok_or_else(|| {
-        Error::NotFound("Memory does not have an associated source file".into())
-    })?;
+    let file_path = memory
+        .file_path
+        .ok_or_else(|| Error::NotFound("Memory does not have an associated source file".into()))?;
 
     // Build the full path: project_root + file_path
     let project_root = std::path::PathBuf::from(&project.root_path);
     let full_path = project_root.join(&file_path);
 
     // Security: ensure the resolved path is within the project root
-    let canonical_root = project_root.canonicalize().map_err(|e| {
-        Error::Internal(format!("Failed to resolve project root: {}", e))
-    })?;
-    let canonical_path = full_path.canonicalize().map_err(|_| {
-        Error::NotFound(format!("Source file not found: {}", file_path))
-    })?;
+    let canonical_root = project_root
+        .canonicalize()
+        .map_err(|e| Error::Internal(format!("Failed to resolve project root: {}", e)))?;
+    let canonical_path = full_path
+        .canonicalize()
+        .map_err(|_| Error::NotFound(format!("Source file not found: {}", file_path)))?;
 
     if !canonical_path.starts_with(&canonical_root) {
         return Err(Error::Validation("Invalid file path".into()));
     }
 
     // Read the file
-    let content = tokio::fs::read(&canonical_path).await.map_err(|e| {
-        Error::NotFound(format!("Failed to read source file: {}", e))
-    })?;
+    let content = tokio::fs::read(&canonical_path)
+        .await
+        .map_err(|e| Error::NotFound(format!("Failed to read source file: {}", e)))?;
 
     // Determine content type based on file extension
     let content_type = mime_guess::from_path(&file_path)

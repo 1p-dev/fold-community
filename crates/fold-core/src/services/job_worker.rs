@@ -151,7 +151,10 @@ impl JobWorker {
         // These are orphaned — the worker that claimed them no longer exists.
         match db::reset_running_jobs(&self.inner.db).await {
             Ok(count) if count > 0 => {
-                warn!(count, "Reset orphaned running jobs to pending after restart");
+                warn!(
+                    count,
+                    "Reset orphaned running jobs to pending after restart"
+                );
             }
             Ok(_) => {}
             Err(e) => {
@@ -356,7 +359,9 @@ impl JobWorker {
         // Track indexing jobs separately
         let is_indexing = Self::is_indexing_job(&job.job_type);
         if is_indexing {
-            self.inner.active_indexing_jobs.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .active_indexing_jobs
+                .fetch_add(1, Ordering::Relaxed);
         }
 
         // Spawn job processing (don't block the loop)
@@ -474,7 +479,10 @@ impl JobWorker {
             // Decrement active job count
             *worker.inner.active_jobs.write().await -= 1;
             if is_indexing {
-                worker.inner.active_indexing_jobs.fetch_sub(1, Ordering::Relaxed);
+                worker
+                    .inner
+                    .active_indexing_jobs
+                    .fetch_sub(1, Ordering::Relaxed);
             }
         });
 
@@ -598,7 +606,10 @@ impl JobWorker {
 
     /// Process webhook job (legacy — webhooks now create IndexRepo jobs directly).
     async fn process_webhook(&self, job_id: &str) -> Result<()> {
-        warn!(job_id, "Legacy ProcessWebhook job type — webhooks now create IndexRepo jobs directly");
+        warn!(
+            job_id,
+            "Legacy ProcessWebhook job type — webhooks now create IndexRepo jobs directly"
+        );
         self.log_job(
             job_id,
             LogLevel::Warn,
@@ -830,8 +841,13 @@ impl JobWorker {
 
         for (i, file_path) in files.iter().enumerate() {
             // Check cancellation every 10 files
-            if i % 10 == 0 && db::is_job_cancelled(&self.inner.db, job_id).await.unwrap_or(false) {
-                self.log_job(job_id, LogLevel::Info, "Job cancelled by user").await?;
+            if i % 10 == 0
+                && db::is_job_cancelled(&self.inner.db, job_id)
+                    .await
+                    .unwrap_or(false)
+            {
+                self.log_job(job_id, LogLevel::Info, "Job cancelled by user")
+                    .await?;
                 return Err(Error::Internal("CANCELLED".to_string()));
             }
 
@@ -884,7 +900,9 @@ impl JobWorker {
             LogLevel::Info,
             &format!(
                 "Indexed {} files, deleted {} memories from {}",
-                total, deleted, project.full_name()
+                total,
+                deleted,
+                project.full_name()
             ),
         )
         .await?;
@@ -965,7 +983,11 @@ impl JobWorker {
         self.log_job(
             job_id,
             LogLevel::Info,
-            &format!("Starting reindex for {} from {}", project.full_name(), local_path),
+            &format!(
+                "Starting reindex for {} from {}",
+                project.full_name(),
+                local_path
+            ),
         )
         .await?;
 
@@ -1011,8 +1033,12 @@ impl JobWorker {
         // Update the HEAD SHA after pulling (if it's a git repo)
         if let Ok(sha) = self.inner.git_local.get_head_sha(&path).await {
             db::update_project_indexed(&self.inner.db, &project.id, Some(&sha)).await?;
-            self.log_job(job_id, LogLevel::Info, &format!("Updated HEAD to {}", &sha[..8]))
-                .await?;
+            self.log_job(
+                job_id,
+                LogLevel::Info,
+                &format!("Updated HEAD to {}", &sha[..8]),
+            )
+            .await?;
         }
 
         // Create a temporary project with the local path set
@@ -1047,8 +1073,12 @@ impl JobWorker {
             .await?;
         }
 
-        self.log_job(job_id, LogLevel::Info, "Scanning files and generating embeddings...")
-            .await?;
+        self.log_job(
+            job_id,
+            LogLevel::Info,
+            "Scanning files and generating embeddings...",
+        )
+        .await?;
 
         // Set up cooperative cancellation: poll DB status every 2 seconds
         let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1058,7 +1088,10 @@ impl JobWorker {
         let cancel_handle = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                if db::is_job_cancelled(&cancel_db, &cancel_job_id).await.unwrap_or(false) {
+                if db::is_job_cancelled(&cancel_db, &cancel_job_id)
+                    .await
+                    .unwrap_or(false)
+                {
                     cancel_flag_writer.store(true, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
@@ -1079,21 +1112,19 @@ impl JobWorker {
 
         // Check if we were cancelled
         if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-            self.log_job(job_id, LogLevel::Info, "Job cancelled by user").await?;
+            self.log_job(job_id, LogLevel::Info, "Job cancelled by user")
+                .await?;
             return Err(Error::Internal("CANCELLED".to_string()));
         }
 
-        match result
-        {
+        match result {
             Ok(result) => {
                 self.log_job(
                     job_id,
                     LogLevel::Info,
                     &format!(
                         "Reindex complete: {} files indexed, {} skipped, {} errors",
-                        result.indexed_files,
-                        result.skipped_files,
-                        result.errors
+                        result.indexed_files, result.skipped_files, result.errors
                     ),
                 )
                 .await?;
@@ -1107,12 +1138,8 @@ impl JobWorker {
                 .await?;
             }
             Err(e) => {
-                self.log_job(
-                    job_id,
-                    LogLevel::Error,
-                    &format!("Reindex failed: {}", e),
-                )
-                .await?;
+                self.log_job(job_id, LogLevel::Error, &format!("Reindex failed: {}", e))
+                    .await?;
                 return Err(e);
             }
         }
@@ -1139,12 +1166,14 @@ impl JobWorker {
         );
 
         // Get remote repo info
-        let owner = project.remote_owner.as_deref().ok_or_else(|| {
-            Error::Internal("Project has no remote_owner configured".into())
-        })?;
-        let repo = project.remote_repo.as_deref().ok_or_else(|| {
-            Error::Internal("Project has no remote_repo configured".into())
-        })?;
+        let owner = project
+            .remote_owner
+            .as_deref()
+            .ok_or_else(|| Error::Internal("Project has no remote_owner configured".into()))?;
+        let repo = project
+            .remote_repo
+            .as_deref()
+            .ok_or_else(|| Error::Internal("Project has no remote_repo configured".into()))?;
         let branch = project.remote_branch.as_deref().unwrap_or("main");
         let access_token = self.resolve_project_token(&project).await?;
 
@@ -1152,14 +1181,7 @@ impl JobWorker {
         let commits = self
             .inner
             .github
-            .get_commits(
-                owner,
-                repo,
-                Some(branch),
-                None,
-                100,
-                &access_token,
-            )
+            .get_commits(owner, repo, Some(branch), None, 100, &access_token)
             .await
             .map_err(|e| Error::Internal(format!("Failed to get commits: {}", e)))?;
 
@@ -1167,8 +1189,13 @@ impl JobWorker {
 
         for (i, commit) in commits.iter().enumerate() {
             // Check cancellation every 10 commits
-            if i % 10 == 0 && db::is_job_cancelled(&self.inner.db, job_id).await.unwrap_or(false) {
-                self.log_job(job_id, LogLevel::Info, "Job cancelled by user").await?;
+            if i % 10 == 0
+                && db::is_job_cancelled(&self.inner.db, job_id)
+                    .await
+                    .unwrap_or(false)
+            {
+                self.log_job(job_id, LogLevel::Info, "Job cancelled by user")
+                    .await?;
                 return Err(Error::Internal("CANCELLED".to_string()));
             }
 
@@ -1226,12 +1253,14 @@ impl JobWorker {
             return Ok(());
         }
 
-        let owner = project.remote_owner.as_deref().ok_or_else(|| {
-            Error::Internal("Project has no remote_owner configured".into())
-        })?;
-        let repo = project.remote_repo.as_deref().ok_or_else(|| {
-            Error::Internal("Project has no remote_repo configured".into())
-        })?;
+        let owner = project
+            .remote_owner
+            .as_deref()
+            .ok_or_else(|| Error::Internal("Project has no remote_owner configured".into()))?;
+        let repo = project
+            .remote_repo
+            .as_deref()
+            .ok_or_else(|| Error::Internal("Project has no remote_repo configured".into()))?;
         let branch = project.remote_branch.as_deref().unwrap_or("main");
         let access_token = self.resolve_project_token(&project).await?;
 
@@ -1242,10 +1271,7 @@ impl JobWorker {
             .and_then(|p| serde_json::from_str(p).ok())
             .unwrap_or_default();
 
-        let limit = payload
-            .get("limit")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(100) as u32;
+        let limit = payload.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as u32;
 
         let since = payload
             .get("since")
@@ -1262,7 +1288,11 @@ impl JobWorker {
         self.log_job(
             job_id,
             LogLevel::Info,
-            &format!("Fetching up to {} commits from {}", limit, project.full_name()),
+            &format!(
+                "Fetching up to {} commits from {}",
+                limit,
+                project.full_name()
+            ),
         )
         .await?;
 
@@ -1342,7 +1372,10 @@ impl JobWorker {
             self.log_job(
                 job_id,
                 LogLevel::Info,
-                &format!("Skipped metadata sync for remote project {}", project.full_name()),
+                &format!(
+                    "Skipped metadata sync for remote project {}",
+                    project.full_name()
+                ),
             )
             .await?;
             return Ok(());

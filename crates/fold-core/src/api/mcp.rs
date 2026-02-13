@@ -375,7 +375,9 @@ async fn handle_mcp_post(
             // Route to existing handlers
             let response = match request.method.as_str() {
                 "tools/list" => handle_tools_list(&state, &auth, request.id.clone()).await,
-                "tools/call" => handle_tools_call(&state, &auth, request.id.clone(), request.params).await,
+                "tools/call" => {
+                    handle_tools_call(&state, &auth, request.id.clone(), request.params).await
+                }
                 "resources/list" => handle_resources_list(request.id.clone()),
                 "resources/read" => handle_resources_read(request.id.clone(), request.params),
                 _ => JsonRpcResponse::error(
@@ -727,9 +729,15 @@ async fn handle_tools_call(
     let write_tools = ["memory_add", "memory_update", "memory_delete"];
     let read_tools = ["project_stats", "file_read"];
 
-    if write_tools.contains(&call_params.name.as_str()) || read_tools.contains(&call_params.name.as_str()) {
+    if write_tools.contains(&call_params.name.as_str())
+        || read_tools.contains(&call_params.name.as_str())
+    {
         // Extract project from arguments
-        if let Some(project_ref) = call_params.arguments.get("project").and_then(|v| v.as_str()) {
+        if let Some(project_ref) = call_params
+            .arguments
+            .get("project")
+            .and_then(|v| v.as_str())
+        {
             // Get project
             let project = match db::get_project_by_id_or_slug(&state.db, project_ref).await {
                 Ok(p) => p,
@@ -756,12 +764,15 @@ async fn handle_tools_call(
             // Admin has access to everything
             if !auth.is_admin {
                 // Check project membership
-                let membership = db::get_project_member(&state.db, &project.id, &auth.user_id).await;
+                let membership =
+                    db::get_project_member(&state.db, &project.id, &auth.user_id).await;
 
                 match membership {
                     Ok(Some(member)) => {
                         // For write tools, require member role (not just viewer)
-                        if write_tools.contains(&call_params.name.as_str()) && member.role != "member" {
+                        if write_tools.contains(&call_params.name.as_str())
+                            && member.role != "member"
+                        {
                             return JsonRpcResponse::error(
                                 id,
                                 INVALID_PARAMS,
@@ -790,7 +801,9 @@ async fn handle_tools_call(
         "connect_account" => execute_connect_account(auth, call_params.arguments).await,
         "list_repos" => execute_list_repos(state, auth, call_params.arguments).await,
         "list_branches" => execute_list_branches(state, auth, call_params.arguments).await,
-        "github_project_create" => execute_github_project_create(state, auth, call_params.arguments).await,
+        "github_project_create" => {
+            execute_github_project_create(state, auth, call_params.arguments).await
+        }
         "project_stats" => execute_project_stats(state, call_params.arguments).await,
         "memory_add" => execute_memory_add(state, call_params.arguments).await,
         "memory_search" => execute_memory_search(state, call_params.arguments).await,
@@ -853,13 +866,9 @@ async fn execute_file_read(state: &AppState, args: Value) -> Result<String> {
         numbered: params.numbered.unwrap_or(false),
     };
 
-    let result = super::files::read_file_from_project(
-        &state.db,
-        &params.project,
-        &params.path,
-        read_params,
-    )
-    .await?;
+    let result =
+        super::files::read_file_from_project(&state.db, &params.project, &params.path, read_params)
+            .await?;
 
     if result.is_binary {
         Ok(serde_json::to_string_pretty(&serde_json::json!({
@@ -946,7 +955,9 @@ async fn execute_project_stats(state: &AppState, args: Value) -> Result<String> 
     });
 
     // Get total links
-    let total_links = db::count_project_links(&state.db, &project.id).await.unwrap_or(0) as u64;
+    let total_links = db::count_project_links(&state.db, &project.id)
+        .await
+        .unwrap_or(0) as u64;
 
     // Get vector count from Qdrant
     let total_vectors = state
@@ -1051,10 +1062,7 @@ async fn execute_connect_account(
     ) {
         if let Some(ref app_slug) = provider_config.app_slug {
             // GitHub App: link to manage installations
-            let manage_url = format!(
-                "https://github.com/apps/{}/installations/new",
-                app_slug
-            );
+            let manage_url = format!("https://github.com/apps/{}/installations/new", app_slug);
             result["manage_installations_url"] = serde_json::Value::String(manage_url);
             result["manage_hint"] = serde_json::Value::String(
                 "If repos from certain GitHub organisations are missing, use manage_installations_url to install the Fold app on those orgs with 'All repositories' selected. Then reconnect using connect_url.".into()
@@ -1088,13 +1096,12 @@ async fn execute_list_repos(
 
     let params: Params = serde_json::from_value(args)?;
 
-    let account = db::get_connected_account_for_user(
-        &state.db,
-        &params.connected_account_id,
-        &auth.user_id,
-    )
-    .await?
-    .ok_or_else(|| Error::NotFound(format!("Connection {}", params.connected_account_id)))?;
+    let account =
+        db::get_connected_account_for_user(&state.db, &params.connected_account_id, &auth.user_id)
+            .await?
+            .ok_or_else(|| {
+                Error::NotFound(format!("Connection {}", params.connected_account_id))
+            })?;
 
     let token = crate::services::get_valid_token(&state.db, &account).await?;
 
@@ -1150,13 +1157,12 @@ async fn execute_list_branches(
 
     let params: Params = serde_json::from_value(args)?;
 
-    let account = db::get_connected_account_for_user(
-        &state.db,
-        &params.connected_account_id,
-        &auth.user_id,
-    )
-    .await?
-    .ok_or_else(|| Error::NotFound(format!("Connection {}", params.connected_account_id)))?;
+    let account =
+        db::get_connected_account_for_user(&state.db, &params.connected_account_id, &auth.user_id)
+            .await?
+            .ok_or_else(|| {
+                Error::NotFound(format!("Connection {}", params.connected_account_id))
+            })?;
 
     let token = crate::services::get_valid_token(&state.db, &account).await?;
 
@@ -1209,14 +1215,22 @@ async fn execute_github_project_create(
             || branch.starts_with('.')
             || branch.ends_with('.')
             || branch.ends_with(".lock")
-            || branch.contains(|c: char| c.is_ascii_control() || c == ' ' || c == '~' || c == '^' || c == ':')
+            || branch.contains(|c: char| {
+                c.is_ascii_control() || c == ' ' || c == '~' || c == '^' || c == ':'
+            })
         {
-            return Err(Error::Validation(format!("Invalid branch name: {}", branch)));
+            return Err(Error::Validation(format!(
+                "Invalid branch name: {}",
+                branch
+            )));
         }
     }
 
     // Parse owner/repo from URL
-    let url = params.repo_url.trim_end_matches('/').trim_end_matches(".git");
+    let url = params
+        .repo_url
+        .trim_end_matches('/')
+        .trim_end_matches(".git");
     let parts: Vec<&str> = url.split('/').collect();
     if parts.len() < 2 {
         return Err(Error::Validation("Invalid GitHub URL format".into()));
@@ -1418,7 +1432,8 @@ async fn execute_memory_search(state: &AppState, args: Value) -> Result<String> 
             // Check source filter
             if let Some(source_str) = &params.source {
                 let source = MemorySource::from_str(source_str);
-                let matches_source = r.memory
+                let matches_source = r
+                    .memory
                     .source
                     .as_deref()
                     .and_then(MemorySource::from_str)
@@ -1527,8 +1542,14 @@ async fn execute_memory_list(state: &AppState, args: Value) -> Result<String> {
         created_before: params.created_before,
         updated_after: params.updated_after,
         updated_before: params.updated_before,
-        sort_by: params.sort_by.as_deref().and_then(db::MemorySortField::from_str),
-        sort_dir: params.sort_dir.as_deref().and_then(db::SortDirection::from_str),
+        sort_by: params
+            .sort_by
+            .as_deref()
+            .and_then(db::MemorySortField::from_str),
+        sort_dir: params
+            .sort_dir
+            .as_deref()
+            .and_then(db::SortDirection::from_str),
         limit: Some(params.limit * 2), // Fetch more to account for tag filtering
         offset: Some(0),
         ..Default::default()
@@ -1558,7 +1579,10 @@ async fn execute_memory_list(state: &AppState, args: Value) -> Result<String> {
             if !params.tags.is_empty() {
                 let memory_tags = m.tags_vec();
                 for required_tag in &params.tags {
-                    if !memory_tags.iter().any(|t| t.eq_ignore_ascii_case(required_tag)) {
+                    if !memory_tags
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(required_tag))
+                    {
                         return false;
                     }
                 }
@@ -1651,7 +1675,8 @@ async fn execute_memory_context(state: &AppState, args: Value) -> Result<String>
     };
 
     // Collect related memory IDs to exclude from similar
-    let related_ids: std::collections::HashSet<String> = links.iter().map(|l| l.target_id.clone()).collect();
+    let related_ids: std::collections::HashSet<String> =
+        links.iter().map(|l| l.target_id.clone()).collect();
 
     // Filter out the memory itself AND any already-related memories from similar results
     let similar: Vec<_> = similar_results
@@ -1951,16 +1976,15 @@ async fn execute_setup(state: &AppState, args: Value) -> Result<String> {
         let project = db::get_project_by_id_or_slug(&state.db, project_ref).await?;
 
         // Gather stats
-        let total_memories =
-            db::count_project_memories(&state.db, &project.id).await.unwrap_or(0);
-        let file_memories =
-            db::count_project_memories_by_source(&state.db, &project.id, "file")
-                .await
-                .unwrap_or(0);
-        let agent_memories =
-            db::count_project_memories_by_source(&state.db, &project.id, "agent")
-                .await
-                .unwrap_or(0);
+        let total_memories = db::count_project_memories(&state.db, &project.id)
+            .await
+            .unwrap_or(0);
+        let file_memories = db::count_project_memories_by_source(&state.db, &project.id, "file")
+            .await
+            .unwrap_or(0);
+        let agent_memories = db::count_project_memories_by_source(&state.db, &project.id, "agent")
+            .await
+            .unwrap_or(0);
         let total_vectors = state
             .qdrant
             .collection_info(&project.slug)
@@ -1970,10 +1994,9 @@ async fn execute_setup(state: &AppState, args: Value) -> Result<String> {
 
         let text = if project.is_remote() {
             // Git-indexed projects (GitHub, GitLab)
-            let git_memories =
-                db::count_project_memories_by_source(&state.db, &project.id, "git")
-                    .await
-                    .unwrap_or(0);
+            let git_memories = db::count_project_memories_by_source(&state.db, &project.id, "git")
+                .await
+                .unwrap_or(0);
             let remote_line = project
                 .remote_url()
                 .map(|url| format!("- **Repository**: {}\n", url))

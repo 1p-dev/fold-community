@@ -425,7 +425,12 @@ async fn process_github_push(
                 changed_files.extend(added.iter().filter(|f| !f.starts_with(".fold/")).cloned());
             }
             if let Some(modified) = &commit.modified {
-                changed_files.extend(modified.iter().filter(|f| !f.starts_with(".fold/")).cloned());
+                changed_files.extend(
+                    modified
+                        .iter()
+                        .filter(|f| !f.starts_with(".fold/"))
+                        .cloned(),
+                );
             }
             if let Some(removed) = &commit.removed {
                 removed_files.extend(removed.iter().filter(|f| !f.starts_with(".fold/")).cloned());
@@ -589,12 +594,14 @@ async fn process_pr_diff_hybrid(
     let project = db::get_project(&state.db, project_id).await?;
 
     // Get remote repo info
-    let owner = project.remote_owner.as_deref().ok_or_else(|| {
-        Error::Internal("Project has no remote_owner configured".into())
-    })?;
-    let repo = project.remote_repo.as_deref().ok_or_else(|| {
-        Error::Internal("Project has no remote_repo configured".into())
-    })?;
+    let owner = project
+        .remote_owner
+        .as_deref()
+        .ok_or_else(|| Error::Internal("Project has no remote_owner configured".into()))?;
+    let repo = project
+        .remote_repo
+        .as_deref()
+        .ok_or_else(|| Error::Internal("Project has no remote_repo configured".into()))?;
     let access_token = project.access_token.as_deref().unwrap_or("");
 
     // Fetch PR files from GitHub
@@ -748,7 +755,12 @@ async fn process_gitlab_push(
                 changed_files.extend(added.iter().filter(|f| !f.starts_with(".fold/")).cloned());
             }
             if let Some(modified) = &commit.modified {
-                changed_files.extend(modified.iter().filter(|f| !f.starts_with(".fold/")).cloned());
+                changed_files.extend(
+                    modified
+                        .iter()
+                        .filter(|f| !f.starts_with(".fold/"))
+                        .cloned(),
+                );
             }
             if let Some(removed) = &commit.removed {
                 removed_files.extend(removed.iter().filter(|f| !f.starts_with(".fold/")).cloned());

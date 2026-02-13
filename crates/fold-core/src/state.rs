@@ -7,9 +7,9 @@ use std::sync::Arc;
 use crate::db::DbPool;
 use crate::services::{
     AuthService, ContentResolverService, EmbeddingService, EventBroadcaster, FoldStorageService,
-    GitHubService, GitLabService, GitLocalService, GitService, GraphService,
-    IndexerService, LinkerService, LlmService, MemoryService, MetaStorageService, ProjectService,
-    ProviderRegistry, QdrantService,
+    GitHubService, GitLabService, GitLocalService, GitService, GraphService, IndexerService,
+    LinkerService, LlmService, MemoryService, MetaStorageService, ProjectService, ProviderRegistry,
+    QdrantService,
 };
 use crate::{config, Result};
 use std::path::PathBuf;
@@ -67,10 +67,8 @@ impl AppState {
         crate::db::initialize_schema(&db).await?;
 
         // Initialize core services
-        let qdrant_config = fold_qdrant::QdrantConfig::new(
-            &config.qdrant.url,
-            &config.qdrant.collection_prefix,
-        );
+        let qdrant_config =
+            fold_qdrant::QdrantConfig::new(&config.qdrant.url, &config.qdrant.collection_prefix);
         let qdrant = Arc::new(QdrantService::new(&qdrant_config).await?);
         let embeddings = Arc::new(EmbeddingService::new(db.clone(), &config.embedding).await?);
         let llm = Arc::new(LlmService::new(db.clone(), &config.llm).await?);
@@ -166,10 +164,8 @@ impl AppState {
         crate::db::initialize_schema(&db).await?;
 
         // Initialize core services
-        let qdrant_config = fold_qdrant::QdrantConfig::new(
-            &config.qdrant.url,
-            &config.qdrant.collection_prefix,
-        );
+        let qdrant_config =
+            fold_qdrant::QdrantConfig::new(&config.qdrant.url, &config.qdrant.collection_prefix);
         let qdrant = Arc::new(QdrantService::new(&qdrant_config).await?);
         let embeddings = Arc::new(EmbeddingService::new(db.clone(), &config.embedding).await?);
         let llm = Arc::new(LlmService::new(db.clone(), &config.llm).await?);

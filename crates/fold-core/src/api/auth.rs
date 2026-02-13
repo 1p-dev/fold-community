@@ -65,7 +65,10 @@ async fn get_oidc_discovery(issuer: &str) -> Result<OidcDiscovery> {
     }
 
     // Fetch from well-known endpoint
-    let discovery_url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
+    let discovery_url = format!(
+        "{}/.well-known/openid-configuration",
+        issuer.trim_end_matches('/')
+    );
 
     let client = reqwest::Client::builder()
         .danger_accept_invalid_certs(true) // Allow self-signed certs for local dev
@@ -1409,7 +1412,9 @@ async fn store_connected_account(
             access_token: token_result.access_token.clone(),
             refresh_token: token_result.refresh_token.clone(),
             token_expires_at: token_result.token_expires_at.map(|t| t.to_rfc3339()),
-            refresh_token_expires_at: token_result.refresh_token_expires_at.map(|t| t.to_rfc3339()),
+            refresh_token_expires_at: token_result
+                .refresh_token_expires_at
+                .map(|t| t.to_rfc3339()),
             installation_id,
             scopes: Some(provider_config.scopes.join(" ")),
         },
@@ -1502,14 +1507,16 @@ async fn exchange_code_for_tokens(
         return Err(Error::Internal(format!("OAuth error: {} {}", err, desc)));
     }
 
-    let access_token = tokens.access_token.ok_or_else(|| {
-        Error::Internal("Token exchange returned no access_token".into())
-    })?;
+    let access_token = tokens
+        .access_token
+        .ok_or_else(|| Error::Internal("Token exchange returned no access_token".into()))?;
 
     let now = Utc::now();
-    let token_expires_at = tokens.expires_in
+    let token_expires_at = tokens
+        .expires_in
         .map(|s| now + chrono::Duration::seconds(s));
-    let refresh_token_expires_at = tokens.refresh_token_expires_in
+    let refresh_token_expires_at = tokens
+        .refresh_token_expires_in
         .map(|s| now + chrono::Duration::seconds(s));
 
     Ok(TokenExchangeResult {

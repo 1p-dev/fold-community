@@ -55,10 +55,8 @@ async fn main() -> Result<()> {
     api::status::init_startup_time();
 
     // Start background job worker
-    let commit_indexer = services::CommitIndexerService::new(
-        state.db.clone(),
-        state.memory.clone(),
-    );
+    let commit_indexer =
+        services::CommitIndexerService::new(state.db.clone(), state.memory.clone());
     let job_worker = services::JobWorker::new(
         state.db.clone(),
         state.memory.clone(),
@@ -75,10 +73,7 @@ async fn main() -> Result<()> {
     tracing::info!("Background job worker started");
 
     // Start file watcher for local projects
-    let file_watcher = services::FileWatcher::new(
-        state.db.clone(),
-        state.events.clone(),
-    );
+    let file_watcher = services::FileWatcher::new(state.db.clone(), state.events.clone());
     let _file_watcher_handle = file_watcher.start().await;
     tracing::info!("File watcher started for local projects");
 

@@ -102,11 +102,7 @@ impl CommitIndexerService {
 
             // Dedup check: if we already have this commit as a memory, skip it.
             // The SHA itself is unique so if the memory exists, it's the same commit.
-            match self
-                .memory
-                .get_content_hash(&project.id, &memory_id)
-                .await
-            {
+            match self.memory.get_content_hash(&project.id, &memory_id).await {
                 Ok(Some(_)) => {
                     debug!(sha = %&sha[..7.min(sha.len())], "Skipping already-indexed commit");
                     result.skipped += 1;
@@ -126,15 +122,9 @@ impl CommitIndexerService {
             // Build metadata
             let mut metadata = HashMap::new();
             metadata.insert("sha".to_string(), serde_json::json!(sha));
-            metadata.insert(
-                "author_email".to_string(),
-                serde_json::json!(author_email),
-            );
+            metadata.insert("author_email".to_string(), serde_json::json!(author_email));
             // Use SHA as content_hash so the dedup system works
-            metadata.insert(
-                "content_hash".to_string(),
-                serde_json::json!(sha),
-            );
+            metadata.insert("content_hash".to_string(), serde_json::json!(sha));
             if let Some(stats) = &commit.stats {
                 metadata.insert("insertions".to_string(), serde_json::json!(stats.additions));
                 metadata.insert("deletions".to_string(), serde_json::json!(stats.deletions));
@@ -147,11 +137,7 @@ impl CommitIndexerService {
                 content: message.clone(),
                 author: Some(author_name.clone()),
                 source: Some(MemorySource::Git),
-                title: Some(format!(
-                    "[{}] {}",
-                    &sha[..7.min(sha.len())],
-                    first_line
-                )),
+                title: Some(format!("[{}] {}", &sha[..7.min(sha.len())], first_line)),
                 tags: vec!["commit".to_string()],
                 metadata,
                 created_at: committed_at,
@@ -229,8 +215,7 @@ impl CommitIndexerService {
         let name_lower = name.to_lowercase();
         let email_lower = email.to_lowercase();
 
-        BOT_AUTHORS.iter().any(|b| name_lower == *b)
-            || BOT_EMAILS.iter().any(|b| email_lower == *b)
+        BOT_AUTHORS.iter().any(|b| name_lower == *b) || BOT_EMAILS.iter().any(|b| email_lower == *b)
     }
 
     /// Check if a commit is a merge commit.

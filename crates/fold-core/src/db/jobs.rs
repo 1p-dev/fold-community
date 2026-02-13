@@ -823,13 +823,11 @@ pub async fn cancel_job(pool: &DbPool, id: &str) -> Result<Job> {
 /// Check whether a job has been cancelled (cooperative cancellation).
 /// Running jobs call this periodically to know when to stop.
 pub async fn is_job_cancelled(pool: &DbPool, job_id: &str) -> Result<bool> {
-    let result: Option<(String,)> = sqlx::query_as(
-        "SELECT status FROM jobs WHERE id = ?",
-    )
-    .bind(job_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(Error::Database)?;
+    let result: Option<(String,)> = sqlx::query_as("SELECT status FROM jobs WHERE id = ?")
+        .bind(job_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(Error::Database)?;
 
     Ok(result.map(|(s,)| s == "cancelled").unwrap_or(false))
 }
@@ -2092,8 +2090,7 @@ mod tests {
         // First job should be created
         let result = create_project_job_deduplicated(
             &pool,
-            CreateJob::new("job-a".to_string(), JobType::IndexRepo)
-                .with_project("proj-1"),
+            CreateJob::new("job-a".to_string(), JobType::IndexRepo).with_project("proj-1"),
         )
         .await
         .unwrap();
@@ -2103,8 +2100,7 @@ mod tests {
         // Second job of the same type + project should be deduplicated
         let result = create_project_job_deduplicated(
             &pool,
-            CreateJob::new("job-b".to_string(), JobType::IndexRepo)
-                .with_project("proj-1"),
+            CreateJob::new("job-b".to_string(), JobType::IndexRepo).with_project("proj-1"),
         )
         .await
         .unwrap();
@@ -2114,8 +2110,7 @@ mod tests {
         // Different job type for same project should still be created
         let result = create_project_job_deduplicated(
             &pool,
-            CreateJob::new("job-c".to_string(), JobType::SyncCommits)
-                .with_project("proj-1"),
+            CreateJob::new("job-c".to_string(), JobType::SyncCommits).with_project("proj-1"),
         )
         .await
         .unwrap();
@@ -2127,8 +2122,7 @@ mod tests {
 
         let result = create_project_job_deduplicated(
             &pool,
-            CreateJob::new("job-d".to_string(), JobType::IndexRepo)
-                .with_project("proj-1"),
+            CreateJob::new("job-d".to_string(), JobType::IndexRepo).with_project("proj-1"),
         )
         .await
         .unwrap();
@@ -2143,8 +2137,7 @@ mod tests {
         // Create a job and move it to running
         let result = create_project_job_deduplicated(
             &pool,
-            CreateJob::new("run-1".to_string(), JobType::ReindexRepo)
-                .with_project("proj-1"),
+            CreateJob::new("run-1".to_string(), JobType::ReindexRepo).with_project("proj-1"),
         )
         .await
         .unwrap();
@@ -2155,8 +2148,7 @@ mod tests {
         // Should still deduplicate against a running job
         let result = create_project_job_deduplicated(
             &pool,
-            CreateJob::new("run-2".to_string(), JobType::ReindexRepo)
-                .with_project("proj-1"),
+            CreateJob::new("run-2".to_string(), JobType::ReindexRepo).with_project("proj-1"),
         )
         .await
         .unwrap();
@@ -2168,8 +2160,7 @@ mod tests {
 
         let result = create_project_job_deduplicated(
             &pool,
-            CreateJob::new("run-3".to_string(), JobType::ReindexRepo)
-                .with_project("proj-1"),
+            CreateJob::new("run-3".to_string(), JobType::ReindexRepo).with_project("proj-1"),
         )
         .await
         .unwrap();

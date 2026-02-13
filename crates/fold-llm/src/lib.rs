@@ -213,8 +213,11 @@ impl LlmService {
             .build()
             .expect("Failed to create HTTP client");
 
-        let providers: Vec<RuntimeLlmProvider> =
-            config.providers.iter().map(RuntimeLlmProvider::from).collect();
+        let providers: Vec<RuntimeLlmProvider> = config
+            .providers
+            .iter()
+            .map(RuntimeLlmProvider::from)
+            .collect();
 
         info!(
             providers = ?providers.iter().map(|p| &p.name).collect::<Vec<_>>(),
