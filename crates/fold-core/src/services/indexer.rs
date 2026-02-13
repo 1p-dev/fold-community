@@ -438,7 +438,7 @@ impl IndexerService {
                     let completed = processed_count.fetch_add(1, Ordering::Relaxed) + 1;
 
                     // Log RSS every 5 files to track memory growth
-                    if completed.is_multiple_of(5) || completed == total_files {
+                    if completed % 5 == 0 || completed == total_files {
                         info!(
                             completed,
                             total = total_files,
