@@ -193,6 +193,178 @@ pub struct ListProjectsResponse {
     pub limit: u32,
 }
 
+/// Result of running post-creation setup for a project.
+pub(crate) struct PostCreationResult {
+    /// Whether a webhook was successfully registered (None for local projects).
+    pub webhook_registered: Option<bool>,
+    /// The reindex job queued for remote projects, if any.
+    pub reindex_job: Option<crate::db::Job>,
+}
+
+/// Shared post-creation setup: creates root dir, adds member, initialises
+/// Qdrant collection, queues sync/reindex jobs, registers webhook, and
+/// emits the project-created event.  All steps are non-blocking -- failures
+/// are logged but do not fail project creation.
+pub(crate) async fn setup_project_post_creation(
+    state: &AppState,
+    project: &crate::db::Project,
+    user_id: &str,
+) -> PostCreationResult {
+    // Ensure root_path directory exists. For remote projects the clone hasn't
+    // happened yet, but creating the directory now means the health check won't
+    // report "root path does not exist" and the path is always valid on disk.
+    if let Err(e) = tokio::fs::create_dir_all(&project.root_path).await {
+        warn!(
+            error = %e,
+            path = %project.root_path,
+            "Failed to create project root directory"
+        );
+    }
+
+    // Add the creating user as a member with write access
+    let _ = crate::db::add_project_member(
+        &state.db,
+        &project.id,
+        user_id,
+        "member",
+        Some(user_id),
+    )
+    .await;
+
+    // Initialize Qdrant collection for project (non-blocking)
+    match state
+        .qdrant
+        .create_collection(&project.slug, state.embeddings.dimension().await)
+        .await
+    {
+        Ok(()) => info!(slug = %project.slug, "Created Qdrant collection"),
+        Err(e) => {
+            warn!(error = %e, slug = %project.slug, "Failed to create Qdrant collection, search unavailable")
+        }
+    }
+
+    let mut reindex_job = None;
+
+    // Auto-sync commits and reindex for remote projects (non-blocking, deduplicated)
+    if project.is_remote() {
+        let job_id = crate::models::new_id();
+        let payload = serde_json::json!({ "limit": 100 });
+        match crate::db::create_project_job_deduplicated(
+            &state.db,
+            crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::SyncCommits)
+                .with_project(&project.id)
+                .with_payload(payload),
+        )
+        .await
+        {
+            Ok(r) if r.is_created() => info!(project_slug = %project.slug, job_id, "Queued auto commit sync for new project"),
+            Ok(r) => info!(project_slug = %project.slug, existing_job_id = %r.job().id, "Commit sync already queued for project"),
+            Err(e) => warn!(error = %e, project_slug = %project.slug, "Failed to queue commit sync job"),
+        }
+
+        // Clone and index all files for remote projects
+        let reindex_job_id = crate::models::new_id();
+        match crate::db::create_project_job_deduplicated(
+            &state.db,
+            crate::db::CreateJob::new(reindex_job_id.clone(), crate::db::JobType::ReindexRepo)
+                .with_project(&project.id),
+        )
+        .await
+        {
+            Ok(r) if r.is_created() => {
+                info!(project_slug = %project.slug, job_id = reindex_job_id, "Queued initial reindex for new project");
+                reindex_job = Some(r.into_job());
+            }
+            Ok(r) => {
+                info!(project_slug = %project.slug, existing_job_id = %r.job().id, "Reindex already queued for project");
+                reindex_job = Some(r.into_job());
+            }
+            Err(e) => warn!(error = %e, project_slug = %project.slug, "Failed to queue reindex job"),
+        }
+    }
+
+    // Register webhook for remote projects (non-blocking -- warn on failure, don't fail creation)
+    let mut webhook_registered_flag = false;
+    if project.is_remote() {
+        if let (Some(owner), Some(repo)) = (&project.remote_owner, &project.remote_repo) {
+            if let Some(ref token) = project.access_token {
+                let webhook_secret = nanoid::nanoid!(32);
+                let config = crate::config();
+                let provider_path = match project.provider.as_str() {
+                    "github" => "github",
+                    "gitlab" => "gitlab",
+                    _ => "",
+                };
+                let webhook_url = format!(
+                    "{}/webhooks/{}/{}",
+                    config.server.public_url.trim_end_matches('/'),
+                    provider_path,
+                    project.id
+                );
+
+                let result = match project.provider.as_str() {
+                    "github" => state
+                        .github
+                        .register_webhook(
+                            owner,
+                            repo,
+                            &webhook_url,
+                            &webhook_secret,
+                            vec!["push".to_string(), "pull_request".to_string()],
+                            token,
+                        )
+                        .await
+                        .map(|wh| wh.id.to_string()),
+                    "gitlab" => state
+                        .gitlab
+                        .register_webhook(owner, repo, &webhook_url, &webhook_secret, token)
+                        .await
+                        .map(|wh| wh.id.to_string()),
+                    _ => Err(crate::Error::Validation("Unknown provider".into())),
+                };
+
+                match result {
+                    Ok(wh_id) => {
+                        if let Err(e) = crate::db::set_webhook_info(
+                            &state.db,
+                            &project.id,
+                            Some(&wh_id),
+                            Some(&webhook_secret),
+                        )
+                        .await
+                        {
+                            warn!(error = %e, project_slug = %project.slug, "Failed to store webhook info");
+                        } else {
+                            webhook_registered_flag = true;
+                            info!(project_slug = %project.slug, webhook_id = %wh_id, "Registered webhook");
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            project_slug = %project.slug,
+                            error = %e,
+                            "Failed to register webhook -- can be retried via API"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Notify services (e.g. FileWatcher) about the new project
+    state.events.project_created(
+        &project.id,
+        &project.name,
+        &project.provider,
+        Some(project.root_path.as_str()),
+    );
+
+    PostCreationResult {
+        webhook_registered: if project.is_remote() { Some(webhook_registered_flag) } else { None },
+        reindex_job,
+    }
+}
+
 /// Project statistics response.
 #[derive(Debug, Serialize)]
 pub struct ProjectStatsResponse {
@@ -664,154 +836,13 @@ async fn create_project(
 
     let project = crate::db::create_project(&state.db, input).await?;
 
-    // Ensure root_path directory exists. For remote projects the clone hasn't
-    // happened yet, but creating the directory now means the health check won't
-    // report "root path does not exist" and the path is always valid on disk.
-    if let Err(e) = tokio::fs::create_dir_all(&project.root_path).await {
-        warn!(
-            error = %e,
-            path = %project.root_path,
-            "Failed to create project root directory"
-        );
-    }
-
-    // Add the creating user as a member with write access
-    let _ = crate::db::add_project_member(
-        &state.db,
-        &project.id,
-        &auth.user_id,
-        "member",
-        Some(&auth.user_id),
-    )
-    .await;
-
-    // Initialize Qdrant collection for project (non-blocking)
-    match state
-        .qdrant
-        .create_collection(&project.slug, state.embeddings.dimension().await)
-        .await
-    {
-        Ok(()) => info!(slug = %project.slug, "Created Qdrant collection"),
-        Err(e) => {
-            warn!(error = %e, slug = %project.slug, "Failed to create Qdrant collection, search unavailable")
-        }
-    }
-
-    // Auto-sync commits for remote projects (non-blocking, deduplicated)
-    if project.is_remote() {
-        let job_id = crate::models::new_id();
-        let payload = serde_json::json!({ "limit": 100 });
-        match crate::db::create_project_job_deduplicated(
-            &state.db,
-            crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::SyncCommits)
-                .with_project(&project.id)
-                .with_payload(payload),
-        )
-        .await
-        {
-            Ok(r) if r.is_created() => info!(project_slug = %project.slug, job_id, "Queued auto commit sync for new project"),
-            Ok(r) => info!(project_slug = %project.slug, existing_job_id = %r.job().id, "Commit sync already queued for project"),
-            Err(e) => warn!(error = %e, project_slug = %project.slug, "Failed to queue commit sync job"),
-        }
-
-        // Clone and index all files for remote projects
-        let reindex_job_id = crate::models::new_id();
-        match crate::db::create_project_job_deduplicated(
-            &state.db,
-            crate::db::CreateJob::new(reindex_job_id.clone(), crate::db::JobType::ReindexRepo)
-                .with_project(&project.id),
-        )
-        .await
-        {
-            Ok(r) if r.is_created() => info!(project_slug = %project.slug, job_id = reindex_job_id, "Queued initial reindex for new project"),
-            Ok(r) => info!(project_slug = %project.slug, existing_job_id = %r.job().id, "Reindex already queued for project"),
-            Err(e) => warn!(error = %e, project_slug = %project.slug, "Failed to queue reindex job"),
-        }
-    }
-
-    // Register webhook for remote projects (non-blocking -- warn on failure, don't fail creation)
-    let mut webhook_registered_flag = false;
-    if project.is_remote() {
-        if let (Some(owner), Some(repo)) = (&project.remote_owner, &project.remote_repo) {
-            if let Some(ref token) = project.access_token {
-                let webhook_secret = nanoid::nanoid!(32);
-                let config = crate::config();
-                let provider_path = match project.provider.as_str() {
-                    "github" => "github",
-                    "gitlab" => "gitlab",
-                    _ => "",
-                };
-                let webhook_url = format!(
-                    "{}/webhooks/{}/{}",
-                    config.server.public_url.trim_end_matches('/'),
-                    provider_path,
-                    project.id
-                );
-
-                let result = match project.provider.as_str() {
-                    "github" => state
-                        .github
-                        .register_webhook(
-                            owner,
-                            repo,
-                            &webhook_url,
-                            &webhook_secret,
-                            vec!["push".to_string(), "pull_request".to_string()],
-                            token,
-                        )
-                        .await
-                        .map(|wh| wh.id.to_string()),
-                    "gitlab" => state
-                        .gitlab
-                        .register_webhook(owner, repo, &webhook_url, &webhook_secret, token)
-                        .await
-                        .map(|wh| wh.id.to_string()),
-                    _ => Err(crate::Error::Validation("Unknown provider".into())),
-                };
-
-                match result {
-                    Ok(wh_id) => {
-                        if let Err(e) = crate::db::set_webhook_info(
-                            &state.db,
-                            &project.id,
-                            Some(&wh_id),
-                            Some(&webhook_secret),
-                        )
-                        .await
-                        {
-                            warn!(error = %e, project_slug = %project.slug, "Failed to store webhook info");
-                        } else {
-                            webhook_registered_flag = true;
-                            info!(project_slug = %project.slug, webhook_id = %wh_id, "Registered webhook");
-                        }
-                    }
-                    Err(e) => {
-                        warn!(
-                            project_slug = %project.slug,
-                            error = %e,
-                            "Failed to register webhook -- can be retried via API"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    // Notify services (e.g. FileWatcher) about the new project
-    state.events.project_created(
-        &project.id,
-        &project.name,
-        &project.provider,
-        Some(project.root_path.as_str()),
-    );
+    let setup = setup_project_post_creation(&state, &project, &auth.user_id).await;
 
     let ignored_authors = project
         .ignored_commit_authors
         .as_ref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
-
-    let webhook_registered = if project.is_remote() { Some(webhook_registered_flag) } else { None };
 
     Ok(Json(ProjectResponse {
         id: project.id.parse().unwrap_or_default(),
@@ -825,7 +856,7 @@ async fn create_project(
         remote_branch: project.remote_branch,
         memory_count: 0,
         ignored_commit_authors: ignored_authors,
-        webhook_registered,
+        webhook_registered: setup.webhook_registered,
         created_at: project.created_at.parse().unwrap_or_else(|_| Utc::now()),
         updated_at: project.updated_at.parse().unwrap_or_else(|_| Utc::now()),
     }))

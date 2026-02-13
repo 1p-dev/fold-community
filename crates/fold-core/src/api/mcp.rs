@@ -1271,16 +1271,6 @@ async fn execute_github_project_create(
         format!("{}/{}/{}-{}", abs_base.display(), slug, owner, repo_name)
     });
 
-    // Ensure root_path directory exists so the health check won't report
-    // "root path does not exist" before the first clone (see #11).
-    if let Err(e) = tokio::fs::create_dir_all(&root_path).await {
-        tracing::warn!(
-            error = %e,
-            path = %root_path,
-            "Failed to create project root directory"
-        );
-    }
-
     // Create project with repository info merged in
     let project = db::create_project(
         &state.db,
@@ -1300,23 +1290,10 @@ async fn execute_github_project_create(
     )
     .await?;
 
-    // Create Qdrant collection for this project
-    state
-        .qdrant
-        .create_collection(&project.slug, state.embeddings.dimension().await)
-        .await?;
+    // Run shared post-creation setup (Qdrant, jobs, webhook, member, events)
+    let setup = super::projects::setup_project_post_creation(state, &project, &auth.user_id).await;
 
-    // Queue an index job immediately (deduplicated per project)
-    let job_id = crate::models::new_id();
-    let result = db::create_project_job_deduplicated(
-        &state.db,
-        db::CreateJob::new(job_id, db::JobType::IndexRepo)
-            .with_project(project.id.clone()),
-    )
-    .await?;
-    let job = result.job();
-
-    Ok(serde_json::to_string_pretty(&serde_json::json!({
+    let mut response = serde_json::json!({
         "id": project.id,
         "slug": project.slug,
         "name": project.name,
@@ -1327,12 +1304,20 @@ async fn execute_github_project_create(
         "remote_repo": repo_name,
         "remote_branch": "main",
         "repo_url": params.repo_url,
-        "index_job": {
+        "created_at": project.created_at
+    });
+
+    if let Some(registered) = setup.webhook_registered {
+        response["webhook_registered"] = serde_json::json!(registered);
+    }
+    if let Some(ref job) = setup.reindex_job {
+        response["index_job"] = serde_json::json!({
             "id": job.id,
             "status": job.status
-        },
-        "created_at": project.created_at
-    }))?)
+        });
+    }
+
+    Ok(serde_json::to_string_pretty(&response)?)
 }
 
 async fn execute_memory_add(state: &AppState, args: Value) -> Result<String> {

@@ -9,7 +9,7 @@ pub mod files;
 pub mod groups;
 pub mod mcp;
 mod memories;
-mod projects;
+pub(crate) mod projects;
 mod providers;
 mod search;
 pub mod status;

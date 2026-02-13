@@ -1262,6 +1262,13 @@ impl EnqueueResult {
     pub fn is_created(&self) -> bool {
         matches!(self, Self::Created(_))
     }
+
+    /// Consume self and return the inner Job.
+    pub fn into_job(self) -> Job {
+        match self {
+            Self::Created(j) | Self::AlreadyQueued(j) => j,
+        }
+    }
 }
 
 /// Create a project job, deduplicating against active jobs of the same type.
