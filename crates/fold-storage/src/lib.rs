@@ -534,7 +534,7 @@ impl FoldStorageService {
             let entry_path = entry.path();
 
             // Skip non-directories and special files (project.toml, .gitignore)
-            if !entry.file_type().await.map_or(false, |t| t.is_dir()) {
+            if !entry.file_type().await.is_ok_and(|t| t.is_dir()) {
                 continue;
             }
 
@@ -547,7 +547,7 @@ impl FoldStorageService {
             while let Some(sub_entry) = sub_entries.next_entry().await.unwrap_or(None) {
                 let sub_path = sub_entry.path();
 
-                if !sub_entry.file_type().await.map_or(false, |t| t.is_dir()) {
+                if !sub_entry.file_type().await.is_ok_and(|t| t.is_dir()) {
                     continue;
                 }
 

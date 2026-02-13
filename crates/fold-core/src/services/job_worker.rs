@@ -1006,7 +1006,7 @@ impl JobWorker {
                 .await?;
 
             let branch = project.remote_branch.as_deref().unwrap_or("main");
-            let access_token = self.resolve_project_token(&project).await?;
+            let access_token = self.resolve_project_token(project).await?;
 
             if let Err(e) = self
                 .inner
@@ -1482,7 +1482,7 @@ impl JobWorker {
             &self.inner.db,
             db::CreateJobLog {
                 job_id: job_id.to_string(),
-                level: level.clone(),
+                level: level,
                 message: message.to_string(),
                 metadata: None,
             },

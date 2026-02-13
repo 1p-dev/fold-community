@@ -12,7 +12,9 @@ use crate::new_id;
 /// Provider authentication type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum AuthType {
+    #[default]
     ApiKey,
     OAuth,
 }
@@ -34,11 +36,6 @@ impl AuthType {
     }
 }
 
-impl Default for AuthType {
-    fn default() -> Self {
-        AuthType::ApiKey
-    }
-}
 
 /// Supported LLM provider names
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

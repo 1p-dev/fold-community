@@ -12,8 +12,6 @@
 //! let chunks = service.chunk("fn hello() { }", "rust");
 //! ```
 
-use std::collections::HashMap;
-use std::sync::Mutex;
 
 use regex::Regex;
 use tracing::{debug, info, warn};
@@ -78,8 +76,6 @@ pub struct CodeChunk {
 
 /// Service for chunking source code and text files
 pub struct ChunkerService {
-    /// Tree-sitter parsers by language
-    parsers: Mutex<HashMap<String, tree_sitter::Parser>>,
     /// Configuration
     config: ChunkerConfig,
     /// Semantic markdown splitter (heading-aware, respects structure)
@@ -106,7 +102,6 @@ impl ChunkerService {
         let md_splitter = text_splitter::MarkdownSplitter::new(4000..16000);
 
         Self {
-            parsers: Mutex::new(HashMap::new()),
             config,
             md_splitter,
             text_splitter,

@@ -362,7 +362,7 @@ pub fn get_file_first_commit_date(repo_root: &Path, file_path: &Path) -> Option<
                 Err(_) => true, // File didn't exist in parent — this commit added it
                 Ok(parent_entry) => {
                     let cur_entry = tree.get_path(dominated_path).ok();
-                    cur_entry.map_or(false, |e| e.id() != parent_entry.id())
+                    cur_entry.is_some_and(|e| e.id() != parent_entry.id())
                 }
             }
         };
@@ -421,7 +421,7 @@ pub fn get_file_last_commit_date(repo_root: &Path, file_path: &Path) -> Option<D
                     Ok(parent_entry) => tree
                         .get_path(dominated_path)
                         .ok()
-                        .map_or(false, |e| e.id() != parent_entry.id()),
+                        .is_some_and(|e| e.id() != parent_entry.id()),
                 }
             } else {
                 false
@@ -491,7 +491,7 @@ pub fn get_file_dates(repo_root: &Path, file_path: &Path) -> Option<GitFileDates
                     Ok(parent_entry) => tree
                         .get_path(dominated_path)
                         .ok()
-                        .map_or(false, |e| e.id() != parent_entry.id()),
+                        .is_some_and(|e| e.id() != parent_entry.id()),
                 }
             } else {
                 false

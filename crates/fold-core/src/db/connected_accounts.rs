@@ -108,7 +108,7 @@ pub async fn create_or_update_connected_account(
     .bind(&input.refresh_token)
     .bind(&input.token_expires_at)
     .bind(&input.refresh_token_expires_at)
-    .bind(&input.installation_id)
+    .bind(input.installation_id)
     .bind(&input.scopes)
     .fetch_one(pool)
     .await

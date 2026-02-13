@@ -49,24 +49,17 @@ fn floor_char_boundary(s: &str, index: usize) -> usize {
 
 /// Result of LLM content analysis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct ContentAnalysis {
     pub keywords: Vec<String>,
     pub context: String,
     pub tags: Vec<String>,
 }
 
-impl Default for ContentAnalysis {
-    fn default() -> Self {
-        Self {
-            keywords: Vec::new(),
-            context: String::new(),
-            tags: Vec::new(),
-        }
-    }
-}
 
 /// LLM decision about memory evolution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default)]
 struct EvolutionDecision {
     should_evolve: bool,
     #[serde(default)]
@@ -81,18 +74,6 @@ struct EvolutionDecision {
     new_tags_neighbourhood: Vec<Vec<String>>,
 }
 
-impl Default for EvolutionDecision {
-    fn default() -> Self {
-        Self {
-            should_evolve: false,
-            actions: Vec::new(),
-            suggested_connections: Vec::new(),
-            tags_to_update: Vec::new(),
-            new_context_neighbourhood: Vec::new(),
-            new_tags_neighbourhood: Vec::new(),
-        }
-    }
-}
 
 /// Search result with optional neighbour flag.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,7 +165,7 @@ Return JSON:
     "context": "Detailed multi-sentence context paragraph...",
     "tags": ["category1", "category2", ...]
 }}"#,
-            &content[..floor_char_boundary(&content, content.len().min(4000))]
+            &content[..floor_char_boundary(content, content.len().min(4000))]
         );
 
         match self.llm.complete(&prompt, 800).await {
@@ -238,7 +219,7 @@ Return JSON:
             return Err(Error::Internal("LLM not available".to_string()));
         }
 
-        let truncated = &content[..floor_char_boundary(&content, content.len().min(2000))];
+        let truncated = &content[..floor_char_boundary(content, content.len().min(2000))];
         let prompt = format!(
             r#"Generate a short, descriptive title for this content.
 
@@ -379,7 +360,7 @@ Return JSON:
     "new_tags_neighbourhood": [["tag1", "tag2"], ...]
 }}"#,
             memory.title.as_deref().unwrap_or(""),
-            &content[..floor_char_boundary(&content, content.len().min(1000))],
+            &content[..floor_char_boundary(content, content.len().min(1000))],
             memory.context.as_deref().unwrap_or(""),
             memory.keywords_vec(),
             memory.tags_vec(),

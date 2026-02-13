@@ -281,7 +281,7 @@ impl MetadataSyncService {
         for (file_path, file_memories) in &by_file {
             let md_path = files_dir.join(format!(
                 "{}.md",
-                file_path.replace('/', "_").replace('\\', "_")
+                file_path.replace(['/', '\\'], "_")
             ));
             let content = self.generate_file_md(file_path, file_memories, links);
 

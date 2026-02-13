@@ -172,8 +172,8 @@ impl PermissionService {
         token_project_ids: &[String],
     ) -> Result<ProjectAccess> {
         // If token has project_ids, check if this project is in scope
-        if !token_project_ids.is_empty() {
-            if !token_project_ids.contains(&project_id.to_string()) {
+        if !token_project_ids.is_empty()
+            && !token_project_ids.contains(&project_id.to_string()) {
                 debug!(
                     user_id = %user_id,
                     project_id = %project_id,
@@ -182,7 +182,6 @@ impl PermissionService {
                 );
                 return Ok(ProjectAccess::NoAccess);
             }
-        }
 
         // Then check membership-based access
         self.check_project_access(user_id, project_id).await

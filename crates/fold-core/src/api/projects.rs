@@ -769,13 +769,12 @@ async fn create_project(
     }
 
     // For remote providers, require owner and repo
-    if request.provider != "local" {
-        if request.remote_owner.is_none() || request.remote_repo.is_none() {
+    if request.provider != "local"
+        && (request.remote_owner.is_none() || request.remote_repo.is_none()) {
             return Err(Error::Validation(
                 "remote_owner and remote_repo are required for github/gitlab providers".into(),
             ));
         }
-    }
 
     // For local provider, root_path is required
     if request.provider == "local" && request.root_path.is_none() {
@@ -961,8 +960,7 @@ async fn update_project(
     // Serialize ignored_commit_authors if provided
     let ignored_authors_json = request
         .ignored_commit_authors
-        .map(|authors| serde_json::to_string(&authors).ok())
-        .flatten();
+        .and_then(|authors| serde_json::to_string(&authors).ok());
 
     // Check if branch is changing (triggers reindex)
     let branch_changed = request
@@ -2420,8 +2418,7 @@ async fn update_algorithm_config(
         decay_half_life_days: request.decay_half_life_days,
         ignored_commit_authors: request
             .ignored_commit_authors
-            .map(|authors| serde_json::to_string(&authors).ok())
-            .flatten(),
+            .and_then(|authors| serde_json::to_string(&authors).ok()),
     };
 
     let updated = crate::db::update_algorithm_config(&state.db, &project.id, input).await?;

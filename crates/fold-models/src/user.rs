@@ -11,8 +11,10 @@ use crate::new_id;
 /// User role
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum UserRole {
     Admin,
+    #[default]
     Member,
     Viewer,
 }
@@ -36,11 +38,6 @@ impl UserRole {
     }
 }
 
-impl Default for UserRole {
-    fn default() -> Self {
-        UserRole::Member
-    }
-}
 
 /// A user of the memory system
 #[derive(Debug, Clone, Serialize, Deserialize)]

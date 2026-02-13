@@ -6,7 +6,7 @@
 //!
 //! The `content_storage` field is deprecated in favour of using `source`.
 
-use crate::db::{self, DbPool};
+use crate::db::DbPool;
 use crate::models::Memory;
 use crate::services::MetaStorageService;
 use crate::Result;

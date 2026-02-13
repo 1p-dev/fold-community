@@ -865,7 +865,7 @@ ONLY valid JSON."#,
             } else {
                 language
             },
-            content = &content[..floor_char_boundary(&content, content.len().min(4000))]
+            content = &content[..floor_char_boundary(content, content.len().min(4000))]
         );
 
         let response = self.complete(&prompt, 400).await?;
@@ -1276,7 +1276,7 @@ Generate a JSON object with:
 
 Respond with ONLY a valid JSON object, no markdown or explanation."#,
             memory_type = memory_type,
-            content = &content[..floor_char_boundary(&content, content.len().min(2000))]
+            content = &content[..floor_char_boundary(content, content.len().min(2000))]
         );
 
         let response = self.complete(&prompt, 500).await?;

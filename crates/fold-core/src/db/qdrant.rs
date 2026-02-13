@@ -42,17 +42,15 @@ pub mod types {
     /// Similarity metric for vector search.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "lowercase")]
+    #[derive(Default)]
     pub enum SimilarityMetric {
+        #[default]
         Cosine,
         Euclidean,
         DotProduct,
     }
 
-    impl Default for SimilarityMetric {
-        fn default() -> Self {
-            Self::Cosine
-        }
-    }
+    
 
     /// Search result from vector store.
     #[derive(Debug, Clone, Serialize, Deserialize)]

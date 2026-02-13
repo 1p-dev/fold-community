@@ -112,8 +112,10 @@ impl JobStatus {
 
 /// Job priority levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum JobPriority {
     Low = 0,
+    #[default]
     Normal = 5,
     High = 10,
     Critical = 20,
@@ -125,11 +127,6 @@ impl JobPriority {
     }
 }
 
-impl Default for JobPriority {
-    fn default() -> Self {
-        Self::Normal
-    }
-}
 
 /// Job record from the database.
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]

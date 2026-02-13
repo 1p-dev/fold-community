@@ -108,7 +108,7 @@ impl FileSourceProvider for LocalFileSource {
         }
 
         let metadata = fs::metadata(&file_path).await?;
-        let modified_at = metadata.modified().ok().map(|t| DateTime::<Utc>::from(t));
+        let modified_at = metadata.modified().ok().map(DateTime::<Utc>::from);
 
         let content = fs::read_to_string(&file_path).await.ok();
         let bytes = if content.is_none() {

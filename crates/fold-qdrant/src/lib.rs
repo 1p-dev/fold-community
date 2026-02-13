@@ -534,11 +534,7 @@ fn json_to_qdrant_value(value: Value) -> Option<QdrantValue> {
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 Some(QdrantValue::from(i))
-            } else if let Some(f) = n.as_f64() {
-                Some(QdrantValue::from(f))
-            } else {
-                None
-            }
+            } else { n.as_f64().map(QdrantValue::from) }
         }
         Value::String(s) => Some(QdrantValue::from(s)),
         Value::Array(arr) => {

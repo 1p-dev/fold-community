@@ -129,7 +129,7 @@ async fn create_user(
     .bind(role_str)
     .execute(&state.db)
     .await
-    .map_err(|e| Error::Database(e))?;
+    .map_err(Error::Database)?;
 
     // Fetch the created user
     let user = db::get_user(&state.db, &user_id).await?;

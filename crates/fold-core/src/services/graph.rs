@@ -324,12 +324,11 @@ impl GraphService {
             if matches!(
                 link.link_type.as_str(),
                 "implements" | "references" | "depends_on" | "extends"
-            ) {
-                if !visited.contains(&link.source_id) {
+            )
+                && !visited.contains(&link.source_id) {
                     visited.insert(link.source_id.clone());
                     queue.push_back((link.source_id.clone(), 1, link.link_type.clone()));
                 }
-            }
         }
 
         while let Some((current_id, depth, impact_type)) = queue.pop_front() {

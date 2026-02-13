@@ -527,8 +527,7 @@ async fn oauth_callback(
         .await?;
 
         // Return a small page that auto-closes (the connect flow opens in a new tab)
-        let html = format!(
-            r#"<!DOCTYPE html>
+        let html = r#"<!DOCTYPE html>
 <html><head><title>Connected</title></head>
 <body style="font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#111;color:#eee">
 <div style="text-align:center">
@@ -536,8 +535,7 @@ async fn oauth_callback(
 <p>You can close this tab and return to Fold.</p>
 <script>window.close()</script>
 </div>
-</body></html>"#
-        );
+</body></html>"#.to_string();
         return Ok(axum::response::Html(html).into_response());
     }
 

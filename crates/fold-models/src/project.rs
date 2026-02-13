@@ -530,9 +530,7 @@ impl Project {
 
     /// Get meta source config as JSON (reconstructed from fields)
     pub fn meta_source_config_value(&self) -> Option<serde_json::Value> {
-        if self.metadata_repo_provider.is_none() {
-            return None;
-        }
+        self.metadata_repo_provider.as_ref()?;
         let mut config = serde_json::Map::new();
         if let Some(ref provider) = self.metadata_repo_provider {
             config.insert("provider".to_string(), serde_json::json!(provider));

@@ -313,7 +313,7 @@ impl IndexerService {
         let mut hasher = Sha256::new();
         hasher.update(content.as_bytes());
         let result = hasher.finalize();
-        hex::encode(&result)
+        hex::encode(result)
     }
 
     /// Generate a stable memory ID from project slug and file path.
@@ -326,7 +326,7 @@ impl IndexerService {
         let normalised_path = file_path.replace('\\', "/");
         hasher.update(format!("{}/{}", project_slug, normalised_path).as_bytes());
         let result = hasher.finalize();
-        let full_hash = hex::encode(&result);
+        let full_hash = hex::encode(result);
         // Format first 32 chars as UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)
         format!(
             "{}-{}-{}-{}-{}",
@@ -438,7 +438,7 @@ impl IndexerService {
                     let completed = processed_count.fetch_add(1, Ordering::Relaxed) + 1;
 
                     // Log RSS every 5 files to track memory growth
-                    if completed % 5 == 0 || completed == total_files {
+                    if completed.is_multiple_of(5) || completed == total_files {
                         info!(
                             completed,
                             total = total_files,

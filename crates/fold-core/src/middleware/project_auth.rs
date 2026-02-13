@@ -192,7 +192,7 @@ pub async fn require_project_write(
 ///
 /// Checks if the user has the `admin` global role.
 /// Returns 403 Forbidden if the user is not an admin.
-pub async fn require_admin(mut req: Request<Body>, next: Next) -> Result<Response, Error> {
+pub async fn require_admin(req: Request<Body>, next: Next) -> Result<Response, Error> {
     let auth_user = req
         .extensions()
         .get::<crate::middleware::AuthUser>()
