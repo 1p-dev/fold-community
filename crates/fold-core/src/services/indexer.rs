@@ -945,7 +945,14 @@ impl IndexerService {
 
         // Step 7: Create chunk memories (each chunk becomes its own memory)
         for (i, chunk) in code_chunks.iter().enumerate() {
-            let chunk_memory_id = Self::path_hash(&project.slug, &format!("{}#chunk-{}", rel_path, i));
+            // For single-chunk files, use the file-level memory_id (no #chunk-N suffix).
+            // This ensures the DB change-detection lookup (which uses the file-level ID)
+            // finds the content_hash and skips unchanged files on subsequent scans.
+            let chunk_memory_id = if total_chunks == 1 {
+                memory_id.to_string()
+            } else {
+                Self::path_hash(&project.slug, &format!("{}#chunk-{}", rel_path, i))
+            };
             let (chunk_title, chunk_summary) = chunk_summaries.get(i)
                 .map(|(t, s)| (t.clone(), s.clone()))
                 .unwrap_or_else(|| (
