@@ -2,9 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
     tags:
-      - 'v*.*.*'  # Trigger on version tags (v1.2.3)
+      - 'v*.*.*'  # Trigger only on version tags (v1.2.3)
   pull_request:
     branches: [ main ]
   workflow_dispatch:
@@ -29,9 +28,9 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # Login to GHCR (only on main branch or tags)
+      # Login to GHCR (only on version tags)
       - name: Log in to GitHub Container Registry
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -45,11 +44,9 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=ref,event=branch
             type=ref,event=pr
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix={{branch}}-
 
       # Build and push (with layer caching!)
       - name: Build and push Docker image
@@ -73,7 +70,7 @@ jobs:
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "- **Image**: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}" >> $GITHUB_STEP_SUMMARY
           echo "- **Tags**: ${{ steps.meta.outputs.tags }}" >> $GITHUB_STEP_SUMMARY
-          if [[ "${{ github.ref }}" == "refs/heads/main" || "${{ github.ref }}" == refs/tags/v* ]]; then
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             echo "- **Status**: ✅ Pushed to registry" >> $GITHUB_STEP_SUMMARY
           else
             echo "- **Status**: ⏭️  Build only (not pushed)" >> $GITHUB_STEP_SUMMARY
