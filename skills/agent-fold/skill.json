@@ -1,6 +1,0 @@
-{
-  "name": "agent-fold",
-  "version": "1.0.0",
-  "description": "Persistent memory system for AI agents using Fold semantic search. File-based storage with automatic indexing, session transcript archival, and semantic recall.",
-  "triggers": ["remember", "recall", "memory", "forget", "what did we discuss", "short-term", "long-term", "context", "knowledge"]
-}
