@@ -265,12 +265,26 @@ impl QdrantService {
             builder = builder.filter(f.to_qdrant_filter());
         }
 
-        let response = self
+        let response = match self
             .inner
             .client
             .search_points(builder)
             .await
-            .map_err(|e| Error::VectorStore(format!("Search failed: {}", e)))?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let err_str = format!("{}", e);
+                let err_lower = err_str.to_lowercase();
+                if err_lower.contains("not found")
+                    || err_lower.contains("doesn't exist")
+                    || err_lower.contains("does not exist")
+                    || err_lower.contains("not_found")
+                {
+                    return Ok(vec![]);
+                }
+                return Err(Error::VectorStore(format!("Search failed: {}", e)));
+            }
+        };
 
         let results = response
             .result

@@ -225,6 +225,8 @@ fn default_depth() -> usize {
 pub struct MemoryResponse {
     pub id: Uuid,
     pub project_id: Uuid,
+    #[serde(rename = "type")]
+    pub memory_type: String,
     pub title: Option<String>,
     pub content: Option<String>,
     pub source: MemorySource,
@@ -388,6 +390,7 @@ fn memory_to_response(memory: db::Memory) -> MemoryResponse {
     MemoryResponse {
         id,
         project_id,
+        memory_type: memory.memory_type.clone(),
         title: memory.title,
         content: memory.content,
         source,
@@ -423,6 +426,7 @@ fn memory_to_response_from_model(memory: crate::models::Memory) -> MemoryRespons
     MemoryResponse {
         id,
         project_id,
+        memory_type: memory.memory_type.clone(),
         title: memory.title,
         content: memory.content,
         source,
