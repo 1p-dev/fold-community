@@ -396,17 +396,17 @@ fn test_github_parse_unknown_event() {
 #[test]
 fn test_source_config_git() {
     let config = SourceConfig::git("owner", "repo", Some("main"));
-    assert_eq!(config.owner.as_deref().unwrap_or("").as_deref(), Some("owner"));
+    assert_eq!(config.owner.as_deref(), Some("owner"));
     assert_eq!(config.name, "repo");
-    assert_eq!(config.branch.as_deref().unwrap_or("main").as_deref(), Some("main"));
+    assert_eq!(config.branch.as_deref(), Some("main"));
 }
 
 #[test]
 fn test_source_config_folder() {
     let config = SourceConfig::folder("folder-id-123");
-    assert!(config.owner.as_deref().unwrap_or("").is_none());
+    assert!(config.owner.is_none());
     assert_eq!(config.name, "folder-id-123");
-    assert!(config.branch.as_deref().unwrap_or("main").is_none());
+    assert!(config.branch.is_none());
 }
 
 // ============================================================================

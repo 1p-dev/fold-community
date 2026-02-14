@@ -32,13 +32,12 @@ async fn setup_test_db_with_project() -> db::DbPool {
             description: Some("A test project".to_string()),
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
             access_token: None,
-            remote_owner: Some("testorg".to_string()),
-            remote_repo: Some("testrepo".to_string()),
-            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
-            ..Default::default()
         },
     )
     .await
@@ -100,13 +99,12 @@ async fn test_project_create() -> Result<()> {
             description: Some("Description".to_string()),
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
             access_token: None,
-            remote_owner: Some("testorg".to_string()),
-            remote_repo: Some("testrepo".to_string()),
-            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
-            ..Default::default()
         },
     )
     .await?;
@@ -206,16 +204,16 @@ async fn test_project_list() -> Result<()> {
         db::create_project(
             &pool,
             db::CreateProject {
-                id: format!("proj-{,
-            slug: "test-repo".to_string(),
-            name: "Test Repo".to_string(),
-            description: None,
-            ..Default::default()}", i),
+                id: format!("proj-{}", i),
                 slug: format!("project-{}", i),
                 name: format!("Project {}", i),
                 description: None,
                 provider: "local".to_string(),
                 root_path: "/tmp/test".to_string(),
+                remote_owner: None,
+                remote_repo: None,
+                remote_branch: None,
+                access_token: None,
                 connected_account_id: None,
                 project_group: None,
             },
@@ -249,13 +247,12 @@ async fn test_project_duplicate_slug_error() -> Result<()> {
             description: None,
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
             access_token: None,
-            remote_owner: Some("testorg".to_string()),
-            remote_repo: Some("testrepo".to_string()),
-            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
-            ..Default::default()
         },
     )
     .await?;
@@ -270,13 +267,12 @@ async fn test_project_duplicate_slug_error() -> Result<()> {
             description: None,
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
             access_token: None,
-            remote_owner: Some("testorg".to_string()),
-            remote_repo: Some("testrepo".to_string()),
-            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
-            ..Default::default()
         },
     )
     .await;
@@ -453,6 +449,7 @@ async fn test_memory_list_with_filters() -> Result<()> {
                 id: format!("mem-{}", i),
                 project_id: "proj-1".to_string(),
                 memory_type: *mem_type,
+                source: None,
                 title: Some(format!("Memory {}", i)),
                 content: Some(format!("Content {}", i)),
                 content_hash: None,
@@ -505,7 +502,7 @@ async fn test_memory_upsert() -> Result<()> {
         id: "mem-1".to_string(),
         project_id: "proj-1".to_string(),
         memory_type: db::MemoryType::Codebase,
-            source: None,
+        source: None,
         title: Some("File".to_string()),
         content: Some("Original content".to_string()),
         content_hash: Some("hash1".to_string()),
@@ -575,27 +572,27 @@ async fn test_repository_create_and_get() -> Result<()> {
         &pool,
         db::CreateProject {
             id: "repo-1".to_string(),
-            slug: "test-repo".to_string(),
-            name: "Test Repo".to_string(),
+            slug: "test-project".to_string(),
+            name: "Test Project".to_string(),
             description: None,
             provider: "github".to_string(),
             root_path: "/tmp/test".to_string(),
-            access_token: None,
-            remote_owner: Some("testorg".to_string()),
-            remote_repo: Some("testrepo".to_string()),
-            remote_branch: Some("main".to_string()),
-                    connected_account_id: None,
-                    project_group: None,
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
+            access_token: Some("token123".to_string()),
+            connected_account_id: None,
+            project_group: None,
         },
     )
     .await?;
 
     assert_eq!(repo.id, "repo-1");
     assert_eq!(repo.full_name(), "testorg/testrepo");
-    assert_eq!(repo.remote_url().unwrap_or_default(), "https://github.com/testorg/testrepo");
+    assert_eq!(repo.url(), "https://github.com/testorg/testrepo");
 
     let fetched = db::get_project(&pool, "repo-1").await?;
-    assert_eq!(fetched.remote_branch.as_deref().unwrap_or("main"), "main");
+    assert_eq!(fetched.branch, "main");
 
     Ok(())
 }
@@ -608,17 +605,17 @@ async fn test_repository_update() -> Result<()> {
         &pool,
         db::CreateProject {
             id: "repo-1".to_string(),
-            slug: "test-repo".to_string(),
-            name: "Test Repo".to_string(),
+            slug: "test-project".to_string(),
+            name: "Test Project".to_string(),
             description: None,
             provider: "github".to_string(),
             root_path: "/tmp/test".to_string(),
-            access_token: None,
-            remote_owner: Some("testorg".to_string()),
-            remote_repo: Some("testrepo".to_string()),
-            remote_branch: Some("main".to_string()),
-                    connected_account_id: None,
-                    project_group: None,
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
+            access_token: Some("old-token".to_string()),
+            connected_account_id: None,
+            project_group: None,
         },
     )
     .await?;
@@ -627,13 +624,12 @@ async fn test_repository_update() -> Result<()> {
         &pool,
         "repo-1",
         db::UpdateProject {
-                    ..Default::default()
         },
     )
     .await?;
 
-    assert_eq!(updated.remote_branch.as_deref().unwrap_or("main"), "develop");
-    assert_eq!(updated.access_token, Some("new-token".to_string()));
+    assert_eq!(updated.branch, "develop");
+    assert_eq!(updated.access_token, "new-token");
     assert_eq!(updated.webhook_id, Some("wh-123".to_string()));
     assert_eq!(updated.webhook_secret, Some("secret".to_string()));
 
@@ -648,17 +644,17 @@ async fn test_repository_delete() -> Result<()> {
         &pool,
         db::CreateProject {
             id: "repo-1".to_string(),
-            slug: "test-repo".to_string(),
-            name: "Test Repo".to_string(),
+            slug: "test-project".to_string(),
+            name: "Test Project".to_string(),
             description: None,
             provider: "github".to_string(),
             root_path: "/tmp/test".to_string(),
-            access_token: None,
-            remote_owner: Some("testorg".to_string()),
-            remote_repo: Some("testrepo".to_string()),
-            remote_branch: Some("main".to_string()),
-                    connected_account_id: None,
-                    project_group: None,
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
+            access_token: Some("token".to_string()),
+            connected_account_id: None,
+            project_group: None,
         },
     )
     .await?;
@@ -685,13 +681,12 @@ async fn test_repository_list_by_project() -> Result<()> {
             description: None,
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
             access_token: None,
-            remote_owner: Some("testorg".to_string()),
-            remote_repo: Some("testrepo".to_string()),
-            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
-            ..Default::default()
         },
     )
     .await?;
@@ -701,17 +696,17 @@ async fn test_repository_list_by_project() -> Result<()> {
         &pool,
         db::CreateProject {
             id: "repo-1".to_string(),
-            slug: "test-repo".to_string(),
-            name: "Test Repo".to_string(),
+            slug: "test-project".to_string(),
+            name: "Test Project".to_string(),
             description: None,
             provider: "github".to_string(),
             root_path: "/tmp/test".to_string(),
-            access_token: None,
-            remote_owner: Some("testorg".to_string()),
-            remote_repo: Some("testrepo".to_string()),
-            remote_branch: Some("main".to_string()),
-                    connected_account_id: None,
-                    project_group: None,
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
+            access_token: Some("token".to_string()),
+            connected_account_id: None,
+            project_group: None,
         },
     )
     .await?;
@@ -720,17 +715,17 @@ async fn test_repository_list_by_project() -> Result<()> {
         &pool,
         db::CreateProject {
             id: "repo-2".to_string(),
-            slug: "test-repo".to_string(),
-            name: "Test Repo".to_string(),
+            slug: "test-project".to_string(),
+            name: "Test Project".to_string(),
             description: None,
             provider: "github".to_string(),
             root_path: "/tmp/test".to_string(),
-            access_token: None,
-            remote_owner: Some("testorg".to_string()),
-            remote_repo: Some("testrepo".to_string()),
-            remote_branch: Some("main".to_string()),
-                    connected_account_id: None,
-                    project_group: None,
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
+            access_token: Some("token".to_string()),
+            connected_account_id: None,
+            project_group: None,
         },
     )
     .await?;
@@ -739,17 +734,17 @@ async fn test_repository_list_by_project() -> Result<()> {
         &pool,
         db::CreateProject {
             id: "repo-3".to_string(),
-            slug: "test-repo".to_string(),
-            name: "Test Repo".to_string(),
+            slug: "test-project".to_string(),
+            name: "Test Project".to_string(),
             description: None,
             provider: "gitlab".to_string(),
             root_path: "/tmp/test".to_string(),
-            access_token: None,
-            remote_owner: Some("testorg".to_string()),
-            remote_repo: Some("testrepo".to_string()),
-            remote_branch: Some("main".to_string()),
-                    connected_account_id: None,
-                    project_group: None,
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
+            access_token: Some("token".to_string()),
+            connected_account_id: None,
+            project_group: None,
         },
     )
     .await?;
@@ -791,8 +786,8 @@ async fn test_session_create_and_get() -> Result<()> {
             id: "sess-1".to_string(),
             project_id: "proj-1".to_string(),
             task: "Implement authentication".to_string(),
-            repository_id: None,
             local_root: Some("/home/user/project".to_string()),
+            repository_id: None,
             agent_type: Some("claude-code".to_string()),
         },
     )
@@ -819,8 +814,8 @@ async fn test_session_update_and_end() -> Result<()> {
             id: "sess-1".to_string(),
             project_id: "proj-1".to_string(),
             task: "Test task".to_string(),
-            repository_id: None,
             local_root: None,
+            repository_id: None,
             agent_type: None,
         },
     )
@@ -861,8 +856,8 @@ async fn test_session_notes() -> Result<()> {
             id: "sess-1".to_string(),
             project_id: "proj-1".to_string(),
             task: "Test task".to_string(),
-            repository_id: None,
             local_root: None,
+            repository_id: None,
             agent_type: None,
         },
     )
@@ -931,6 +926,7 @@ async fn test_session_list_by_status() -> Result<()> {
                 project_id: "proj-1".to_string(),
                 task: format!("Task {}", i),
                 local_root: None,
+                repository_id: None,
                 agent_type: None,
             },
         )
@@ -962,8 +958,8 @@ async fn test_session_delete() -> Result<()> {
             id: "sess-1".to_string(),
             project_id: "proj-1".to_string(),
             task: "Test".to_string(),
-            repository_id: None,
             local_root: None,
+            repository_id: None,
             agent_type: None,
         },
     )
@@ -993,6 +989,7 @@ async fn test_link_create_and_get() -> Result<()> {
                 id: format!("mem-{}", i),
                 project_id: "proj-1".to_string(),
                 memory_type: db::MemoryType::General,
+                source: None,
                 title: Some(format!("Memory {}", i)),
                 content: Some(format!("Content {}", i)),
                 content_hash: None,
@@ -1053,6 +1050,7 @@ async fn test_link_get_by_endpoints() -> Result<()> {
                 id: format!("mem-{}", i),
                 project_id: "proj-1".to_string(),
                 memory_type: db::MemoryType::General,
+                source: None,
                 title: None,
                 content: Some("Content".to_string()),
                 content_hash: None,
@@ -1111,6 +1109,7 @@ async fn test_link_list_directions() -> Result<()> {
                 id: format!("mem-{}", i),
                 project_id: "proj-1".to_string(),
                 memory_type: db::MemoryType::General,
+                source: None,
                 title: None,
                 content: Some("Content".to_string()),
                 content_hash: None,
@@ -1191,6 +1190,7 @@ async fn test_link_delete() -> Result<()> {
                 id: format!("mem-{}", i),
                 project_id: "proj-1".to_string(),
                 memory_type: db::MemoryType::General,
+                source: None,
                 title: None,
                 content: Some("Content".to_string()),
                 content_hash: None,
@@ -1246,6 +1246,7 @@ async fn test_link_graph_traversal() -> Result<()> {
                 id: format!("mem-{}", i),
                 project_id: "proj-1".to_string(),
                 memory_type: db::MemoryType::General,
+                source: None,
                 title: None,
                 content: Some("Content".to_string()),
                 content_hash: None,
@@ -1311,6 +1312,7 @@ async fn test_link_duplicate_error() -> Result<()> {
                 id: format!("mem-{}", i),
                 project_id: "proj-1".to_string(),
                 memory_type: db::MemoryType::General,
+                source: None,
                 title: None,
                 content: Some("Content".to_string()),
                 content_hash: None,
@@ -1518,13 +1520,12 @@ async fn test_project_search() -> Result<()> {
             description: Some("Backend service".to_string()),
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
             access_token: None,
-            remote_owner: Some("testorg".to_string()),
-            remote_repo: Some("testrepo".to_string()),
-            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
-            ..Default::default()
         },
     )
     .await?;
@@ -1538,13 +1539,12 @@ async fn test_project_search() -> Result<()> {
             description: Some("React application".to_string()),
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
             access_token: None,
-            remote_owner: Some("testorg".to_string()),
-            remote_repo: Some("testrepo".to_string()),
-            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
-            ..Default::default()
         },
     )
     .await?;
@@ -1576,16 +1576,16 @@ async fn test_project_count() -> Result<()> {
         db::create_project(
             &pool,
             db::CreateProject {
-                id: format!("proj-{,
-            slug: "test-repo".to_string(),
-            name: "Test Repo".to_string(),
-            description: None,
-            ..Default::default()}", i),
+                id: format!("proj-{}", i),
                 slug: format!("project-{}", i),
                 name: format!("Project {}", i),
                 description: None,
                 provider: "local".to_string(),
                 root_path: "/tmp/test".to_string(),
+                remote_owner: None,
+                remote_repo: None,
+                remote_branch: None,
+                access_token: None,
                 connected_account_id: None,
                 project_group: None,
             },
@@ -1618,6 +1618,7 @@ async fn test_memory_count_by_type() -> Result<()> {
                 id: format!("mem-{}", i),
                 project_id: "proj-1".to_string(),
                 memory_type: *mem_type,
+                source: None,
                 title: None,
                 content: Some("Content".to_string()),
                 content_hash: None,
@@ -1663,6 +1664,7 @@ async fn test_link_count() -> Result<()> {
                 id: format!("mem-{}", i),
                 project_id: "proj-1".to_string(),
                 memory_type: db::MemoryType::General,
+                source: None,
                 title: None,
                 content: Some("Content".to_string()),
                 content_hash: None,

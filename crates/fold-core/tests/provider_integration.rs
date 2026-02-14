@@ -483,7 +483,7 @@ mod service_integration {
                 name: "gemini".to_string(),
                 enabled: true,
                 priority: 1,
-            search_priority: None,
+                search_priority: None,
                 auth_type: "api_key".to_string(),
                 api_key: Some(api_key),
                 config: json!({

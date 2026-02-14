@@ -91,10 +91,13 @@ async fn create_test_project(pool: &DbPool, slug: &str, name: &str) -> String {
             id: nanoid::nanoid!(),
             name: name.to_string(),
             slug: slug.to_string(),
-            description: Some(format!("Test project: {,
-            ..Default::default()}", name)),
+            description: Some(format!("Test project: {}", name)),
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
+            access_token: None,
             connected_account_id: None,
             project_group: None,
         },
@@ -180,7 +183,7 @@ async fn build_test_state(pool: DbPool) -> AppState {
     let indexer =
         IndexerService::new(memory.clone(), llm.clone()), llm.clone(), git_service.clone());
 
-    let git_sync = ::new(
+    let git_sync =::new(
         pool.clone(),
         github.clone(),
         gitlab.clone(),
@@ -216,8 +219,9 @@ async fn build_test_state(pool: DbPool) -> AppState {
         memory,
         project,
         indexer,
-graph,
-        linker: Arc::new(linker),
+        git_sync,
+        graph,
+        linker,
         auth,
         content_resolver,
         fold_storage,

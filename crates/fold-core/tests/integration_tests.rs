@@ -55,13 +55,12 @@ async fn test_project_crud() -> Result<()> {
             description: Some("A test project".to_string()),
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
             access_token: None,
-            remote_owner: Some("testorg".to_string()),
-            remote_repo: Some("testrepo".to_string()),
-            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
-            ..Default::default()
         },
     )
     .await?;
@@ -116,11 +115,6 @@ async fn test_job_lifecycle() -> Result<()> {
             job_type: db::JobType::IndexRepo,
             project_id: None,
             total_items: Some(10),
-        
-            payload: None,
-            priority: None,
-            max_retries: None,
-            scheduled_at: None,
         },
     )
     .await?;
@@ -165,11 +159,6 @@ async fn test_job_failure() -> Result<()> {
             job_type: db::JobType::ReindexRepo,
             project_id: None,
             total_items: None,
-        
-            payload: None,
-            priority: None,
-            max_retries: None,
-            scheduled_at: None,
         },
     )
     .await?;
@@ -199,11 +188,6 @@ async fn test_job_logging() -> Result<()> {
             job_type: db::JobType::IndexRepo,
             project_id: None,
             total_items: None,
-        
-            payload: None,
-            priority: None,
-            max_retries: None,
-            scheduled_at: None,
         },
     )
     .await?;
@@ -254,13 +238,12 @@ async fn test_repository_crud() -> Result<()> {
             description: None,
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
             access_token: None,
-            remote_owner: Some("testorg".to_string()),
-            remote_repo: Some("testrepo".to_string()),
-            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
-            ..Default::default()
         },
     )
     .await?;
@@ -270,23 +253,23 @@ async fn test_repository_crud() -> Result<()> {
         &pool,
         db::CreateProject {
             id: "repo-1".to_string(),
-            slug: "test-repo".to_string(),
-            name: "Test Repo".to_string(),
+            slug: "test-project".to_string(),
+            name: "Test Project".to_string(),
             description: None,
             provider: "github".to_string(),
             root_path: "/tmp/test".to_string(),
-            access_token: None,
-            remote_owner: Some("testorg".to_string()),
-            remote_repo: Some("testrepo".to_string()),
-            remote_branch: Some("main".to_string()),
-                    connected_account_id: None,
-                    project_group: None,
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
+            access_token: Some("token123".to_string()),
+            connected_account_id: None,
+            project_group: None,
         },
     )
     .await?;
 
-    assert_eq!(repo.remote_owner.as_deref().unwrap_or(""), "test-owner");
-    assert_eq!(repo.remote_repo.as_deref().unwrap_or(""), "test-repo");
+    assert_eq!(repo.owner, "test-owner");
+    assert_eq!(repo.repo, "test-repo");
     assert_eq!(repo.full_name(), "test-owner/test-repo");
 
     // Get repository

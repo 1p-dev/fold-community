@@ -89,13 +89,12 @@ async fn create_test_project(pool: &DbPool, id: &str, slug: &str, name: &str) ->
             description: Some("Test project".to_string()),
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
             access_token: None,
-            remote_owner: Some("testorg".to_string()),
-            remote_repo: Some("testrepo".to_string()),
-            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
-            ..Default::default()
         },
     )
     .await?;
@@ -592,13 +591,12 @@ async fn test_project_create_slug_generation() -> Result<()> {
             description: None,
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
             access_token: None,
-            remote_owner: Some("testorg".to_string()),
-            remote_repo: Some("testrepo".to_string()),
-            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
-            ..Default::default()
         },
     )
     .await?;
