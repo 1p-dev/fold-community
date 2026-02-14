@@ -451,6 +451,8 @@ CREATE TABLE IF NOT EXISTS ai_sessions (
     status TEXT NOT NULL DEFAULT 'active',
     summary TEXT,
     next_steps TEXT,                  -- JSON array
+    local_root TEXT,
+    repository_id TEXT,
     agent_type TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -481,6 +483,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     token_id TEXT NOT NULL,
     local_root TEXT NOT NULL,
+    repository_id TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     expires_at TEXT
 );
