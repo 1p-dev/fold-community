@@ -32,12 +32,10 @@ async fn create_test_project(pool: &db::DbPool, id: &str) {
             description: Some("Test project for webhook testing".to_string()),
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-            remote_
-            remote_
-            remote_
+            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
             ..Default::default()
@@ -63,16 +61,11 @@ async fn create_test_repository(
             description: None,
             provider: "github".to_string(),
             root_path: "/tmp/test".to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-                    remote_
-                    remote_
-                    remote_
+            remote_branch: Some("main".to_string()),
                     connected_account_id: None,
-            slug: "test-repo".to_string(),
-            name: "Test Repo".to_string(),
-            description: None,
                     project_group: None,
         },
     )
@@ -945,13 +938,14 @@ async fn test_multiple_prs_for_same_repo() -> Result<()> {
         db::upsert_git_pull_request(
             &pool,
             db::CreateGitPullRequest {
-                id: format!("pr-{}", i),
+                id: format!("pr-{}
+                project_id: project.id.clone(),", i),
                 number: i,
                 title: format!("PR #{}", i),
                 description: None,
                 state: db::PrState::Open,
                 author: Some("contributor".to_string()),
-                source_ i)),
+                source_branch: Some(format!("feature-{}", i)),
                 target_
                 created_at: chrono::Utc::now().to_rfc3339(),
                 merged_at: None,

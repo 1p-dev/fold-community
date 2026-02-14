@@ -15,7 +15,7 @@ use fold_core::config::{AuthConfig, EmbeddingConfig, LlmConfig, QdrantConfig};
 use fold_core::db::{self, DbPool};
 use fold_core::services::{
     AuthService, EmbeddingService, FoldStorageService, GitHubService, GitLabService,
-    GitLocalService, GitService, GitSyncService, GraphService, IndexerService, LinkerService,
+    GitLocalService, GitService, GraphService, IndexerService, LinkerService,
     LlmService, MemoryService, MetaStorageService, ProjectService, ProviderRegistry, QdrantService,
 };
 use fold_core::AppState;
@@ -178,9 +178,9 @@ async fn build_test_state(pool: DbPool) -> AppState {
     ));
 
     let indexer =
-        IndexerService::with_git_service(memory.clone(), llm.clone(), git_service.clone());
+        IndexerService::new(memory.clone(), llm.clone()), llm.clone(), git_service.clone());
 
-    let git_sync = GitSyncService::new(
+    let git_sync = ::new(
         pool.clone(),
         github.clone(),
         gitlab.clone(),
@@ -216,9 +216,8 @@ async fn build_test_state(pool: DbPool) -> AppState {
         memory,
         project,
         indexer,
-        git_sync,
-        graph,
-        linker,
+graph,
+        linker: Arc::new(linker),
         auth,
         content_resolver,
         fold_storage,

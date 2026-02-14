@@ -83,12 +83,10 @@ async fn create_project_with_root(pool: &DbPool, root_path: &str) -> String {
             description: Some("Test project for file access".to_string()),
             provider: "local".to_string(),
             root_path: root_path.to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-            remote_
-            remote_
-            remote_
+            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
             ..Default::default()

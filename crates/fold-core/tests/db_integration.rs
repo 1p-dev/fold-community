@@ -32,12 +32,10 @@ async fn setup_test_db_with_project() -> db::DbPool {
             description: Some("A test project".to_string()),
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-            remote_
-            remote_
-            remote_
+            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
             ..Default::default()
@@ -102,12 +100,10 @@ async fn test_project_create() -> Result<()> {
             description: Some("Description".to_string()),
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-            remote_
-            remote_
-            remote_
+            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
             ..Default::default()
@@ -253,12 +249,10 @@ async fn test_project_duplicate_slug_error() -> Result<()> {
             description: None,
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-            remote_
-            remote_
-            remote_
+            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
             ..Default::default()
@@ -276,12 +270,10 @@ async fn test_project_duplicate_slug_error() -> Result<()> {
             description: None,
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-            remote_
-            remote_
-            remote_
+            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
             ..Default::default()
@@ -339,7 +331,7 @@ async fn test_memory_create_and_get() -> Result<()> {
             content_storage: "filesystem".to_string(),
             file_path: None,
             language: None,
-            git_
+            git_branch: None,
             git_commit_sha: None,
             author: Some("tester".to_string()),
             keywords: Some(vec!["test".to_string(), "memory".to_string()]),
@@ -379,7 +371,7 @@ async fn test_memory_update() -> Result<()> {
             content_storage: "filesystem".to_string(),
             file_path: None,
             language: None,
-            git_
+            git_branch: None,
             git_commit_sha: None,
             author: None,
             keywords: None,
@@ -424,7 +416,7 @@ async fn test_memory_delete() -> Result<()> {
             content_storage: "filesystem".to_string(),
             file_path: None,
             language: None,
-            git_
+            git_branch: None,
             git_commit_sha: None,
             author: None,
             keywords: None,
@@ -467,7 +459,7 @@ async fn test_memory_list_with_filters() -> Result<()> {
                 content_storage: "filesystem".to_string(),
                 file_path: None,
                 language: None,
-                git_
+                git_branch: None,
                 git_commit_sha: None,
                 author: if i % 2 == 0 {
                     Some("alice".to_string())
@@ -520,7 +512,7 @@ async fn test_memory_upsert() -> Result<()> {
         content_storage: "filesystem".to_string(),
         file_path: Some("src/main.rs".to_string()),
         language: Some("rust".to_string()),
-        git_
+        git_branch: None,
         git_commit_sha: None,
         author: None,
         keywords: None,
@@ -588,16 +580,11 @@ async fn test_repository_create_and_get() -> Result<()> {
             description: None,
             provider: "github".to_string(),
             root_path: "/tmp/test".to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-                    remote_
-                    remote_
-                    remote_
+            remote_branch: Some("main".to_string()),
                     connected_account_id: None,
-            slug: "test-repo".to_string(),
-            name: "Test Repo".to_string(),
-            description: None,
                     project_group: None,
         },
     )
@@ -626,16 +613,11 @@ async fn test_repository_update() -> Result<()> {
             description: None,
             provider: "github".to_string(),
             root_path: "/tmp/test".to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-                    remote_
-                    remote_
-                    remote_
+            remote_branch: Some("main".to_string()),
                     connected_account_id: None,
-            slug: "test-repo".to_string(),
-            name: "Test Repo".to_string(),
-            description: None,
                     project_group: None,
         },
     )
@@ -645,12 +627,13 @@ async fn test_repository_update() -> Result<()> {
         &pool,
         "repo-1",
         db::UpdateProject {
+                    ..Default::default()
         },
     )
     .await?;
 
     assert_eq!(updated.remote_branch.as_deref().unwrap_or("main"), "develop");
-    assert_eq!(updated.access_token, "new-token");
+    assert_eq!(updated.access_token, Some("new-token".to_string()));
     assert_eq!(updated.webhook_id, Some("wh-123".to_string()));
     assert_eq!(updated.webhook_secret, Some("secret".to_string()));
 
@@ -670,16 +653,11 @@ async fn test_repository_delete() -> Result<()> {
             description: None,
             provider: "github".to_string(),
             root_path: "/tmp/test".to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-                    remote_
-                    remote_
-                    remote_
+            remote_branch: Some("main".to_string()),
                     connected_account_id: None,
-            slug: "test-repo".to_string(),
-            name: "Test Repo".to_string(),
-            description: None,
                     project_group: None,
         },
     )
@@ -707,12 +685,10 @@ async fn test_repository_list_by_project() -> Result<()> {
             description: None,
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-            remote_
-            remote_
-            remote_
+            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
             ..Default::default()
@@ -730,16 +706,11 @@ async fn test_repository_list_by_project() -> Result<()> {
             description: None,
             provider: "github".to_string(),
             root_path: "/tmp/test".to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-                    remote_
-                    remote_
-                    remote_
+            remote_branch: Some("main".to_string()),
                     connected_account_id: None,
-            slug: "test-repo".to_string(),
-            name: "Test Repo".to_string(),
-            description: None,
                     project_group: None,
         },
     )
@@ -754,16 +725,11 @@ async fn test_repository_list_by_project() -> Result<()> {
             description: None,
             provider: "github".to_string(),
             root_path: "/tmp/test".to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-                    remote_
-                    remote_
-                    remote_
+            remote_branch: Some("main".to_string()),
                     connected_account_id: None,
-            slug: "test-repo".to_string(),
-            name: "Test Repo".to_string(),
-            description: None,
                     project_group: None,
         },
     )
@@ -778,25 +744,20 @@ async fn test_repository_list_by_project() -> Result<()> {
             description: None,
             provider: "gitlab".to_string(),
             root_path: "/tmp/test".to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-                    remote_
-                    remote_
-                    remote_
+            remote_branch: Some("main".to_string()),
                     connected_account_id: None,
-            slug: "test-repo".to_string(),
-            name: "Test Repo".to_string(),
-            description: None,
                     project_group: None,
         },
     )
     .await?;
 
-    let proj1_repos = db::list_projects(&pool, "proj-1").await?;
+    let proj1_repos = db::list_projects(&pool).await?;
     assert_eq!(proj1_repos.len(), 2);
 
-    let proj2_repos = db::list_projects(&pool, "proj-2").await?;
+    let proj2_repos = db::list_projects(&pool).await?;
     assert_eq!(proj2_repos.len(), 1);
     assert_eq!(proj2_repos[0].provider, "gitlab");
 
@@ -1038,7 +999,7 @@ async fn test_link_create_and_get() -> Result<()> {
                 content_storage: "filesystem".to_string(),
                 file_path: None,
                 language: None,
-                git_
+                git_branch: None,
                 git_commit_sha: None,
                 author: None,
                 keywords: None,
@@ -1098,7 +1059,7 @@ async fn test_link_get_by_endpoints() -> Result<()> {
                 content_storage: "filesystem".to_string(),
                 file_path: None,
                 language: None,
-                git_
+                git_branch: None,
                 git_commit_sha: None,
                 author: None,
                 keywords: None,
@@ -1156,7 +1117,7 @@ async fn test_link_list_directions() -> Result<()> {
                 content_storage: "filesystem".to_string(),
                 file_path: None,
                 language: None,
-                git_
+                git_branch: None,
                 git_commit_sha: None,
                 author: None,
                 keywords: None,
@@ -1236,7 +1197,7 @@ async fn test_link_delete() -> Result<()> {
                 content_storage: "filesystem".to_string(),
                 file_path: None,
                 language: None,
-                git_
+                git_branch: None,
                 git_commit_sha: None,
                 author: None,
                 keywords: None,
@@ -1291,7 +1252,7 @@ async fn test_link_graph_traversal() -> Result<()> {
                 content_storage: "filesystem".to_string(),
                 file_path: None,
                 language: None,
-                git_
+                git_branch: None,
                 git_commit_sha: None,
                 author: None,
                 keywords: None,
@@ -1356,7 +1317,7 @@ async fn test_link_duplicate_error() -> Result<()> {
                 content_storage: "filesystem".to_string(),
                 file_path: None,
                 language: None,
-                git_
+                git_branch: None,
                 git_commit_sha: None,
                 author: None,
                 keywords: None,
@@ -1557,12 +1518,10 @@ async fn test_project_search() -> Result<()> {
             description: Some("Backend service".to_string()),
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-            remote_
-            remote_
-            remote_
+            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
             ..Default::default()
@@ -1579,12 +1538,10 @@ async fn test_project_search() -> Result<()> {
             description: Some("React application".to_string()),
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-            remote_
-            remote_
-            remote_
+            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
             ..Default::default()
@@ -1667,7 +1624,7 @@ async fn test_memory_count_by_type() -> Result<()> {
                 content_storage: "filesystem".to_string(),
                 file_path: None,
                 language: None,
-                git_
+                git_branch: None,
                 git_commit_sha: None,
                 author: None,
                 keywords: None,
@@ -1712,7 +1669,7 @@ async fn test_link_count() -> Result<()> {
                 content_storage: "filesystem".to_string(),
                 file_path: None,
                 language: None,
-                git_
+                git_branch: None,
                 git_commit_sha: None,
                 author: None,
                 keywords: None,

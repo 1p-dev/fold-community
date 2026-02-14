@@ -55,12 +55,10 @@ async fn test_project_crud() -> Result<()> {
             description: Some("A test project".to_string()),
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-            remote_
-            remote_
-            remote_
+            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
             ..Default::default()
@@ -256,12 +254,10 @@ async fn test_repository_crud() -> Result<()> {
             description: None,
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-            remote_
-            remote_
-            remote_
+            remote_branch: Some("main".to_string()),
             connected_account_id: None,
             project_group: None,
             ..Default::default()
@@ -279,16 +275,11 @@ async fn test_repository_crud() -> Result<()> {
             description: None,
             provider: "github".to_string(),
             root_path: "/tmp/test".to_string(),
+            access_token: None,
             remote_owner: Some("testorg".to_string()),
             remote_repo: Some("testrepo".to_string()),
-            remote_
-                    remote_
-                    remote_
-                    remote_
+            remote_branch: Some("main".to_string()),
                     connected_account_id: None,
-            slug: "test-repo".to_string(),
-            name: "Test Repo".to_string(),
-            description: None,
                     project_group: None,
         },
     )
@@ -303,12 +294,12 @@ async fn test_repository_crud() -> Result<()> {
     assert_eq!(fetched.id, repo.id);
 
     // List repositories
-    let repos = db::list_projects(&pool, "proj-1").await?;
+    let repos = db::list_projects(&pool).await?;
     assert_eq!(repos.len(), 1);
 
     // Delete repository
     db::delete_project(&pool, &repo.id).await?;
-    let repos = db::list_projects(&pool, "proj-1").await?;
+    let repos = db::list_projects(&pool).await?;
     assert_eq!(repos.len(), 0);
 
     Ok(())
@@ -329,7 +320,7 @@ async fn test_embedding_hash_fallback() -> Result<()> {
         dimension: 768,
     };
 
-    let service = EmbeddingService::new(&config)?;
+    let service = EmbeddingService::new(pool.clone(), &config).await?;
 
     // Should use hash fallback
     assert!(!service.has_providers());
@@ -359,7 +350,7 @@ async fn test_embedding_normalization() -> Result<()> {
         dimension: 768,
     };
 
-    let service = EmbeddingService::new(&config)?;
+    let service = EmbeddingService::new(pool.clone(), &config).await?;
 
     let embeddings = service.embed(vec!["some random text".to_string()]).await?;
 
@@ -380,7 +371,7 @@ async fn test_embedding_batch() -> Result<()> {
         dimension: 256,
     };
 
-    let service = EmbeddingService::new(&config)?;
+    let service = EmbeddingService::new(pool.clone(), &config).await?;
 
     // Test batch processing
     let texts = vec![
@@ -413,7 +404,7 @@ async fn test_embedding_single() -> Result<()> {
         dimension: 512,
     };
 
-    let service = EmbeddingService::new(&config)?;
+    let service = EmbeddingService::new(pool.clone(), &config).await?;
 
     let embedding = service.embed_single("single text").await?;
     assert_eq!(embedding.len(), 512);
@@ -435,7 +426,7 @@ async fn test_empty_input() -> Result<()> {
         dimension: 768,
     };
 
-    let service = EmbeddingService::new(&config)?;
+    let service = EmbeddingService::new(pool.clone(), &config).await?;
 
     // Empty input should return empty result
     let embeddings = service.embed(vec![]).await?;
