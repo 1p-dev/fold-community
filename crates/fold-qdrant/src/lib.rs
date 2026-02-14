@@ -271,15 +271,17 @@ impl QdrantService {
             .search_points(builder)
             .await
         {
-            Ok(r) => r,
+            Ok(resp) => resp,
             Err(e) => {
-                let err_str = format!("{}", e);
-                let err_lower = err_str.to_lowercase();
+                let err_lower = e.to_string().to_lowercase();
                 if err_lower.contains("not found")
-                    || err_lower.contains("doesn't exist")
                     || err_lower.contains("does not exist")
                     || err_lower.contains("not_found")
+                    || err_lower.contains("doesn't exist")
+                    || err_lower.contains("collection")
+                        && (err_lower.contains("missing") || err_lower.contains("no such"))
                 {
+                    tracing::warn!(collection = %collection_name, "Collection not found, returning empty results");
                     return Ok(vec![]);
                 }
                 return Err(Error::VectorStore(format!("Search failed: {}", e)));
