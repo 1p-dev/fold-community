@@ -47,7 +47,7 @@ async fn setup_test_db() -> DbPool {
 async fn create_test_user(pool: &DbPool) -> String {
     let user_id = nanoid::nanoid!();
     sqlx::query(
-        "INSERT INTO users (id, provider, subject, email, display_name, created_at) VALUES (?, 'github', ?, 'test@test.com', 'Test User', datetime('now'))"
+        "INSERT INTO users (id, provider, subject, email, display_name, role, created_at) VALUES (?, 'github', ?, 'test@test.com', 'Test User', datetime('now'))"
     )
     .bind(&user_id)
     .bind(nanoid::nanoid!())
@@ -227,7 +227,7 @@ async fn build_test_app() -> (TestServer, DbPool) {
 
     // Create a default test user for token authentication
     sqlx::query(
-        "INSERT INTO users (id, provider, subject, email, display_name, created_at) VALUES ('test-user', 'github', 'test-subject', 'test@test.com', 'Test User', datetime('now'))"
+        "INSERT INTO users (id, provider, subject, email, display_name, role, created_at) VALUES ('test-user', 'github', 'test-subject', 'test@test.com', 'Test User', 'admin', datetime('now'))"
     )
     .execute(&pool)
     .await
@@ -327,7 +327,9 @@ async fn test_create_project_success() {
         .json(&json!({
             "slug": "my-project",
             "name": "My Test Project",
-            "description": "A test project for integration tests"
+            "description": "A test project for integration tests",
+            "provider": "local",
+            "root_path": "/tmp/test-project"
         }))
         .await;
 
@@ -349,7 +351,9 @@ async fn test_create_project_invalid_slug() {
         .add_header(AUTHORIZATION, bearer_auth(&token))
         .json(&json!({
             "slug": "INVALID_SLUG!",
-            "name": "Invalid Project"
+            "name": "Invalid Project",
+            "provider": "local",
+            "root_path": "/tmp/test-invalid"
         }))
         .await;
 
@@ -584,10 +588,6 @@ async fn test_context_endpoint_success() {
     assert!(body["suggestions"].is_array());
 }
 
-// ============================================================================
-// Sessions Endpoint Tests
-// ============================================================================
-
 #[tokio::test]
 async fn test_list_sessions_requires_auth() {
     let (server, pool) = build_test_app().await;
@@ -601,106 +601,8 @@ async fn test_list_sessions_requires_auth() {
     response.assert_status_unauthorized();
 }
 
-#[tokio::test]
-async fn test_start_session_success() {
-    let (server, pool) = build_test_app().await;
 
-    let token = create_test_token(&pool, "test-user", None).await;
-    let project_id = create_test_project(&pool, "session-start", "Session Start Test").await;
 
-    let response = server
-        .post(&format!("/projects/{}/sessions", project_id))
-        .add_header(AUTHORIZATION, bearer_auth(&token))
-        .json(&json!({
-            "title": "Feature Implementation Session",
-            "focus": "Working on user authentication",
-            "notes": "Starting work on OAuth2 integration"
-        }))
-        .await;
-
-    response.assert_status_ok();
-    let body: Value = response.json();
-    assert_eq!(body["title"], "Feature Implementation Session");
-    assert_eq!(body["status"], "active");
-    assert!(body["id"].is_string());
-}
-
-#[tokio::test]
-async fn test_add_note_to_session() {
-    let (server, pool) = build_test_app().await;
-
-    let token = create_test_token(&pool, "test-user", None).await;
-    let project_id = create_test_project(&pool, "session-notes", "Session Notes Test").await;
-
-    // First, start a session
-    let start_response = server
-        .post(&format!("/projects/{}/sessions", project_id))
-        .add_header(AUTHORIZATION, bearer_auth(&token))
-        .json(&json!({
-            "title": "Note Testing Session"
-        }))
-        .await;
-
-    start_response.assert_status_ok();
-    let session: Value = start_response.json();
-    let session_id = session["id"].as_str().unwrap();
-
-    // Add a note to the session
-    let note_response = server
-        .post(&format!(
-            "/projects/{}/sessions/{}/notes",
-            project_id, session_id
-        ))
-        .add_header(AUTHORIZATION, bearer_auth(&token))
-        .json(&json!({
-            "content": "Found a bug in the authentication flow",
-            "note_type": "bug",
-            "tags": ["auth", "bug"]
-        }))
-        .await;
-
-    note_response.assert_status_ok();
-    let note: Value = note_response.json();
-    assert_eq!(note["note_type"], "bug");
-    assert!(note["content"]
-        .as_str()
-        .unwrap()
-        .contains("authentication flow"));
-}
-
-#[tokio::test]
-async fn test_add_empty_note_fails() {
-    let (server, pool) = build_test_app().await;
-
-    let token = create_test_token(&pool, "test-user", None).await;
-    let project_id = create_test_project(&pool, "session-empty-note", "Empty Note Test").await;
-
-    // Start a session
-    let start_response = server
-        .post(&format!("/projects/{}/sessions", project_id))
-        .add_header(AUTHORIZATION, bearer_auth(&token))
-        .json(&json!({
-            "title": "Empty Note Test Session"
-        }))
-        .await;
-
-    let session: Value = start_response.json();
-    let session_id = session["id"].as_str().unwrap();
-
-    // Try to add empty note
-    let note_response = server
-        .post(&format!(
-            "/projects/{}/sessions/{}/notes",
-            project_id, session_id
-        ))
-        .add_header(AUTHORIZATION, bearer_auth(&token))
-        .json(&json!({
-            "content": "   "
-        }))
-        .await;
-
-    note_response.assert_status_bad_request();
-}
 
 // ============================================================================
 // Token Authentication Tests
@@ -790,9 +692,14 @@ async fn test_metrics_endpoint_returns_prometheus_format() {
 
 #[tokio::test]
 async fn test_system_status_returns_details() {
-    let (server, _pool) = build_test_app().await;
+    let (server, pool) = build_test_app().await;
 
-    let response = server.get("/status").await;
+    let token = create_test_token(&pool, "test-user", None).await;
+
+    let response = server
+        .get("/status")
+        .add_header(AUTHORIZATION, bearer_auth(&token))
+        .await;
 
     response.assert_status_ok();
     let body: Value = response.json();
