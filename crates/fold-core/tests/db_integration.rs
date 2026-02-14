@@ -572,7 +572,7 @@ async fn test_repository_create_and_get() -> Result<()> {
         &pool,
         db::CreateProject {
             id: "repo-1".to_string(),
-            slug: "test-project".to_string(),
+            slug: "test-repo-1".to_string(),
             name: "Test Project".to_string(),
             description: None,
             provider: "github".to_string(),
@@ -605,7 +605,7 @@ async fn test_repository_update() -> Result<()> {
         &pool,
         db::CreateProject {
             id: "repo-1".to_string(),
-            slug: "test-project".to_string(),
+            slug: "test-repo-update".to_string(),
             name: "Test Project".to_string(),
             description: None,
             provider: "github".to_string(),
@@ -645,7 +645,7 @@ async fn test_repository_delete() -> Result<()> {
         &pool,
         db::CreateProject {
             id: "repo-1".to_string(),
-            slug: "test-project".to_string(),
+            slug: "test-repo-delete".to_string(),
             name: "Test Project".to_string(),
             description: None,
             provider: "github".to_string(),
@@ -697,7 +697,7 @@ async fn test_repository_list_by_project() -> Result<()> {
         &pool,
         db::CreateProject {
             id: "repo-1".to_string(),
-            slug: "test-project".to_string(),
+            slug: "test-repo-list-1".to_string(),
             name: "Test Project".to_string(),
             description: None,
             provider: "github".to_string(),
@@ -716,7 +716,7 @@ async fn test_repository_list_by_project() -> Result<()> {
         &pool,
         db::CreateProject {
             id: "repo-2".to_string(),
-            slug: "test-project".to_string(),
+            slug: "test-repo-list-2".to_string(),
             name: "Test Project".to_string(),
             description: None,
             provider: "github".to_string(),
@@ -735,7 +735,7 @@ async fn test_repository_list_by_project() -> Result<()> {
         &pool,
         db::CreateProject {
             id: "repo-3".to_string(),
-            slug: "test-project".to_string(),
+            slug: "test-repo-list-3".to_string(),
             name: "Test Project".to_string(),
             description: None,
             provider: "gitlab".to_string(),
