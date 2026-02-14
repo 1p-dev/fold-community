@@ -291,6 +291,7 @@ More content here."#;
         let memory = Memory {
             id: "test123".to_string(),
             project_id: "proj1".to_string(),
+            slug: "test-memory".to_string(),
             memory_type: "codebase".to_string(),
             source: None,
             content: None,

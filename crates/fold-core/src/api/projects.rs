@@ -740,6 +740,7 @@ async fn list_projects(
                 webhook_registered,
                 created_at: p.created_at.parse().unwrap_or_else(|_| Utc::now()),
                 updated_at: p.updated_at.parse().unwrap_or_else(|_| Utc::now()),
+                project_group: p.project_group.clone(),
             }
         })
         .collect();
@@ -791,6 +792,15 @@ async fn create_project(
         return Err(Error::Validation(
             "Provider must be 'local', 'github', or 'gitlab'".into(),
         ));
+    }
+
+    // Validate project_group length
+    if let Some(ref group) = request.project_group {
+        if group.len() > 255 {
+            return Err(Error::Validation(
+                "project_group must be 255 characters or fewer".into(),
+            ));
+        }
     }
 
     // For remote providers, require owner and repo
@@ -898,6 +908,7 @@ async fn create_project(
         memory_count: 0,
         ignored_commit_authors: ignored_authors,
         webhook_registered: setup.webhook_registered,
+        project_group: project.project_group.clone(),
         created_at: project.created_at.parse().unwrap_or_else(|_| Utc::now()),
         updated_at: project.updated_at.parse().unwrap_or_else(|_| Utc::now()),
     }))
@@ -982,6 +993,15 @@ async fn update_project(
                 "Invalid branch name: {}",
                 branch
             )));
+        }
+    }
+
+    // Validate project_group length
+    if let Some(ref group) = request.project_group {
+        if group.len() > 255 {
+            return Err(Error::Validation(
+                "project_group must be 255 characters or fewer".into(),
+            ));
         }
     }
 
