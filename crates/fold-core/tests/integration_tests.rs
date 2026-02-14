@@ -115,6 +115,10 @@ async fn test_job_lifecycle() -> Result<()> {
             job_type: db::JobType::IndexRepo,
             project_id: None,
             total_items: Some(10),
+            payload: None,
+            priority: None,
+            max_retries: None,
+            scheduled_at: None,
         },
     )
     .await?;
@@ -159,6 +163,10 @@ async fn test_job_failure() -> Result<()> {
             job_type: db::JobType::ReindexRepo,
             project_id: None,
             total_items: None,
+            payload: None,
+            priority: None,
+            max_retries: None,
+            scheduled_at: None,
         },
     )
     .await?;
@@ -188,6 +196,10 @@ async fn test_job_logging() -> Result<()> {
             job_type: db::JobType::IndexRepo,
             project_id: None,
             total_items: None,
+            payload: None,
+            priority: None,
+            max_retries: None,
+            scheduled_at: None,
         },
     )
     .await?;
@@ -268,8 +280,8 @@ async fn test_repository_crud() -> Result<()> {
     )
     .await?;
 
-    assert_eq!(repo.owner, "test-owner");
-    assert_eq!(repo.repo, "test-repo");
+    assert_eq!(repo.remote_owner.as_deref().unwrap_or(""), "test-owner");
+    assert_eq!(repo.remote_repo.as_deref().unwrap_or(""), "test-repo");
     assert_eq!(repo.full_name(), "test-owner/test-repo");
 
     // Get repository
@@ -303,11 +315,13 @@ async fn test_embedding_hash_fallback() -> Result<()> {
         dimension: 768,
     };
 
+    let pool = fold_core::db::init_pool(":memory:").await.expect("pool");
+    fold_core::db::migrate(&pool).await.expect("migrate");
     let service = EmbeddingService::new(pool.clone(), &config).await?;
 
     // Should use hash fallback
-    assert!(!service.has_providers());
-    assert_eq!(service.dimension(), 768);
+    assert!(!service.has_providers().await);
+    assert_eq!(service.dimension().await, 768);
 
     // Generate embeddings
     let embeddings = service.embed(vec!["test text".to_string()]).await?;
@@ -333,13 +347,15 @@ async fn test_embedding_normalization() -> Result<()> {
         dimension: 768,
     };
 
+    let pool = fold_core::db::init_pool(":memory:").await.expect("pool");
+    fold_core::db::migrate(&pool).await.expect("migrate");
     let service = EmbeddingService::new(pool.clone(), &config).await?;
 
     let embeddings = service.embed(vec!["some random text".to_string()]).await?;
 
     // Check that embedding is normalized (unit vector)
     let norm: f32 = embeddings[0].iter().map(|x| x * x).sum::<f32>().sqrt();
-    assert!((norm - 1.0).abs() < 0.001);
+    assert!((norm - 1.0_f32).abs() < 0.001);
 
     Ok(())
 }
@@ -354,6 +370,8 @@ async fn test_embedding_batch() -> Result<()> {
         dimension: 256,
     };
 
+    let pool = fold_core::db::init_pool(":memory:").await.expect("pool");
+    fold_core::db::migrate(&pool).await.expect("migrate");
     let service = EmbeddingService::new(pool.clone(), &config).await?;
 
     // Test batch processing
@@ -387,6 +405,8 @@ async fn test_embedding_single() -> Result<()> {
         dimension: 512,
     };
 
+    let pool = fold_core::db::init_pool(":memory:").await.expect("pool");
+    fold_core::db::migrate(&pool).await.expect("migrate");
     let service = EmbeddingService::new(pool.clone(), &config).await?;
 
     let embedding = service.embed_single("single text").await?;
@@ -394,7 +414,7 @@ async fn test_embedding_single() -> Result<()> {
 
     // Verify normalization
     let norm: f32 = embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
-    assert!((norm - 1.0).abs() < 0.001);
+    assert!((norm - 1.0_f32).abs() < 0.001);
 
     Ok(())
 }
@@ -409,6 +429,8 @@ async fn test_empty_input() -> Result<()> {
         dimension: 768,
     };
 
+    let pool = fold_core::db::init_pool(":memory:").await.expect("pool");
+    fold_core::db::migrate(&pool).await.expect("migrate");
     let service = EmbeddingService::new(pool.clone(), &config).await?;
 
     // Empty input should return empty result

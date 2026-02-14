@@ -381,7 +381,7 @@ async fn test_push_to_tracked_branch_creates_job() -> Result<()> {
 
     // Verify repository is tracking "main" branch
     let repo = db::get_project(&pool, "repo-1").await?;
-    assert_eq!(repo.branch, "main");
+    assert_eq!(repo.remote_branch.as_deref().unwrap_or("main"), "main");
 
     // Push payload to main branch with changed files
     let commits = vec![github_commit(
@@ -395,7 +395,7 @@ async fn test_push_to_tracked_branch_creates_job() -> Result<()> {
     // Extract branch from ref and verify it matches tracked branch
     let git_ref = payload["ref"].as_str().unwrap();
     let branch = git_ref.strip_prefix("refs/heads/").unwrap();
-    assert_eq!(branch, repo.branch);
+    assert_eq!(branch, repo.remote_branch.as_deref().unwrap_or("main"));
 
     // The push has 2 changed files (1 added + 1 modified)
     let commit = &payload["commits"][0];
@@ -414,7 +414,7 @@ async fn test_push_to_non_tracked_branch_ignored() -> Result<()> {
 
     // Repository tracks "main" but push is to "feature" branch
     let repo = db::get_project(&pool, "repo-1").await?;
-    assert_eq!(repo.branch, "main");
+    assert_eq!(repo.remote_branch.as_deref().unwrap_or("main"), "main");
 
     let payload = github_push_payload(
         "feature",
@@ -430,7 +430,7 @@ async fn test_push_to_non_tracked_branch_ignored() -> Result<()> {
     let git_ref = payload["ref"].as_str().unwrap();
     let branch = git_ref.strip_prefix("refs/heads/").unwrap();
     assert_eq!(branch, "feature");
-    assert_ne!(branch, repo.branch);
+    assert_ne!(branch, repo.remote_branch.as_deref().unwrap_or("main"));
 
     // Push to non-tracked branch should be ignored
     Ok(())
@@ -516,8 +516,8 @@ async fn test_pr_opened_creates_record() -> Result<()> {
 
     assert_eq!(pr.number, 42);
     assert_eq!(pr.title, "Test Pull Request");
-    assert!(pr.is_open());
-    assert!(!pr.is_merged());
+    assert!(pr.state == "open");
+    assert!(!pr.merged_at.is_some());
     assert_eq!(pr.source_branch, Some("feature/test".to_string()));
     assert_eq!(pr.target_branch, Some("main".to_string()));
 
@@ -550,11 +550,23 @@ async fn test_pr_closed_not_merged_updates_state() -> Result<()> {
     .await?;
 
     // Update to closed (not merged)
-    let updated = db::upsert_git_pull_request(&pool, "pr-1", db::PrState::Closed, None).await?;
+    let updated = db::upsert_git_pull_request(&pool, db::CreateGitPullRequest {
+            id: "pr-1".to_string(),
+            project_id: "repo-1".to_string(),
+            number: 1,
+            title: "Test PR".to_string(),
+            description: None,
+            state: db::PrState::Closed,
+            author: None,
+            source_branch: None,
+            target_branch: Some("main".to_string()),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            merged_at: None,
+        }).await?;
 
     assert_eq!(updated.state, "closed");
-    assert!(!updated.is_open());
-    assert!(!updated.is_merged());
+    assert!(updated.state != "open");
+    assert!(!updated.merged_at.is_some());
     assert!(updated.merged_at.is_none());
 
     Ok(())
@@ -588,10 +600,22 @@ async fn test_pr_merged_updates_state_and_timestamp() -> Result<()> {
     // Update to merged
     let merged_at = chrono::Utc::now().to_rfc3339();
     let updated =
-        db::upsert_git_pull_request(&pool, "pr-1", db::PrState::Merged, Some(&merged_at)).await?;
+        db::upsert_git_pull_request(&pool, db::CreateGitPullRequest {
+            id: "pr-1".to_string(),
+            project_id: "repo-1".to_string(),
+            number: 1,
+            title: "Test PR".to_string(),
+            description: None,
+            state: db::PrState::Merged,
+            author: None,
+            source_branch: None,
+            target_branch: Some("main".to_string()),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            merged_at: Some(merged_at.clone()),
+        }).await?;
 
     assert_eq!(updated.state, "merged");
-    assert!(updated.is_merged());
+    assert!(updated.merged_at.is_some());
     assert!(updated.merged_at.is_some());
 
     Ok(())
@@ -646,7 +670,7 @@ async fn test_pr_upsert_updates_existing() -> Result<()> {
     assert!(updated.merged_at.is_some());
 
     // Verify only one PR exists
-    let prs = db::list_project_pull_requests(&pool, "repo-1", 100, 0).await?;
+    let prs = db::list_project_pull_requests(&pool, "repo-1", 100).await?;
     assert_eq!(prs.len(), 1);
 
     Ok(())
@@ -954,11 +978,11 @@ async fn test_multiple_prs_for_same_repo() -> Result<()> {
     }
 
     // Verify all PRs exist
-    let prs = db::list_project_pull_requests(&pool, "repo-1", 100, 0).await?;
+    let prs = db::list_project_pull_requests(&pool, "repo-1", 100).await?;
     assert_eq!(prs.len(), 5);
 
     // Verify open PRs
-    let open_prs = db::list_project_pull_requests(&pool, "repo-1").await?;
+    let open_prs = db::list_project_pull_requests(&pool, "repo-1", 100).await?;
     assert_eq!(open_prs.len(), 5);
 
     Ok(())

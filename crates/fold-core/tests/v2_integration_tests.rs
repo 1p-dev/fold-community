@@ -259,7 +259,7 @@ async fn test_decay_with_strength_weight_0_3() {
     let expected_combined = (1.0 - weight) * score + weight * strength;
 
     // expected_combined = 0.7 * 0.85 + 0.3 * 0.75 = 0.595 + 0.225 = 0.82
-    let diff = (expected_combined - 0.82).abs();
+    let diff = ((expected_combined) - (0.82) as f64).abs();
     assert!(diff < 0.01, "Combined score calculation incorrect");
 }
 
@@ -284,8 +284,8 @@ async fn test_old_memory_with_default_decay() {
     let strength_after_30_days = 0.5_f64;
     let strength_after_60_days = 0.25_f64;
 
-    assert!((strength_after_30_days - 0.5).abs() < 0.01);
-    assert!((strength_after_60_days - 0.25).abs() < 0.01);
+    assert!(((strength_after_30_days) - (0.5) as f64).abs() < 0.01);
+    assert!(((strength_after_60_days) - (0.25) as f64).abs() < 0.01);
 }
 
 // ============================================================================

@@ -1233,23 +1233,23 @@ async fn test_decay_score_blending() {
 
     // Pure semantic (weight = 0)
     let pure_semantic = blend_scores(0.9, 0.3, 0.0);
-    assert!(
-        (pure_semantic - 0.9).abs() < 0.001,
+    assert!((
+        (pure_semantic) - (0.9) as f64).abs() < 0.001,
         "Pure semantic should equal relevance score"
     );
 
     // Pure strength (weight = 1)
     let pure_strength = blend_scores(0.9, 0.3, 1.0);
-    assert!(
-        (pure_strength - 0.3).abs() < 0.001,
+    assert!((
+        (pure_strength) - (0.3) as f64).abs() < 0.001,
         "Pure strength should equal strength score"
     );
 
     // Default weight (0.3)
     // combined = 0.7 * 0.9 + 0.3 * 0.5 = 0.63 + 0.15 = 0.78
     let blended = blend_scores(0.9, 0.5, 0.3);
-    assert!(
-        (blended - 0.78).abs() < 0.001,
+    assert!((
+        (blended) - (0.78) as f64).abs() < 0.001,
         "Blended score should be 0.78: {}",
         blended
     );

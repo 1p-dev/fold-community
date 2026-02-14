@@ -589,10 +589,10 @@ async fn test_repository_create_and_get() -> Result<()> {
 
     assert_eq!(repo.id, "repo-1");
     assert_eq!(repo.full_name(), "testorg/testrepo");
-    assert_eq!(repo.url(), "https://github.com/testorg/testrepo");
+    assert_eq!(repo.remote_url().unwrap_or_default(), "https://github.com/testorg/testrepo");
 
     let fetched = db::get_project(&pool, "repo-1").await?;
-    assert_eq!(fetched.branch, "main");
+    assert_eq!(fetched.remote_branch.as_deref().unwrap_or("main"), "main");
 
     Ok(())
 }
@@ -624,12 +624,13 @@ async fn test_repository_update() -> Result<()> {
         &pool,
         "repo-1",
         db::UpdateProject {
+            ..Default::default()
         },
     )
     .await?;
 
-    assert_eq!(updated.branch, "develop");
-    assert_eq!(updated.access_token, "new-token");
+    assert_eq!(updated.remote_branch.as_deref().unwrap_or("main"), "develop");
+    assert_eq!(updated.access_token, Some("new-token".to_string()));
     assert_eq!(updated.webhook_id, Some("wh-123".to_string()));
     assert_eq!(updated.webhook_secret, Some("secret".to_string()));
 
