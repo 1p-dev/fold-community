@@ -91,7 +91,12 @@ async fn create_test_project(pool: &DbPool, slug: &str, name: &str) -> String {
             id: nanoid::nanoid!(),
             name: name.to_string(),
             slug: slug.to_string(),
-            description: Some(format!("Test project: {}", name)),
+            description: Some(format!("Test project: {,
+            ..Default::default()}", name)),
+            provider: "local".to_string(),
+            root_path: "/tmp/test".to_string(),
+            connected_account_id: None,
+            project_group: None,
         },
     )
     .await
@@ -147,7 +152,7 @@ async fn build_test_state(pool: DbPool) -> AppState {
         "./test_fold",
     )));
     let fold_storage = Arc::new(FoldStorageService::new());
-    let content_resolver = Arc::new(fold::services::ContentResolverService::new(
+    let content_resolver = Arc::new(fold_core::services::ContentResolverService::new(
         pool.clone(),
         meta_storage.clone(),
     ));

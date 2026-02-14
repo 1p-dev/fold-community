@@ -214,7 +214,7 @@ impl Project {
 }
 
 /// Input for creating a new project.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateProject {
     pub id: String,
     pub slug: String,

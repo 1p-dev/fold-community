@@ -87,6 +87,17 @@ async fn create_test_project(pool: &DbPool, id: &str, slug: &str, name: &str) ->
             slug: slug.to_string(),
             name: name.to_string(),
             description: Some("Test project".to_string()),
+            provider: "local".to_string(),
+            root_path: "/tmp/test".to_string(),
+            remote_owner: Some("testorg".to_string()),
+            remote_repo: Some("testrepo".to_string()),
+            remote_
+            remote_
+            remote_
+            remote_
+            connected_account_id: None,
+            project_group: None,
+            ..Default::default()
         },
     )
     .await?;
@@ -581,6 +592,17 @@ async fn test_project_create_slug_generation() -> Result<()> {
             slug: slug.clone(),
             name: name.to_string(),
             description: None,
+            provider: "local".to_string(),
+            root_path: "/tmp/test".to_string(),
+            remote_owner: Some("testorg".to_string()),
+            remote_repo: Some("testrepo".to_string()),
+            remote_
+            remote_
+            remote_
+            remote_
+            connected_account_id: None,
+            project_group: None,
+            ..Default::default()
         },
     )
     .await?;
@@ -745,7 +767,6 @@ async fn test_codebase_index_job_creation() -> Result<()> {
             id: "job-index-1".to_string(),
             job_type: db::JobType::IndexRepo,
             project_id: Some("proj-index".to_string()),
-            repository_id: None,
             total_items: None,
             payload: None,
             priority: None,

@@ -53,6 +53,17 @@ async fn test_project_crud() -> Result<()> {
             name: "Test Project".to_string(),
             slug: "test-project".to_string(),
             description: Some("A test project".to_string()),
+            provider: "local".to_string(),
+            root_path: "/tmp/test".to_string(),
+            remote_owner: Some("testorg".to_string()),
+            remote_repo: Some("testrepo".to_string()),
+            remote_
+            remote_
+            remote_
+            remote_
+            connected_account_id: None,
+            project_group: None,
+            ..Default::default()
         },
     )
     .await?;
@@ -106,8 +117,12 @@ async fn test_job_lifecycle() -> Result<()> {
             id: "job-1".to_string(),
             job_type: db::JobType::IndexRepo,
             project_id: None,
-            repository_id: None,
             total_items: Some(10),
+        
+            payload: None,
+            priority: None,
+            max_retries: None,
+            scheduled_at: None,
         },
     )
     .await?;
@@ -151,8 +166,12 @@ async fn test_job_failure() -> Result<()> {
             id: "job-fail".to_string(),
             job_type: db::JobType::ReindexRepo,
             project_id: None,
-            repository_id: None,
             total_items: None,
+        
+            payload: None,
+            priority: None,
+            max_retries: None,
+            scheduled_at: None,
         },
     )
     .await?;
@@ -181,8 +200,12 @@ async fn test_job_logging() -> Result<()> {
             id: "job-log".to_string(),
             job_type: db::JobType::IndexRepo,
             project_id: None,
-            repository_id: None,
             total_items: None,
+        
+            payload: None,
+            priority: None,
+            max_retries: None,
+            scheduled_at: None,
         },
     )
     .await?;
@@ -231,41 +254,61 @@ async fn test_repository_crud() -> Result<()> {
             name: "Test".to_string(),
             slug: "test".to_string(),
             description: None,
+            provider: "local".to_string(),
+            root_path: "/tmp/test".to_string(),
+            remote_owner: Some("testorg".to_string()),
+            remote_repo: Some("testrepo".to_string()),
+            remote_
+            remote_
+            remote_
+            remote_
+            connected_account_id: None,
+            project_group: None,
+            ..Default::default()
         },
     )
     .await?;
 
     // Create repository
-    let repo = db::create_repository(
+    let repo = db::create_project(
         &pool,
-        db::CreateRepository {
+        db::CreateProject {
             id: "repo-1".to_string(),
-            project_id: "proj-1".to_string(),
-            provider: db::GitProvider::GitHub,
-            owner: "test-owner".to_string(),
-            repo: "test-repo".to_string(),
-            branch: "main".to_string(),
-            access_token: "token123".to_string(),
-            local_path: None,
+            slug: "test-repo".to_string(),
+            name: "Test Repo".to_string(),
+            description: None,
+            provider: "github".to_string(),
+            root_path: "/tmp/test".to_string(),
+            remote_owner: Some("testorg".to_string()),
+            remote_repo: Some("testrepo".to_string()),
+            remote_
+                    remote_
+                    remote_
+                    remote_
+                    connected_account_id: None,
+            slug: "test-repo".to_string(),
+            name: "Test Repo".to_string(),
+            description: None,
+                    project_group: None,
         },
     )
     .await?;
 
-    assert_eq!(repo.owner, "test-owner");
-    assert_eq!(repo.repo, "test-repo");
+    assert_eq!(repo.remote_owner.as_deref().unwrap_or(""), "test-owner");
+    assert_eq!(repo.remote_repo.as_deref().unwrap_or(""), "test-repo");
     assert_eq!(repo.full_name(), "test-owner/test-repo");
 
     // Get repository
-    let fetched = db::get_repository(&pool, &repo.id).await?;
+    let fetched = db::get_project(&pool, &repo.id).await?;
     assert_eq!(fetched.id, repo.id);
 
     // List repositories
-    let repos = db::list_project_repositories(&pool, "proj-1").await?;
+    let repos = db::list_projects(&pool, "proj-1").await?;
     assert_eq!(repos.len(), 1);
 
     // Delete repository
-    db::delete_repository(&pool, &repo.id).await?;
-    let repos = db::list_project_repositories(&pool, "proj-1").await?;
+    db::delete_project(&pool, &repo.id).await?;
+    let repos = db::list_projects(&pool, "proj-1").await?;
     assert_eq!(repos.len(), 0);
 
     Ok(())
