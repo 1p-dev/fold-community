@@ -131,6 +131,9 @@ async fn run_migrations(pool: &DbPool) {
         "ALTER TABLE projects ADD COLUMN connected_account_id TEXT",
         // Drop chunks table -- chunks are now stored as memories
         "DROP TABLE IF EXISTS chunks",
+        // Add project_group column for grouping projects
+        "ALTER TABLE projects ADD COLUMN project_group TEXT",
+        "CREATE INDEX IF NOT EXISTS idx_projects_group ON projects(project_group)",
     ];
 
     for sql in &migrations {

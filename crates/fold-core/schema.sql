@@ -57,11 +57,15 @@ CREATE TABLE IF NOT EXISTS projects (
     decay_strength_weight REAL,
     decay_half_life_days REAL,
 
+    -- Grouping
+    project_group TEXT,               -- optional label for grouping projects
+
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_projects_provider ON projects(provider);
+CREATE INDEX IF NOT EXISTS idx_projects_group ON projects(project_group);
 
 -- ============================================================================
 -- Memories (simplified - content stored in fold/)

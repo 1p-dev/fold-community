@@ -32,6 +32,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
     // Collection routes (no project-level auth, just require_auth)
     let collection = Router::new()
         .route("/", get(list_projects).post(create_project))
+        .route("/groups", get(list_project_groups))
         .layer(auth_layer.clone());
 
     // Project-scoped read routes
@@ -77,6 +78,8 @@ pub struct ListProjectsQuery {
     /// Filter by name (partial match)
     #[allow(dead_code)]
     pub name: Option<String>,
+    /// Filter by project group
+    pub group: Option<String>,
     /// Pagination offset
     #[serde(default)]
     pub offset: u32,
@@ -138,6 +141,8 @@ pub struct CreateProjectRequest {
     pub access_token: Option<String>,
     /// ID of a connected account to use for auth (alternative to access_token)
     pub connected_account_id: Option<String>,
+    /// Optional group label for organizing projects
+    pub project_group: Option<String>,
 }
 
 /// Request to update a project.
@@ -151,6 +156,8 @@ pub struct UpdateProjectRequest {
     pub ignored_commit_authors: Option<Vec<String>>,
     /// Remote branch to track (for github/gitlab providers)
     pub remote_branch: Option<String>,
+    /// Optional group label (empty string clears the group)
+    pub project_group: Option<String>,
 }
 
 /// Project response.
@@ -174,6 +181,9 @@ pub struct ProjectResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_branch: Option<String>,
     pub memory_count: u32,
+    /// Optional group label
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_group: Option<String>,
     /// Author patterns to ignore during webhook processing
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ignored_commit_authors: Vec<String>,
@@ -624,13 +634,13 @@ async fn list_projects(
 
     // Admin users see all projects
     if auth.is_admin() {
-        // Fetch all projects from database
+        // Fetch all projects from database (with optional group filter)
         let projects =
-            crate::db::list_projects_paginated(&state.db, limit as i64, query.offset as i64)
+            crate::db::list_projects_filtered(&state.db, query.group.as_deref(), limit as i64, query.offset as i64)
                 .await?;
 
         // Get total count
-        let total = crate::db::count_projects(&state.db).await.unwrap_or(0) as u32;
+        let total = crate::db::count_projects_filtered(&state.db, query.group.as_deref()).await.unwrap_or(0) as u32;
 
         let project_responses: Vec<ProjectResponse> = projects
             .into_iter()
@@ -656,6 +666,7 @@ async fn list_projects(
                     remote_repo: p.remote_repo,
                     remote_branch: p.remote_branch,
                     memory_count: 0,
+                    project_group: p.project_group.clone(),
                     ignored_commit_authors: ignored_authors,
                     webhook_registered,
                     created_at: p.created_at.parse().unwrap_or_else(|_| Utc::now()),
@@ -739,6 +750,20 @@ async fn list_projects(
         offset: query.offset,
         limit,
     }))
+}
+
+/// List distinct project group names.
+///
+/// GET /projects/groups
+///
+/// Returns an array of distinct group names used across all projects.
+#[axum::debug_handler]
+async fn list_project_groups(
+    State(state): State<AppState>,
+    axum::extract::Extension(_auth): axum::extract::Extension<crate::middleware::AuthUser>,
+) -> Result<Json<serde_json::Value>> {
+    let groups = crate::db::list_project_groups(&state.db).await?;
+    Ok(Json(serde_json::json!({ "groups": groups })))
 }
 
 /// Create a new project.
@@ -847,6 +872,7 @@ async fn create_project(
         remote_branch: request.remote_branch,
         access_token: resolved_token,
         connected_account_id: resolved_account_id,
+        project_group: request.project_group,
     };
 
     let project = crate::db::create_project(&state.db, input).await?;
@@ -917,6 +943,7 @@ async fn get_project(
         remote_repo: project.remote_repo,
         remote_branch: project.remote_branch,
         memory_count,
+        project_group: project.project_group.clone(),
         ignored_commit_authors: ignored_authors,
         webhook_registered,
         created_at: project.created_at.parse().unwrap_or_else(|_| Utc::now()),
@@ -975,6 +1002,7 @@ async fn update_project(
         description: request.description,
         ignored_commit_authors: ignored_authors_json,
         remote_branch: request.remote_branch,
+        project_group: request.project_group,
     };
 
     let project = crate::db::update_project(&state.db, &existing.id, input).await?;
@@ -1030,6 +1058,7 @@ async fn update_project(
         remote_repo: project.remote_repo,
         remote_branch: project.remote_branch,
         memory_count,
+        project_group: project.project_group.clone(),
         ignored_commit_authors: ignored_authors,
         webhook_registered,
         created_at: project.created_at.parse().unwrap_or_else(|_| Utc::now()),
