@@ -28,7 +28,7 @@ async fn create_test_project(pool: &db::DbPool, id: &str) {
         db::CreateProject {
             id: id.to_string(),
             name: "Test Project".to_string(),
-            slug: "test-project".to_string(),
+            slug: format!("test-project-{}", id),
             description: Some("Test project for webhook testing".to_string()),
             provider: "local".to_string(),
             root_path: "/tmp/test".to_string(),
@@ -55,7 +55,7 @@ async fn create_test_repository(
         pool,
         db::CreateProject {
             id: repo_id.to_string(),
-            slug: "test-project".to_string(),
+            slug: format!("test-repo-{}", repo_id),
             name: "Test Project".to_string(),
             description: None,
             provider: "github".to_string(),
