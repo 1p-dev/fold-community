@@ -2,76 +2,33 @@ name: CI
 
 on:
   push:
-    tags:
-      - 'v*.*.*'  # Trigger only on version tags (v1.2.3)
+    branches: [main]
   pull_request:
-    branches: [ main ]
-  workflow_dispatch:
+    branches: [main]
 
 env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: 1p-dev/fold-community
+  CARGO_TERM_COLOR: always
 
 jobs:
-  docker:
-    name: Build Docker Image
+  build-and-test:
     runs-on: ubuntu-latest
-    # needs: test  # Temporarily disabled - code has compilation errors in tests
-    permissions:
-      contents: read
-      packages: write
+
+    services:
+      qdrant:
+        image: qdrant/qdrant:latest
+        ports:
+          - 6333:6333
+          - 6334:6334
 
     steps:
       - uses: actions/checkout@v4
 
-      # Set up Docker Buildx (required for cache)
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - uses: dtolnay/rust-toolchain@stable
 
-      # Login to GHCR (only on version tags)
-      - name: Log in to GitHub Container Registry
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
 
-      # Extract metadata for Docker tags
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+      - name: Build
+        run: cargo build --workspace
 
-      # Build and push (with layer caching!)
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: ./Dockerfile.buildkit
-          platforms: linux/amd64
-          # Push only on version tags (not main branch)
-          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          # Enable layer caching - this is the KEY optimization!
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      # Summary
-      - name: Build summary
-        run: |
-          echo "### Docker Build Summary :rocket:" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "- **Image**: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **Tags**: ${{ steps.meta.outputs.tags }}" >> $GITHUB_STEP_SUMMARY
-          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            echo "- **Status**: ✅ Pushed to registry" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "- **Status**: ⏭️  Build only (not pushed)" >> $GITHUB_STEP_SUMMARY
-          fi
+      - name: Test
+        run: cargo test --workspace

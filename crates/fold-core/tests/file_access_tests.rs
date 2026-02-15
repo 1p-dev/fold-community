@@ -88,6 +88,7 @@ async fn create_project_with_root(pool: &DbPool, root_path: &str) -> String {
             remote_branch: None,
             access_token: None,
             connected_account_id: None,
+            project_group: None,
         },
     )
     .await

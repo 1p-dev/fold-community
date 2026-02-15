@@ -471,8 +471,8 @@ async fn test_http_decay_config_affects_search_results() {
         .expect("No combined_score");
 
     // Scores should be different (one is pure semantic, one is pure strength)
-    assert!(
-        (score1 - score2).abs() > 0.01,
+    assert!((
+        (score1) - (score2) as f64).abs() > 0.01,
         "Decay config should affect search results"
     );
 

@@ -119,6 +119,9 @@ pub struct Project {
     pub decay_strength_weight: Option<f64>,
     pub decay_half_life_days: Option<f64>,
 
+    // Grouping
+    pub project_group: Option<String>,
+
     pub created_at: String,
     pub updated_at: String,
 }
@@ -211,7 +214,7 @@ impl Project {
 }
 
 /// Input for creating a new project.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateProject {
     pub id: String,
     pub slug: String,
@@ -227,6 +230,7 @@ pub struct CreateProject {
     pub remote_branch: Option<String>,
     pub access_token: Option<String>,
     pub connected_account_id: Option<String>,
+    pub project_group: Option<String>,
 }
 
 /// Input for updating a project.
@@ -239,6 +243,8 @@ pub struct UpdateProject {
     pub ignored_commit_authors: Option<String>,
     /// Remote branch to track (for github/gitlab providers)
     pub remote_branch: Option<String>,
+    /// Optional group label (empty string clears the group)
+    pub project_group: Option<String>,
 }
 
 /// Metadata repository configuration.
@@ -263,8 +269,8 @@ pub struct MetadataRepoConfig {
 pub async fn create_project(pool: &DbPool, input: CreateProject) -> Result<Project> {
     sqlx::query_as::<_, Project>(
         r#"
-        INSERT INTO projects (id, slug, name, description, provider, root_path, remote_owner, remote_repo, remote_branch, access_token, connected_account_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO projects (id, slug, name, description, provider, root_path, remote_owner, remote_repo, remote_branch, access_token, connected_account_id, project_group)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         RETURNING *
         "#,
     )
@@ -279,6 +285,7 @@ pub async fn create_project(pool: &DbPool, input: CreateProject) -> Result<Proje
     .bind(&input.remote_branch)
     .bind(&input.access_token)
     .bind(&input.connected_account_id)
+    .bind(&input.project_group)
     .fetch_one(pool)
     .await
     .map_err(|e| match e {
@@ -347,6 +354,14 @@ pub async fn update_project(pool: &DbPool, id: &str, input: UpdateProject) -> Re
     if let Some(remote_branch) = input.remote_branch {
         updates.push("remote_branch = ?");
         bindings.push(remote_branch);
+    }
+    if let Some(ref group) = input.project_group {
+        if group.is_empty() {
+            updates.push("project_group = NULL");
+        } else {
+            updates.push("project_group = ?");
+            bindings.push(group.clone());
+        }
     }
 
     if updates.is_empty() {
@@ -530,6 +545,59 @@ pub async fn count_projects(pool: &DbPool) -> Result<i64> {
         .fetch_one(pool)
         .await?;
     Ok(count)
+}
+
+/// List projects with optional group filter and pagination.
+pub async fn list_projects_filtered(
+    pool: &DbPool,
+    group: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<Project>> {
+    match group {
+        Some(g) => {
+            sqlx::query_as::<_, Project>(
+                r#"
+                SELECT * FROM projects
+                WHERE project_group = ?
+                ORDER BY name ASC
+                LIMIT ? OFFSET ?
+                "#,
+            )
+            .bind(g)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(pool)
+            .await
+            .map_err(Error::Database)
+        }
+        None => list_projects_paginated(pool, limit, offset).await,
+    }
+}
+
+/// Count projects with optional group filter.
+pub async fn count_projects_filtered(pool: &DbPool, group: Option<&str>) -> Result<i64> {
+    match group {
+        Some(g) => {
+            let (count,): (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM projects WHERE project_group = ?")
+                    .bind(g)
+                    .fetch_one(pool)
+                    .await?;
+            Ok(count)
+        }
+        None => count_projects(pool).await,
+    }
+}
+
+/// Get distinct project group names.
+pub async fn list_project_groups(pool: &DbPool) -> Result<Vec<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT project_group FROM projects WHERE project_group IS NOT NULL AND project_group != '' ORDER BY project_group ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(g,)| g).collect())
 }
 
 /// Search projects by name or description.
@@ -1173,6 +1241,8 @@ mod tests {
             remote_repo: None,
             remote_branch: None,
             access_token: None,
+            connected_account_id: None,
+            project_group: None,
         }
     }
 

@@ -18,6 +18,7 @@
 //!             model: "gemini-embedding-001".to_string(),
 //!             api_key: "your-api-key".to_string(),
 //!             priority: 1,
+//!             search_priority: None,
 //!         },
 //!     ],
 //!     dimension: 768,

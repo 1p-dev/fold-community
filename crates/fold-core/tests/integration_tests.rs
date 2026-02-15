@@ -26,11 +26,6 @@ async fn test_database_init_and_migrate() -> Result<()> {
         .await?;
     assert_eq!(result.0, 0);
 
-    let result: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM repositories")
-        .fetch_one(&pool)
-        .await?;
-    assert_eq!(result.0, 0);
-
     let result: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM jobs")
         .fetch_one(&pool)
         .await?;
@@ -53,6 +48,14 @@ async fn test_project_crud() -> Result<()> {
             name: "Test Project".to_string(),
             slug: "test-project".to_string(),
             description: Some("A test project".to_string()),
+            provider: "local".to_string(),
+            root_path: "/tmp/test".to_string(),
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
+            access_token: None,
+            connected_account_id: None,
+            project_group: None,
         },
     )
     .await?;
@@ -106,8 +109,11 @@ async fn test_job_lifecycle() -> Result<()> {
             id: "job-1".to_string(),
             job_type: db::JobType::IndexRepo,
             project_id: None,
-            repository_id: None,
             total_items: Some(10),
+            payload: None,
+            priority: None,
+            max_retries: None,
+            scheduled_at: None,
         },
     )
     .await?;
@@ -151,8 +157,11 @@ async fn test_job_failure() -> Result<()> {
             id: "job-fail".to_string(),
             job_type: db::JobType::ReindexRepo,
             project_id: None,
-            repository_id: None,
             total_items: None,
+            payload: None,
+            priority: None,
+            max_retries: None,
+            scheduled_at: None,
         },
     )
     .await?;
@@ -181,8 +190,11 @@ async fn test_job_logging() -> Result<()> {
             id: "job-log".to_string(),
             job_type: db::JobType::IndexRepo,
             project_id: None,
-            repository_id: None,
             total_items: None,
+            payload: None,
+            priority: None,
+            max_retries: None,
+            scheduled_at: None,
         },
     )
     .await?;
@@ -231,42 +243,54 @@ async fn test_repository_crud() -> Result<()> {
             name: "Test".to_string(),
             slug: "test".to_string(),
             description: None,
+            provider: "local".to_string(),
+            root_path: "/tmp/test".to_string(),
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
+            access_token: None,
+            connected_account_id: None,
+            project_group: None,
         },
     )
     .await?;
 
-    // Create repository
-    let repo = db::create_repository(
+    // Create repository (as a project with remote info)
+    let repo = db::create_project(
         &pool,
-        db::CreateRepository {
+        db::CreateProject {
             id: "repo-1".to_string(),
-            project_id: "proj-1".to_string(),
-            provider: db::GitProvider::GitHub,
-            owner: "test-owner".to_string(),
-            repo: "test-repo".to_string(),
-            branch: "main".to_string(),
-            access_token: "token123".to_string(),
-            local_path: None,
+            slug: "test-project".to_string(),
+            name: "Test Project".to_string(),
+            description: None,
+            provider: "github".to_string(),
+            root_path: "/tmp/test".to_string(),
+            remote_owner: Some("test-owner".to_string()),
+            remote_repo: Some("test-repo".to_string()),
+            remote_branch: Some("main".to_string()),
+            access_token: Some("token123".to_string()),
+            connected_account_id: None,
+            project_group: None,
         },
     )
     .await?;
 
-    assert_eq!(repo.owner, "test-owner");
-    assert_eq!(repo.repo, "test-repo");
+    assert_eq!(repo.remote_owner.as_deref().unwrap_or(""), "test-owner");
+    assert_eq!(repo.remote_repo.as_deref().unwrap_or(""), "test-repo");
     assert_eq!(repo.full_name(), "test-owner/test-repo");
 
     // Get repository
-    let fetched = db::get_repository(&pool, &repo.id).await?;
+    let fetched = db::get_project(&pool, &repo.id).await?;
     assert_eq!(fetched.id, repo.id);
 
-    // List repositories
-    let repos = db::list_project_repositories(&pool, "proj-1").await?;
-    assert_eq!(repos.len(), 1);
+    // List repositories (includes proj-1 created earlier)
+    let repos = db::list_projects(&pool).await?;
+    assert_eq!(repos.len(), 2);
 
     // Delete repository
-    db::delete_repository(&pool, &repo.id).await?;
-    let repos = db::list_project_repositories(&pool, "proj-1").await?;
-    assert_eq!(repos.len(), 0);
+    db::delete_project(&pool, &repo.id).await?;
+    let repos = db::list_projects(&pool).await?;
+    assert_eq!(repos.len(), 1);
 
     Ok(())
 }
@@ -286,11 +310,13 @@ async fn test_embedding_hash_fallback() -> Result<()> {
         dimension: 768,
     };
 
-    let service = EmbeddingService::new(&config)?;
+    let pool = fold_core::db::init_pool(":memory:").await.expect("pool");
+    fold_core::db::migrate(&pool).await.expect("migrate");
+    let service = EmbeddingService::new(pool.clone(), &config).await?;
 
     // Should use hash fallback
-    assert!(!service.has_providers());
-    assert_eq!(service.dimension(), 768);
+    assert!(!service.has_providers().await);
+    assert_eq!(service.dimension().await, 768);
 
     // Generate embeddings
     let embeddings = service.embed(vec!["test text".to_string()]).await?;
@@ -316,13 +342,15 @@ async fn test_embedding_normalization() -> Result<()> {
         dimension: 768,
     };
 
-    let service = EmbeddingService::new(&config)?;
+    let pool = fold_core::db::init_pool(":memory:").await.expect("pool");
+    fold_core::db::migrate(&pool).await.expect("migrate");
+    let service = EmbeddingService::new(pool.clone(), &config).await?;
 
     let embeddings = service.embed(vec!["some random text".to_string()]).await?;
 
     // Check that embedding is normalized (unit vector)
     let norm: f32 = embeddings[0].iter().map(|x| x * x).sum::<f32>().sqrt();
-    assert!((norm - 1.0).abs() < 0.001);
+    assert!((norm - 1.0_f32).abs() < 0.001);
 
     Ok(())
 }
@@ -337,7 +365,9 @@ async fn test_embedding_batch() -> Result<()> {
         dimension: 256,
     };
 
-    let service = EmbeddingService::new(&config)?;
+    let pool = fold_core::db::init_pool(":memory:").await.expect("pool");
+    fold_core::db::migrate(&pool).await.expect("migrate");
+    let service = EmbeddingService::new(pool.clone(), &config).await?;
 
     // Test batch processing
     let texts = vec![
@@ -370,14 +400,16 @@ async fn test_embedding_single() -> Result<()> {
         dimension: 512,
     };
 
-    let service = EmbeddingService::new(&config)?;
+    let pool = fold_core::db::init_pool(":memory:").await.expect("pool");
+    fold_core::db::migrate(&pool).await.expect("migrate");
+    let service = EmbeddingService::new(pool.clone(), &config).await?;
 
     let embedding = service.embed_single("single text").await?;
     assert_eq!(embedding.len(), 512);
 
     // Verify normalization
     let norm: f32 = embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
-    assert!((norm - 1.0).abs() < 0.001);
+    assert!((norm - 1.0_f32).abs() < 0.001);
 
     Ok(())
 }
@@ -392,7 +424,9 @@ async fn test_empty_input() -> Result<()> {
         dimension: 768,
     };
 
-    let service = EmbeddingService::new(&config)?;
+    let pool = fold_core::db::init_pool(":memory:").await.expect("pool");
+    fold_core::db::migrate(&pool).await.expect("migrate");
+    let service = EmbeddingService::new(pool.clone(), &config).await?;
 
     // Empty input should return empty result
     let embeddings = service.embed(vec![]).await?;

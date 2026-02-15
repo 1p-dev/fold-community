@@ -1300,6 +1300,7 @@ async fn execute_github_project_create(
             remote_branch: Some(params.branch.unwrap_or_else(|| "main".to_string())),
             access_token: resolved_token,
             connected_account_id: resolved_account_id,
+            project_group: None,
         },
     )
     .await?;

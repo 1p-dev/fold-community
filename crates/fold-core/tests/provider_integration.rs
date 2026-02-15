@@ -444,7 +444,7 @@ mod service_integration {
         .expect("Failed to create provider");
 
         // Create LLM service from database
-        let llm_config = fold::config::config().llm.clone();
+        let llm_config = fold_core::config::config().llm.clone();
         let llm_service = LlmService::new(db.clone(), &llm_config)
             .await
             .expect("Failed to create LLM service");
@@ -483,6 +483,7 @@ mod service_integration {
                 name: "gemini".to_string(),
                 enabled: true,
                 priority: 1,
+                search_priority: None,
                 auth_type: "api_key".to_string(),
                 api_key: Some(api_key),
                 config: json!({
@@ -496,7 +497,7 @@ mod service_integration {
         .expect("Failed to create provider");
 
         // Create embedding service from database
-        let embedding_config = fold::config::config().embedding.clone();
+        let embedding_config = fold_core::config::config().embedding.clone();
         let embedding_service = EmbeddingService::new(db.clone(), &embedding_config)
             .await
             .expect("Failed to create embedding service");
@@ -570,7 +571,7 @@ mod service_integration {
         .expect("Failed to create Gemini provider");
 
         // Create LLM service
-        let llm_config = fold::config::config().llm.clone();
+        let llm_config = fold_core::config::config().llm.clone();
         let llm_service = LlmService::new(db.clone(), &llm_config)
             .await
             .expect("Failed to create LLM service");

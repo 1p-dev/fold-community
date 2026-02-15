@@ -87,6 +87,14 @@ async fn create_test_project(pool: &DbPool, id: &str, slug: &str, name: &str) ->
             slug: slug.to_string(),
             name: name.to_string(),
             description: Some("Test project".to_string()),
+            provider: "local".to_string(),
+            root_path: "/tmp/test".to_string(),
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
+            access_token: None,
+            connected_account_id: None,
+            project_group: None,
         },
     )
     .await?;
@@ -581,6 +589,14 @@ async fn test_project_create_slug_generation() -> Result<()> {
             slug: slug.clone(),
             name: name.to_string(),
             description: None,
+            provider: "local".to_string(),
+            root_path: "/tmp/test".to_string(),
+            remote_owner: None,
+            remote_repo: None,
+            remote_branch: None,
+            access_token: None,
+            connected_account_id: None,
+            project_group: None,
         },
     )
     .await?;
@@ -745,7 +761,6 @@ async fn test_codebase_index_job_creation() -> Result<()> {
             id: "job-index-1".to_string(),
             job_type: db::JobType::IndexRepo,
             project_id: Some("proj-index".to_string()),
-            repository_id: None,
             total_items: None,
             payload: None,
             priority: None,
@@ -1218,23 +1233,23 @@ async fn test_decay_score_blending() {
 
     // Pure semantic (weight = 0)
     let pure_semantic = blend_scores(0.9, 0.3, 0.0);
-    assert!(
-        (pure_semantic - 0.9).abs() < 0.001,
+    assert!((
+        (pure_semantic) - (0.9) as f64).abs() < 0.001,
         "Pure semantic should equal relevance score"
     );
 
     // Pure strength (weight = 1)
     let pure_strength = blend_scores(0.9, 0.3, 1.0);
-    assert!(
-        (pure_strength - 0.3).abs() < 0.001,
+    assert!((
+        (pure_strength) - (0.3) as f64).abs() < 0.001,
         "Pure strength should equal strength score"
     );
 
     // Default weight (0.3)
     // combined = 0.7 * 0.9 + 0.3 * 0.5 = 0.63 + 0.15 = 0.78
     let blended = blend_scores(0.9, 0.5, 0.3);
-    assert!(
-        (blended - 0.78).abs() < 0.001,
+    assert!((
+        (blended) - (0.78) as f64).abs() < 0.001,
         "Blended score should be 0.78: {}",
         blended
     );

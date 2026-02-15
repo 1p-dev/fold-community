@@ -661,6 +661,14 @@ mod tests {
                 slug: "test".to_string(),
                 name: "Test".to_string(),
                 description: None,
+                provider: "local".to_string(),
+                root_path: "/tmp/test".to_string(),
+                remote_owner: None,
+                remote_repo: None,
+                remote_branch: None,
+                access_token: None,
+                connected_account_id: None,
+                project_group: None,
             },
         )
         .await

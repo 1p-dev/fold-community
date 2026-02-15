@@ -1757,6 +1757,7 @@ mod tests {
                 remote_branch: None,
                 access_token: None,
                 connected_account_id: None,
+                project_group: None,
             },
         )
         .await

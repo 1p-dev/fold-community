@@ -57,11 +57,15 @@ CREATE TABLE IF NOT EXISTS projects (
     decay_strength_weight REAL,
     decay_half_life_days REAL,
 
+    -- Grouping
+    project_group TEXT,               -- optional label for grouping projects
+
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_projects_provider ON projects(provider);
+CREATE INDEX IF NOT EXISTS idx_projects_group ON projects(project_group);
 
 -- ============================================================================
 -- Memories (simplified - content stored in fold/)
@@ -447,6 +451,8 @@ CREATE TABLE IF NOT EXISTS ai_sessions (
     status TEXT NOT NULL DEFAULT 'active',
     summary TEXT,
     next_steps TEXT,                  -- JSON array
+    local_root TEXT,
+    repository_id TEXT,
     agent_type TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -477,6 +483,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     token_id TEXT NOT NULL,
     local_root TEXT NOT NULL,
+    repository_id TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     expires_at TEXT
 );
