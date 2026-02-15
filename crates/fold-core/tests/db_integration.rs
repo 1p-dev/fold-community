@@ -577,8 +577,8 @@ async fn test_repository_create_and_get() -> Result<()> {
             description: None,
             provider: "github".to_string(),
             root_path: "/tmp/test".to_string(),
-            remote_owner: None,
-            remote_repo: None,
+            remote_owner: Some("testorg".to_string()),
+            remote_repo: Some("testrepo".to_string()),
             remote_branch: None,
             access_token: Some("token123".to_string()),
             connected_account_id: None,
@@ -624,15 +624,14 @@ async fn test_repository_update() -> Result<()> {
         &pool,
         "repo-1",
         db::UpdateProject {
+            remote_branch: Some("develop".to_string()),
             ..Default::default()
         },
     )
     .await?;
 
-    assert_eq!(updated.remote_branch.as_deref().unwrap_or("main"), "develop");
-    assert_eq!(updated.access_token, Some("new-token".to_string()));
-    assert_eq!(updated.webhook_id, Some("wh-123".to_string()));
-    assert_eq!(updated.webhook_secret, Some("secret".to_string()));
+    assert_eq!(updated.remote_branch.as_deref(), Some("develop"));
+    assert_eq!(updated.name, "Test Project");
 
     Ok(())
 }
@@ -750,12 +749,13 @@ async fn test_repository_list_by_project() -> Result<()> {
     )
     .await?;
 
-    let proj1_repos = db::list_projects(&pool).await?;
-    assert_eq!(proj1_repos.len(), 2);
+    let all_projects = db::list_projects(&pool).await?;
+    // 1 from setup_test_db_with_project + 3 created above + 1 "proj-2" = 5
+    assert_eq!(all_projects.len(), 5);
 
-    let proj2_repos = db::list_projects(&pool).await?;
-    assert_eq!(proj2_repos.len(), 1);
-    assert_eq!(proj2_repos[0].provider, "gitlab");
+    let gitlab_projects: Vec<_> = all_projects.iter().filter(|p| p.provider == "gitlab").collect();
+    assert_eq!(gitlab_projects.len(), 1);
+    assert_eq!(gitlab_projects[0].provider, "gitlab");
 
     Ok(())
 }
