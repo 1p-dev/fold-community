@@ -556,6 +556,12 @@ impl IndexerService {
         exclude: &[String],
         files: &mut Vec<PathBuf>,
     ) -> Result<()> {
+        // Skip directories containing a .foldignore marker
+        if current.join(".foldignore").exists() {
+            debug!(dir = %current.display(), "Skipping directory: .foldignore marker found");
+            return Ok(());
+        }
+
         let mut entries = fs::read_dir(current).await.map_err(|e| {
             Error::Internal(format!(
                 "Failed to read directory {}: {}",

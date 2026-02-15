@@ -204,6 +204,22 @@ impl FileWatcher {
         })
     }
 
+    /// Check if any directory from the file's parent up to (and including) root
+    /// contains a `.foldignore` marker file.
+    fn has_foldignore_ancestor(path: &std::path::Path, root: &std::path::Path) -> bool {
+        let mut dir = path.parent();
+        while let Some(d) = dir {
+            if d.join(".foldignore").exists() {
+                return true;
+            }
+            if d == root {
+                break;
+            }
+            dir = d.parent();
+        }
+        false
+    }
+
     /// Start watching a project directory.
     async fn watch_project_inner(inner: &Arc<FileWatcherInner>, project: &db::Project) {
         let root = PathBuf::from(&project.root_path);
@@ -249,6 +265,9 @@ impl FileWatcher {
                             };
                             let rel_str = rel.to_string_lossy().replace('\\', "/");
                             if path.is_dir() {
+                                return;
+                            }
+                            if Self::has_foldignore_ancestor(path, &root_for_callback) {
                                 return;
                             }
                             if ignore_patterns.iter().any(|p| p.matches(&rel_str)) {
