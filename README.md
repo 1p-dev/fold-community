@@ -8,6 +8,8 @@ Fold captures, organises, and retrieves project knowledge across your codebase. 
 
 > **Official UI:** [fold-ui](https://github.com/1p-dev/fold-community-ui) — React web interface for Fold (separate repository)
 
+> **Engram** Pair with [Engram](https://github.com/1p-dev/fold-community) agent memory system.
+
 ---
 
 ## My use cases
