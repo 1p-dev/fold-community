@@ -157,6 +157,7 @@ async fn run_migrations(pool: &DbPool) {
     for sql in &migrations {
         if let Err(e) = sqlx::query(sql).execute(pool).await {
             // "duplicate column name" is expected on repeat runs -- ignore it
+            let msg = e.to_string();
             if !msg.contains("duplicate column") {
                 tracing::debug!(sql, error = %e, "Migration skipped");
             }
