@@ -26,11 +26,6 @@ async fn test_database_init_and_migrate() -> Result<()> {
         .await?;
     assert_eq!(result.0, 0);
 
-    let result: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM repositories")
-        .fetch_one(&pool)
-        .await?;
-    assert_eq!(result.0, 0);
-
     let result: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM jobs")
         .fetch_one(&pool)
         .await?;
@@ -260,7 +255,7 @@ async fn test_repository_crud() -> Result<()> {
     )
     .await?;
 
-    // Create repository
+    // Create repository (as a project with remote info)
     let repo = db::create_project(
         &pool,
         db::CreateProject {
@@ -270,9 +265,9 @@ async fn test_repository_crud() -> Result<()> {
             description: None,
             provider: "github".to_string(),
             root_path: "/tmp/test".to_string(),
-            remote_owner: None,
-            remote_repo: None,
-            remote_branch: None,
+            remote_owner: Some("test-owner".to_string()),
+            remote_repo: Some("test-repo".to_string()),
+            remote_branch: Some("main".to_string()),
             access_token: Some("token123".to_string()),
             connected_account_id: None,
             project_group: None,
@@ -288,14 +283,14 @@ async fn test_repository_crud() -> Result<()> {
     let fetched = db::get_project(&pool, &repo.id).await?;
     assert_eq!(fetched.id, repo.id);
 
-    // List repositories
+    // List repositories (includes proj-1 created earlier)
     let repos = db::list_projects(&pool).await?;
-    assert_eq!(repos.len(), 1);
+    assert_eq!(repos.len(), 2);
 
     // Delete repository
     db::delete_project(&pool, &repo.id).await?;
     let repos = db::list_projects(&pool).await?;
-    assert_eq!(repos.len(), 0);
+    assert_eq!(repos.len(), 1);
 
     Ok(())
 }
