@@ -91,6 +91,7 @@ pub async fn initialize_schema(pool: &DbPool) -> Result<()> {
 
     // Execute schema SQL (contains multiple statements)
     // Split by semicolons and execute each statement
+    let mut deferred_indexes: Vec<String> = Vec::new();
     for statement in schema.split(';') {
         // Strip comment lines, keeping only actual SQL
         let clean_stmt: String = statement
@@ -102,14 +103,31 @@ pub async fn initialize_schema(pool: &DbPool) -> Result<()> {
         if clean_stmt.is_empty() {
             continue;
         }
-        sqlx::query(clean_stmt).execute(pool).await?;
+        if let Err(e) = sqlx::query(clean_stmt).execute(pool).await {
+            // On existing databases, CREATE INDEX may fail if the column
+            // hasn't been added by migrations yet. We run migrations below
+            // and re-try failed indexes.
+            if clean_stmt.to_uppercase().contains("CREATE INDEX") {
+                tracing::debug!(error = %e, "Index creation deferred (will retry after migrations)");
+                deferred_indexes.push(clean_stmt.to_string());
+            } else {
+                return Err(e.into());
+            }
+        }
     }
-
-    info!("Database schema initialized successfully");
 
     // Run additive migrations for existing databases.
     // These are safe to run multiple times (ignore "duplicate column" errors).
     run_migrations(pool).await;
+
+    // Retry any deferred index creation now that migrations have run
+    for sql in &deferred_indexes {
+        if let Err(e) = sqlx::query(sql).execute(pool).await {
+            tracing::warn!(error = %e, sql, "Index creation failed even after migrations");
+        }
+    }
+
+    info!("Database schema initialized successfully");
 
     Ok(())
 }
@@ -139,7 +157,6 @@ async fn run_migrations(pool: &DbPool) {
     for sql in &migrations {
         if let Err(e) = sqlx::query(sql).execute(pool).await {
             // "duplicate column name" is expected on repeat runs -- ignore it
-            let msg = e.to_string();
             if !msg.contains("duplicate column") {
                 tracing::debug!(sql, error = %e, "Migration skipped");
             }
