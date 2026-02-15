@@ -229,8 +229,6 @@ pub struct MemoryResponse {
     pub memory_type: String,
     pub title: Option<String>,
     pub content: Option<String>,
-    #[serde(rename = "type")]
-    pub memory_type: String,
     pub source: MemorySource,
     pub author: Option<String>,
     pub tags: Vec<String>,
