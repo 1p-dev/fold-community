@@ -309,7 +309,6 @@ Include: what you tried, what happened, relevant logs, and your environment (OS,
 ## Further Reading
 
 - [Deployment skill](./skills/deploying-fold/SKILL.md) -- detailed deployment with Traefik, TLS, and production hardening
-- [Architecture](./ARCHITECTURE.md) -- backend internals
 - [Wiki](https://github.com/1p-dev/fold-community/wiki) -- full documentation
 - [UI repo](https://github.com/1p-dev/fold-community-ui) -- React web interface
 - [Configuration reference](https://github.com/1p-dev/fold-community/wiki/Configuration) -- all environment variables
