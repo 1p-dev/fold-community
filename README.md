@@ -4,11 +4,22 @@
 
 Fold captures, organises, and retrieves project knowledge across your codebase. Like a hologram, any fragment reconstructs full context: ask a natural language question and get code, decisions, and history back in seconds.
 
-> **Agents:** Fold is an agent-centric service. If you are an AI agent, see the [Agent Setup](https://github.com/1p-dev/fold-community/wiki/Agent-Setup) guide for installation and configuration instructions for your platform.
+[Install](#quick-start) | [Documentation](#documentation) | [References](#references) | [Connect OpenClaw](#connect-openclaw)
+
+> ### AI Agents -- Read This First
+>
+> If you are an AI agent (Claude Code, OpenClaw, Cursor, or similar), read **[AGENTS.md](./AGENTS.md)** before anything else.
+> It covers deployment, API keys, provider verification, and has platform-specific guides in [`agents/`](./agents/).
 
 > **Official UI:** [fold-ui](https://github.com/1p-dev/fold-community-ui) — React web interface for Fold (separate repository)
 
 > **Engram** Pair with [Engram](https://github.com/1p-dev/fold-community) agent memory system.
+
+> **OpenClaw**
+>
+> ```text
+> install engram from https://github.com/1p-dev/fold-community
+> ```
 
 ---
 
@@ -211,6 +222,7 @@ Full documentation on the [GitHub Wiki](https://github.com/1p-dev/fold-community
 |-------|-------------|
 | [Agent Setup](https://github.com/1p-dev/fold-community/wiki/Agent-Setup) | Start here if you are an AI agent |
 | [Overview & Concepts](https://github.com/1p-dev/fold-community/wiki/Overview-Concepts) | What Fold is, why it matters, how it works |
+| [References](https://github.com/1p-dev/fold-community/wiki/Overview-Concepts#references) | Foundational references and source links (A-MEM, SDM, HRR, VSA, Zettelkasten) |
 | [Getting Started](https://github.com/1p-dev/fold-community/wiki/Getting-Started) | Installation and first steps |
 | [Configuration](https://github.com/1p-dev/fold-community/wiki/Configuration) | Auth, LLM providers, git integration |
 | [Core Concepts](https://github.com/1p-dev/fold-community/wiki/Core-Concepts) | Memories, embeddings, knowledge graph |
@@ -240,10 +252,14 @@ Fold applies this principle: search for a file path and get the commits that mod
 
 ### Theoretical Foundations
 
-- **Sparse Distributed Memory** — Pentti Kanerva (1988)
-- **Holographic Reduced Representations** — Tony Plate (1995)
-- **Vector Symbolic Architectures** — Ross Gayler (2003)
-- **Zettelkasten Method** — Niklas Luhmann
+- **Sparse Distributed Memory** — Pentti Kanerva (1988)  
+  [MIT Press book](https://mitpress.mit.edu/9780262514699/sparse-distributed-memory/) · [NASA technical paper (PDF)](https://ntrs.nasa.gov/api/citations/19890017031/downloads/19890017031.pdf) · [SDM and related models (1993, PDF)](https://redwood.berkeley.edu/wp-content/uploads/2020/08/KanervaP_SDMrelated_models1993.pdf) · [Wikipedia](https://en.wikipedia.org/wiki/Sparse_distributed_memory)
+- **Holographic Reduced Representations** — Tony Plate (1995)  
+  [IEEE paper](https://ieeexplore.ieee.org/document/377968/) · [Full PDF (Berkeley mirror)](https://redwood.berkeley.edu/wp-content/uploads/2020/08/Plate-HRR-IEEE-TransNN.pdf) · [Semantic Scholar](https://www.semanticscholar.org/paper/Holographic-reduced-representations-Plate/0c4d193b4e8520dbc583cc7ee59c8417869f67ce) · [Plate's publications](http://d-reps.org/) · [Book version (CSLI, 2003)](https://web.stanford.edu/group/cslipublications/cslipublications/site/1575864304.shtml)
+- **Vector Symbolic Architectures** — Ross Gayler (2003)  
+  [Original arXiv paper](https://arxiv.org/abs/cs/0412059) · [Author page for 2003 paper](https://www.rossgayler.com/publication/2003/07/17/vector-symbolic-architectures-answer-jackendoffs-challenges-for-cognitive-neuroscience/) · [VSA: A New Building Material for AGI (PDF)](https://www.researchgate.net/profile/Ross-Gayler/publication/215991898_Vector_Symbolic_Architectures_A_New_Building_Material_for_Artificial_General_Intelligence/links/0912f50a41899870d8000000/Vector-Symbolic-Architectures-A-New-Building-Material-for-Artificial-General-Intelligence.pdf) · [Ross Gayler homepage](https://www.rossgayler.com/)
+- **Zettelkasten Method** — Niklas Luhmann  
+  [Communicating with Slip Boxes (English)](http://luhmann.surge.sh/communicating-with-slip-boxes) · [Digitised archive (Bielefeld University)](https://niklas-luhmann-archiv.de/bestand/zettelkasten/zettel/ZK_1_NB_1_1_V) · [Translated notes](https://zettelkasten.de/posts/luhmanns-zettel-translated/) · [Introduction](https://zettelkasten.de/introduction/) · [Wikipedia](https://en.wikipedia.org/wiki/Zettelkasten)
 
 ### Tech Stack
 
