@@ -71,13 +71,14 @@ echo "OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-(not set)}"
 echo "OPENAI_API_KEY: ${OPENAI_API_KEY:-(not set)}"
 ```
 
-If CLIProxyAPI is running, use it (cheapest option). If API keys exist, use those. Otherwise, explain the options:
+If CLIProxyAPI is running, use it. Otherwise, explain the cost situation:
 
-> "Fold makes many LLM calls during indexing (especially the first run). The cheapest option is CLIProxyAPI, which routes calls through your Claude subscription. Otherwise OpenRouter works with cheaper models. Direct API keys work but cost adds up. What do you prefer?"
+> "Fold's indexing makes hundreds to thousands of LLM calls per project -- this can cost tens of dollars via direct API pricing. We strongly recommend using CLIProxyAPI, which routes calls through your existing Claude Code (or Gemini/ChatGPT) subscription at no extra cost. Do you have CLIProxyAPI set up, or would you like to set it up? See https://github.com/router-for-me/CLIProxyAPI"
 
-- **CLIProxyAPI** (recommended): https://github.com/router-for-me/CLIProxyAPI
-- **OpenRouter**: needs `OPENROUTER_API_KEY`
-- **Direct API**: needs `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`
+If the human does not want CLIProxyAPI, offer alternatives:
+
+- **OpenRouter** (`OPENROUTER_API_KEY`): cheaper models available, but still per-token cost
+- **Direct API** (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`): works, but expensive at indexing volume -- only if they have budget for it
 
 ### 5. Write Configuration
 

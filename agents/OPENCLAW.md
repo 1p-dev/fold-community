@@ -67,7 +67,9 @@ For LLM, check if CLIProxyAPI is running locally:
 curl -sf http://localhost:8080/health && echo "CLIProxyAPI available" || echo "CLIProxyAPI not found"
 ```
 
-If CLIProxyAPI is available, use it. Otherwise ask the human which LLM provider they prefer (see [AGENTS.md](../AGENTS.md) for options).
+If CLIProxyAPI is available, use it -- this is by far the cheapest option (indexing can cost tens of dollars via direct API pricing). If not found, ask the human:
+
+> "Fold's indexing is very LLM-heavy and can be expensive via direct API keys. We strongly recommend CLIProxyAPI (https://github.com/router-for-me/CLIProxyAPI) which routes calls through your existing Claude Code or Gemini subscription at no extra cost. Want me to set that up, or do you have a different LLM provider in mind?"
 
 ### 4. Write Configuration
 

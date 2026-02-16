@@ -81,19 +81,21 @@ You are free to choose your own proxy setup (Traefik, nginx, Caddy) or none at a
 
 ## LLM Provider (for Indexing)
 
-Fold uses LLM calls to generate summaries during indexing. The first index of a project is LLM-heavy (hundreds to thousands of calls depending on codebase size). After the initial index, incremental updates are much lighter.
+Fold uses LLM calls to generate summaries during indexing. The first index of a project is **extremely LLM-heavy** -- hundreds to thousands of calls depending on codebase size. After the initial index, incremental updates are much lighter.
 
-**This is where cost matters most.** Direct API pricing adds up fast during first index.
+> **WARNING: Indexing via direct API pricing can cost tens of dollars per project.**
+>
+> We **strongly recommend** routing LLM calls through an existing subscription (Claude Code, ChatGPT Plus, etc.) using a proxy like CLIProxyAPI. This turns what would be $10--50+ in API charges into effectively zero additional cost. Do not use direct API keys for indexing unless you have budget for it and understand the volume involved.
 
 | Provider | Env Vars | Cost | Recommended |
 |----------|----------|------|-------------|
-| **CLIProxyAPI** | `OPENAI_COMPAT_BASE_URL`, `OPENAI_COMPAT_API_KEY`, `OPENAI_COMPAT_MODEL` | Near-free (uses existing subscription) | Yes |
+| **CLIProxyAPI** | `OPENAI_COMPAT_BASE_URL`, `OPENAI_COMPAT_API_KEY`, `OPENAI_COMPAT_MODEL` | Near-free (uses existing subscription) | **Strongly recommended** |
 | OpenRouter | `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` | Varies (cheap models available) | Good alternative |
-| Anthropic | `ANTHROPIC_API_KEY` | Expensive at indexing volume | Direct API |
-| OpenAI | `OPENAI_API_KEY` | Standard pricing | Direct API |
 | Ollama | Via dynamic provider config | Free (local) | Slower, less accurate |
+| Anthropic | `ANTHROPIC_API_KEY` | **Expensive at indexing volume** | Use only if budgeted |
+| OpenAI | `OPENAI_API_KEY` | **Expensive at indexing volume** | Use only if budgeted |
 
-**CLIProxyAPI** (https://github.com/router-for-me/CLIProxyAPI) routes LLM calls through your Claude Code or similar subscription. This makes indexing nearly free. Configure it as an OpenAI-compatible endpoint.
+**[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)** wraps Claude Code, Gemini CLI, ChatGPT Codex, and other AI subscriptions as an OpenAI-compatible API. It exposes a local endpoint that Fold connects to via `OPENAI_COMPAT_BASE_URL`. If you already pay for Claude Code, Gemini, or ChatGPT -- you already have what you need. This is by far the cheapest way to run Fold.
 
 Multiple providers can coexist. Fold tries them in priority order (lower number = tried first) and falls back on failure.
 
