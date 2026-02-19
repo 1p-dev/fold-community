@@ -25,6 +25,30 @@ use crate::{AppState, Error, Result};
 
 use super::normalize_path;
 
+/// Validate glob patterns for include/exclude lists.
+fn validate_patterns(patterns: &[String]) -> Result<()> {
+    if patterns.len() > 200 {
+        return Err(Error::Validation(
+            "Maximum 200 patterns allowed".into(),
+        ));
+    }
+    for pattern in patterns {
+        if pattern.len() > 500 {
+            return Err(Error::Validation(format!(
+                "Pattern too long (max 500 chars): {}...",
+                &pattern[..pattern.len().min(50)]
+            )));
+        }
+        if glob::Pattern::new(pattern).is_err() {
+            return Err(Error::Validation(format!(
+                "Invalid glob pattern: {}",
+                pattern
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Build project routes.
 pub fn routes(state: AppState) -> Router<AppState> {
     let auth_layer = middleware::from_fn_with_state(state.clone(), require_auth);
@@ -143,6 +167,10 @@ pub struct CreateProjectRequest {
     pub connected_account_id: Option<String>,
     /// Optional group label for organizing projects
     pub project_group: Option<String>,
+    /// Glob patterns for files to include (defaults to ["**/*"] if omitted)
+    pub include: Option<Vec<String>>,
+    /// Glob patterns for files to exclude (additive on top of built-in safety ignores)
+    pub exclude: Option<Vec<String>>,
 }
 
 /// Request to update a project.
@@ -158,6 +186,10 @@ pub struct UpdateProjectRequest {
     pub remote_branch: Option<String>,
     /// Optional group label (empty string clears the group)
     pub project_group: Option<String>,
+    /// Glob patterns for files to include (replaces existing; defaults to ["**/*"])
+    pub include: Option<Vec<String>>,
+    /// Glob patterns for files to exclude (replaces existing; additive on top of safety ignores)
+    pub exclude: Option<Vec<String>>,
 }
 
 /// Project response.
@@ -190,6 +222,10 @@ pub struct ProjectResponse {
     /// Whether a webhook is registered on the remote provider
     #[serde(skip_serializing_if = "Option::is_none")]
     pub webhook_registered: Option<bool>,
+    /// Glob patterns for files to include (effective patterns, defaults to ["**/*"])
+    pub include: Vec<String>,
+    /// User-configured exclude patterns (does NOT include safety ignores)
+    pub exclude: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -655,6 +691,8 @@ async fn list_projects(
                 } else {
                     None
                 };
+                let include = p.index_patterns_vec();
+                let exclude = p.ignore_patterns_vec();
                 ProjectResponse {
                     id: p.id.parse().unwrap_or_default(),
                     slug: p.slug,
@@ -669,6 +707,8 @@ async fn list_projects(
                     project_group: p.project_group.clone(),
                     ignored_commit_authors: ignored_authors,
                     webhook_registered,
+                    include,
+                    exclude,
                     created_at: p.created_at.parse().unwrap_or_else(|_| Utc::now()),
                     updated_at: p.updated_at.parse().unwrap_or_else(|_| Utc::now()),
                 }
@@ -725,6 +765,8 @@ async fn list_projects(
             } else {
                 None
             };
+            let include = p.index_patterns_vec();
+            let exclude = p.ignore_patterns_vec();
             ProjectResponse {
                 id: p.id.parse().unwrap_or_default(),
                 slug: p.slug,
@@ -738,6 +780,8 @@ async fn list_projects(
                 memory_count: 0,
                 ignored_commit_authors: ignored_authors,
                 webhook_registered,
+                include,
+                exclude,
                 created_at: p.created_at.parse().unwrap_or_else(|_| Utc::now()),
                 updated_at: p.updated_at.parse().unwrap_or_else(|_| Utc::now()),
                 project_group: p.project_group.clone(),
@@ -819,6 +863,14 @@ async fn create_project(
         ));
     }
 
+    // Validate include/exclude patterns
+    if let Some(ref patterns) = request.include {
+        validate_patterns(patterns)?;
+    }
+    if let Some(ref patterns) = request.exclude {
+        validate_patterns(patterns)?;
+    }
+
     // Resolve root_path: use provided value, or auto-generate for remote providers.
     // Always resolve to an absolute path so it doesn't break when the server's
     // working directory changes (fixes #12).
@@ -869,6 +921,14 @@ async fn create_project(
         (None, None)
     };
 
+    // Serialise include/exclude patterns to JSON for storage
+    let index_patterns = request
+        .include
+        .map(|p| serde_json::to_string(&p).unwrap());
+    let ignore_patterns = request
+        .exclude
+        .map(|p| serde_json::to_string(&p).unwrap());
+
     // Create project in database
     let input = crate::db::CreateProject {
         id: Uuid::new_v4().to_string(),
@@ -883,6 +943,8 @@ async fn create_project(
         access_token: resolved_token,
         connected_account_id: resolved_account_id,
         project_group: request.project_group,
+        index_patterns,
+        ignore_patterns,
     };
 
     let project = crate::db::create_project(&state.db, input).await?;
@@ -894,6 +956,9 @@ async fn create_project(
         .as_ref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
+
+    let include = project.index_patterns_vec();
+    let exclude = project.ignore_patterns_vec();
 
     Ok(Json(ProjectResponse {
         id: project.id.parse().unwrap_or_default(),
@@ -909,6 +974,8 @@ async fn create_project(
         ignored_commit_authors: ignored_authors,
         webhook_registered: setup.webhook_registered,
         project_group: project.project_group.clone(),
+        include,
+        exclude,
         created_at: project.created_at.parse().unwrap_or_else(|_| Utc::now()),
         updated_at: project.updated_at.parse().unwrap_or_else(|_| Utc::now()),
     }))
@@ -943,6 +1010,9 @@ async fn get_project(
         None
     };
 
+    let include = project.index_patterns_vec();
+    let exclude = project.ignore_patterns_vec();
+
     Ok(Json(ProjectResponse {
         id: project.id.parse().unwrap_or_default(),
         slug: project.slug,
@@ -957,6 +1027,8 @@ async fn get_project(
         project_group: project.project_group.clone(),
         ignored_commit_authors: ignored_authors,
         webhook_registered,
+        include,
+        exclude,
         created_at: project.created_at.parse().unwrap_or_else(|_| Utc::now()),
         updated_at: project.updated_at.parse().unwrap_or_else(|_| Utc::now()),
     }))
@@ -1005,6 +1077,14 @@ async fn update_project(
         }
     }
 
+    // Validate include/exclude patterns
+    if let Some(ref patterns) = request.include {
+        validate_patterns(patterns)?;
+    }
+    if let Some(ref patterns) = request.exclude {
+        validate_patterns(patterns)?;
+    }
+
     // Serialize ignored_commit_authors if provided
     let ignored_authors_json = request
         .ignored_commit_authors
@@ -1016,6 +1096,17 @@ async fn update_project(
         .as_ref()
         .is_some_and(|new_branch| existing.remote_branch.as_deref() != Some(new_branch.as_str()));
 
+    // Check if patterns are changing (triggers reindex)
+    let patterns_changed = request.include.is_some() || request.exclude.is_some();
+
+    // Serialise include/exclude patterns to JSON for storage
+    let index_patterns_json = request
+        .include
+        .map(|p| serde_json::to_string(&p).unwrap());
+    let ignore_patterns_json = request
+        .exclude
+        .map(|p| serde_json::to_string(&p).unwrap());
+
     let input = crate::db::UpdateProject {
         slug: None, // Don't allow slug changes via this endpoint
         name: request.name,
@@ -1023,12 +1114,15 @@ async fn update_project(
         ignored_commit_authors: ignored_authors_json,
         remote_branch: request.remote_branch,
         project_group: request.project_group,
+        index_patterns: index_patterns_json,
+        ignore_patterns: ignore_patterns_json,
     };
 
     let project = crate::db::update_project(&state.db, &existing.id, input).await?;
 
-    // Queue a reindex job when the branch changes
-    if branch_changed {
+    // Queue a reindex job when the branch or patterns change
+    if branch_changed || patterns_changed {
+        let reason = if branch_changed { "branch change" } else { "pattern change" };
         let job_id = crate::models::new_id();
         match crate::db::create_project_job_deduplicated(
             &state.db,
@@ -1040,11 +1134,12 @@ async fn update_project(
             Ok(result) if !result.is_created() => {
                 tracing::info!(
                     existing_job_id = %result.job().id,
-                    "Skipped reindex after branch change -- active job already queued"
+                    reason = reason,
+                    "Skipped reindex after {} -- active job already queued", reason
                 );
             }
             Err(e) => {
-                tracing::warn!(error = %e, "Failed to queue reindex job after branch change");
+                tracing::warn!(error = %e, reason = reason, "Failed to queue reindex job after {}", reason);
             }
             _ => {}
         }
@@ -1067,6 +1162,9 @@ async fn update_project(
         None
     };
 
+    let include = project.index_patterns_vec();
+    let exclude = project.ignore_patterns_vec();
+
     Ok(Json(ProjectResponse {
         id: project.id.parse().unwrap_or_default(),
         slug: project.slug,
@@ -1081,6 +1179,8 @@ async fn update_project(
         project_group: project.project_group.clone(),
         ignored_commit_authors: ignored_authors,
         webhook_registered,
+        include,
+        exclude,
         created_at: project.created_at.parse().unwrap_or_else(|_| Utc::now()),
         updated_at: project.updated_at.parse().unwrap_or_else(|_| Utc::now()),
     }))
@@ -1592,7 +1692,7 @@ async fn get_project_status(
         // Estimate indexable files using the project's actual patterns
         let indexable_estimate = if root_exists {
             let include = project.index_patterns_vec();
-            let exclude = project.ignore_patterns_vec();
+            let exclude = project.effective_ignore_patterns();
             count_indexable_files(root_path, &include, &exclude).unwrap_or(0)
         } else {
             0

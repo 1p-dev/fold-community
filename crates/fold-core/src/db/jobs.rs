@@ -1758,6 +1758,8 @@ mod tests {
                 access_token: None,
                 connected_account_id: None,
                 project_group: None,
+                index_patterns: None,
+                ignore_patterns: None,
             },
         )
         .await

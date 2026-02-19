@@ -370,7 +370,7 @@ impl IndexerService {
 
         // Find all matching files
         let index_patterns = project.index_patterns_vec();
-        let ignore_patterns = project.ignore_patterns_vec();
+        let ignore_patterns = project.effective_ignore_patterns();
 
         let files = self
             .find_files(&root, &index_patterns, &ignore_patterns)

@@ -182,84 +182,20 @@ pub struct ProjectCreate {
     pub meta_source_config: Option<serde_json::Value>,
 }
 
+/// Default include patterns: index all files (subject to safety ignores).
 fn default_index_patterns() -> Vec<String> {
-    vec![
-        // Systems languages
-        "**/*.rs".to_string(),
-        "**/*.c".to_string(),
-        "**/*.h".to_string(),
-        "**/*.cpp".to_string(),
-        "**/*.cc".to_string(),
-        "**/*.cxx".to_string(),
-        "**/*.hpp".to_string(),
-        "**/*.hxx".to_string(),
-        "**/*.zig".to_string(),
-        // JVM languages
-        "**/*.java".to_string(),
-        "**/*.kt".to_string(),
-        "**/*.kts".to_string(),
-        "**/*.scala".to_string(),
-        // .NET languages
-        "**/*.cs".to_string(),
-        "**/*.fs".to_string(),
-        // Scripting languages
-        "**/*.py".to_string(),
-        "**/*.rb".to_string(),
-        "**/*.php".to_string(),
-        "**/*.lua".to_string(),
-        "**/*.ex".to_string(),
-        "**/*.exs".to_string(),
-        "**/*.sh".to_string(),
-        // Web languages
-        "**/*.js".to_string(),
-        "**/*.mjs".to_string(),
-        "**/*.jsx".to_string(),
-        "**/*.ts".to_string(),
-        "**/*.mts".to_string(),
-        "**/*.tsx".to_string(),
-        "**/*.html".to_string(),
-        "**/*.css".to_string(),
-        "**/*.scss".to_string(),
-        "**/*.vue".to_string(),
-        "**/*.svelte".to_string(),
-        // Mobile languages
-        "**/*.swift".to_string(),
-        "**/*.m".to_string(),
-        // Other languages
-        "**/*.go".to_string(),
-        "**/*.dart".to_string(),
-        "**/*.clj".to_string(),
-        // Config/data
-        "**/*.json".to_string(),
-        "**/*.toml".to_string(),
-        "**/*.yaml".to_string(),
-        "**/*.yml".to_string(),
-        // Documentation
-        "**/*.md".to_string(),
-        "**/*.mdx".to_string(),
-        "**/*.rst".to_string(),
-        "**/*.txt".to_string(),
-        // Other common files
-        "**/*.xml".to_string(),
-        "**/*.sql".to_string(),
-        "**/*.graphql".to_string(),
-        "**/*.gql".to_string(),
-        "**/*.proto".to_string(),
-        "**/*.dockerfile".to_string(),
-        "**/Dockerfile".to_string(),
-        "**/*.tf".to_string(),
-        "**/*.tfvars".to_string(),
-        "**/*.hcl".to_string(),
-        // Config files (without extension)
-        "**/Makefile".to_string(),
-        "**/Cargo.toml".to_string(),
-        "**/package.json".to_string(),
-        "**/tsconfig.json".to_string(),
-        "**/.env.example".to_string(),
-    ]
+    vec!["**/*".to_string()]
 }
 
+/// Default user-configured exclude patterns: none.
+/// Safety ignores are always applied separately via `effective_ignore_patterns()`.
 fn default_ignore_patterns() -> Vec<String> {
+    vec![]
+}
+
+/// Safety ignore patterns that ALWAYS apply, even when the user provides custom excludes.
+/// These prevent indexing of large generated/dependency directories.
+pub fn safety_ignore_patterns() -> Vec<String> {
     vec![
         "**/node_modules/**".to_string(),
         "**/.git/**".to_string(),
@@ -466,20 +402,35 @@ impl Project {
         }
     }
 
-    /// Parse index patterns from JSON string
+    /// Parse index patterns from JSON string.
+    /// Returns the user-configured include patterns, defaulting to ["**/*"] (all files).
     pub fn index_patterns_vec(&self) -> Vec<String> {
         self.index_patterns
             .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok())
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            .filter(|v| !v.is_empty())
             .unwrap_or_else(default_index_patterns)
     }
 
-    /// Parse ignore patterns from JSON string
+    /// Parse ignore patterns from JSON string.
+    /// Returns only the user-configured exclude patterns (empty by default).
     pub fn ignore_patterns_vec(&self) -> Vec<String> {
         self.ignore_patterns
             .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok())
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
             .unwrap_or_else(default_ignore_patterns)
+    }
+
+    /// Returns the full exclude list: safety ignores + user-configured ignores.
+    /// This is what the indexer and count_indexable_files should use.
+    pub fn effective_ignore_patterns(&self) -> Vec<String> {
+        let mut patterns = safety_ignore_patterns();
+        for p in self.ignore_patterns_vec() {
+            if !patterns.contains(&p) {
+                patterns.push(p);
+            }
+        }
+        patterns
     }
 
     /// Parse team members from JSON string

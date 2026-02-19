@@ -159,20 +159,35 @@ impl Project {
         }
     }
 
-    /// Parse index patterns from JSON string, falling back to defaults.
+    /// Parse index patterns from JSON string.
+    /// Returns the user-configured include patterns, defaulting to ["**/*"] (all files).
     pub fn index_patterns_vec(&self) -> Vec<String> {
         self.index_patterns
             .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok())
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            .filter(|v| !v.is_empty())
             .unwrap_or_else(default_index_patterns)
     }
 
-    /// Parse ignore patterns from JSON string, falling back to defaults.
+    /// Parse ignore patterns from JSON string.
+    /// Returns only the user-configured exclude patterns (empty by default).
     pub fn ignore_patterns_vec(&self) -> Vec<String> {
         self.ignore_patterns
             .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok())
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
             .unwrap_or_else(default_ignore_patterns)
+    }
+
+    /// Returns the full exclude list: safety ignores + user-configured ignores.
+    /// This is what the indexer and count_indexable_files should use.
+    pub fn effective_ignore_patterns(&self) -> Vec<String> {
+        let mut patterns = safety_ignore_patterns();
+        for p in self.ignore_patterns_vec() {
+            if !patterns.contains(&p) {
+                patterns.push(p);
+            }
+        }
+        patterns
     }
 
     /// Check if metadata repo sync is enabled.
@@ -231,6 +246,10 @@ pub struct CreateProject {
     pub access_token: Option<String>,
     pub connected_account_id: Option<String>,
     pub project_group: Option<String>,
+    /// JSON array of glob patterns for files to include
+    pub index_patterns: Option<String>,
+    /// JSON array of glob patterns for files to exclude
+    pub ignore_patterns: Option<String>,
 }
 
 /// Input for updating a project.
@@ -245,6 +264,10 @@ pub struct UpdateProject {
     pub remote_branch: Option<String>,
     /// Optional group label (empty string clears the group)
     pub project_group: Option<String>,
+    /// JSON array of glob patterns for files to include (replaces existing)
+    pub index_patterns: Option<String>,
+    /// JSON array of glob patterns for files to exclude (replaces existing)
+    pub ignore_patterns: Option<String>,
 }
 
 /// Metadata repository configuration.
@@ -269,8 +292,8 @@ pub struct MetadataRepoConfig {
 pub async fn create_project(pool: &DbPool, input: CreateProject) -> Result<Project> {
     sqlx::query_as::<_, Project>(
         r#"
-        INSERT INTO projects (id, slug, name, description, provider, root_path, remote_owner, remote_repo, remote_branch, access_token, connected_account_id, project_group)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO projects (id, slug, name, description, provider, root_path, remote_owner, remote_repo, remote_branch, access_token, connected_account_id, project_group, index_patterns, ignore_patterns)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         RETURNING *
         "#,
     )
@@ -286,6 +309,8 @@ pub async fn create_project(pool: &DbPool, input: CreateProject) -> Result<Proje
     .bind(&input.access_token)
     .bind(&input.connected_account_id)
     .bind(&input.project_group)
+    .bind(&input.index_patterns)
+    .bind(&input.ignore_patterns)
     .fetch_one(pool)
     .await
     .map_err(|e| match e {
@@ -362,6 +387,14 @@ pub async fn update_project(pool: &DbPool, id: &str, input: UpdateProject) -> Re
             updates.push("project_group = ?");
             bindings.push(group.clone());
         }
+    }
+    if let Some(index_patterns) = input.index_patterns {
+        updates.push("index_patterns = ?");
+        bindings.push(index_patterns);
+    }
+    if let Some(ignore_patterns) = input.ignore_patterns {
+        updates.push("ignore_patterns = ?");
+        bindings.push(ignore_patterns);
     }
 
     if updates.is_empty() {
@@ -1126,76 +1159,20 @@ pub async fn list_project_group_members_with_groups(
 // Default Patterns (used when project has no custom patterns)
 // ============================================================================
 
+/// Default include patterns: index all files (subject to safety ignores).
 fn default_index_patterns() -> Vec<String> {
-    vec![
-        "**/*.rs",
-        "**/*.c",
-        "**/*.h",
-        "**/*.cpp",
-        "**/*.cc",
-        "**/*.cxx",
-        "**/*.hpp",
-        "**/*.hxx",
-        "**/*.zig",
-        "**/*.java",
-        "**/*.kt",
-        "**/*.kts",
-        "**/*.scala",
-        "**/*.cs",
-        "**/*.fs",
-        "**/*.py",
-        "**/*.rb",
-        "**/*.php",
-        "**/*.lua",
-        "**/*.ex",
-        "**/*.exs",
-        "**/*.sh",
-        "**/*.js",
-        "**/*.mjs",
-        "**/*.jsx",
-        "**/*.ts",
-        "**/*.mts",
-        "**/*.tsx",
-        "**/*.html",
-        "**/*.css",
-        "**/*.scss",
-        "**/*.vue",
-        "**/*.svelte",
-        "**/*.swift",
-        "**/*.m",
-        "**/*.go",
-        "**/*.dart",
-        "**/*.clj",
-        "**/*.json",
-        "**/*.toml",
-        "**/*.yaml",
-        "**/*.yml",
-        "**/*.md",
-        "**/*.mdx",
-        "**/*.rst",
-        "**/*.txt",
-        "**/*.xml",
-        "**/*.sql",
-        "**/*.graphql",
-        "**/*.gql",
-        "**/*.proto",
-        "**/*.dockerfile",
-        "**/Dockerfile",
-        "**/*.tf",
-        "**/*.tfvars",
-        "**/*.hcl",
-        "**/Makefile",
-        "**/Cargo.toml",
-        "**/package.json",
-        "**/tsconfig.json",
-        "**/.env.example",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect()
+    vec!["**/*".to_string()]
 }
 
+/// Default user-configured exclude patterns: none.
+/// Safety ignores are always applied separately via `effective_ignore_patterns()`.
 fn default_ignore_patterns() -> Vec<String> {
+    vec![]
+}
+
+/// Safety ignore patterns that ALWAYS apply, even when the user provides custom excludes.
+/// These prevent indexing of large generated/dependency directories.
+pub fn safety_ignore_patterns() -> Vec<String> {
     vec![
         "**/node_modules/**",
         "**/.git/**",
@@ -1243,6 +1220,8 @@ mod tests {
             access_token: None,
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         }
     }
 

@@ -677,7 +677,9 @@ async fn handle_tools_list(
                     "name": { "type": "string", "description": "Project name" },
                     "description": { "type": "string", "description": "Project description" },
                     "branch": { "type": "string", "description": "Branch to index (defaults to repository default branch)" },
-                    "connected_account_id": { "type": "string", "description": "ID of a connected GitHub account to use for authentication (from list_connections)" }
+                    "connected_account_id": { "type": "string", "description": "ID of a connected GitHub account to use for authentication (from list_connections)" },
+                    "include": { "type": "array", "items": { "type": "string" }, "description": "Glob patterns for files to include (defaults to [\"**/*\"])" },
+                    "exclude": { "type": "array", "items": { "type": "string" }, "description": "Glob patterns for files to exclude (additive on top of built-in safety ignores)" }
                 },
                 "required": ["repo_url", "name"]
             }),
@@ -976,7 +978,10 @@ async fn execute_project_stats(state: &AppState, args: Value) -> Result<String> 
         "memories_by_type": by_type,
         "memories_by_source": by_source,
         "total_links": total_links,
-        "total_vectors": total_vectors
+        "total_vectors": total_vectors,
+        "include_patterns": project.index_patterns_vec(),
+        "exclude_patterns": project.ignore_patterns_vec(),
+        "safety_ignore_patterns": crate::db::safety_ignore_patterns()
     }))?)
 }
 
@@ -1202,6 +1207,8 @@ async fn execute_github_project_create(
         local_path: Option<String>,
         access_token: Option<String>,
         connected_account_id: Option<String>,
+        include: Option<Vec<String>>,
+        exclude: Option<Vec<String>>,
     }
 
     let params: Params = serde_json::from_value(args)?;
@@ -1285,6 +1292,14 @@ async fn execute_github_project_create(
         format!("{}/{}/{}-{}", abs_base.display(), slug, owner, repo_name)
     });
 
+    // Serialise include/exclude patterns to JSON for storage
+    let index_patterns = params
+        .include
+        .map(|p| serde_json::to_string(&p).unwrap());
+    let ignore_patterns = params
+        .exclude
+        .map(|p| serde_json::to_string(&p).unwrap());
+
     // Create project with repository info merged in
     let project = db::create_project(
         &state.db,
@@ -1301,6 +1316,8 @@ async fn execute_github_project_create(
             access_token: resolved_token,
             connected_account_id: resolved_account_id,
             project_group: None,
+            index_patterns,
+            ignore_patterns,
         },
     )
     .await?;
