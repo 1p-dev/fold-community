@@ -831,9 +831,27 @@ impl JobWorker {
         indexed_project.id = project.id.clone();
         indexed_project.slug = project.slug.clone();
         indexed_project.root_path = Some(local_path.to_string_lossy().to_string());
+        // Copy include/exclude patterns so the indexer respects them (keep raw JSON strings)
+        indexed_project.index_patterns = project.index_patterns.clone();
+        indexed_project.ignore_patterns = project.ignore_patterns.clone();
         if project.is_remote() {
             indexed_project.auto_commit_enabled = Some(false);
         }
+
+        // Filter webhook files against include/exclude patterns
+        let effective_ignore = project.effective_ignore_patterns();
+        let index_pats = project.index_patterns_vec();
+        let files: Vec<String> = files
+            .into_iter()
+            .filter(|f| {
+                let rel = f.replace('\\', "/");
+                // Must match at least one include pattern
+                let included = crate::services::IndexerService::matches_patterns_pub(&rel, &index_pats);
+                // Must not match any exclude pattern
+                let excluded = crate::services::IndexerService::matches_patterns_pub(&rel, &effective_ignore);
+                included && !excluded
+            })
+            .collect();
 
         let total = files.len();
         let mut indexed = 0i32;
@@ -1047,6 +1065,9 @@ impl JobWorker {
         indexed_project.id = project.id.clone();
         indexed_project.slug = project.slug.clone();
         indexed_project.root_path = Some(local_path.to_string());
+        // Copy include/exclude patterns so the indexer respects them (keep raw JSON strings)
+        indexed_project.index_patterns = project.index_patterns.clone();
+        indexed_project.ignore_patterns = project.ignore_patterns.clone();
         // Disable auto-commit for remote projects to prevent pushing fold/
         // changes back to source repos (GitHub/GitLab).
         if project.is_remote() {

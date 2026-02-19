@@ -901,7 +901,7 @@ async fn create_project(
         }
     };
 
-    // Resolve access token: manual PAT > connected account (with refresh) > none
+    // Resolve access token: manual PAT > connected account (with refresh) > auto-resolve from user's connections > none
     let (resolved_token, resolved_account_id) = if request.access_token.is_some() {
         (request.access_token, None)
     } else if let Some(ref account_id) = request.connected_account_id {
@@ -915,6 +915,29 @@ async fn create_project(
                 .ok();
             (token, Some(account_id.clone()))
         } else {
+            (None, None)
+        }
+    } else if request.provider == "github" || request.provider == "gitlab" {
+        // Auto-resolve: look up the user's first connected account for this provider
+        let accounts = crate::db::list_user_connected_accounts_by_provider(
+            &state.db,
+            &auth.user_id,
+            &request.provider,
+        )
+        .await
+        .unwrap_or_default();
+        if let Some(account) = accounts.into_iter().next() {
+            let account_id = account.id.clone();
+            let token = crate::services::get_valid_token(&state.db, &account)
+                .await
+                .ok();
+            (token, Some(account_id))
+        } else {
+            warn!(
+                provider = %request.provider,
+                user_id = %auth.user_id,
+                "No connected account found for user; project will have no credentials"
+            );
             (None, None)
         }
     } else {

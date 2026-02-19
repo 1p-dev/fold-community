@@ -1245,7 +1245,7 @@ async fn execute_github_project_create(
     let owner = parts[parts.len() - 2].to_string();
     let repo_name = parts[parts.len() - 1].to_string();
 
-    // Resolve access token: manual PAT > connected account (with refresh) > none
+    // Resolve access token: manual PAT > connected account (with refresh) > auto-resolve from user's connections > none
     let (resolved_token, resolved_account_id) = if params.access_token.is_some() {
         (params.access_token, None)
     } else if let Some(ref account_id) = params.connected_account_id {
@@ -1261,7 +1261,27 @@ async fn execute_github_project_create(
             (None, None)
         }
     } else {
-        (None, None)
+        // Auto-resolve: look up the user's first GitHub connected account
+        let accounts = db::list_user_connected_accounts_by_provider(
+            &state.db,
+            &auth.user_id,
+            "github",
+        )
+        .await
+        .unwrap_or_default();
+        if let Some(account) = accounts.into_iter().next() {
+            let account_id = account.id.clone();
+            let token = crate::services::get_valid_token(&state.db, &account)
+                .await
+                .ok();
+            (token, Some(account_id))
+        } else {
+            tracing::warn!(
+                user_id = %auth.user_id,
+                "No GitHub connected account found for user; project will have no credentials"
+            );
+            (None, None)
+        }
     };
 
     // Create base slug from repo name
