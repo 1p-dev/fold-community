@@ -335,7 +335,7 @@ pub(crate) async fn setup_project_post_creation(
     let mut webhook_registered_flag = false;
     if project.is_remote() {
         if let (Some(owner), Some(repo)) = (&project.remote_owner, &project.remote_repo) {
-            if let Some(ref token) = project.access_token {
+            if let Ok(token) = resolve_project_access_token(&state, &project).await {
                 let webhook_secret = nanoid::nanoid!(32);
                 let config = crate::config();
                 let provider_path = match project.provider.as_str() {
@@ -359,13 +359,13 @@ pub(crate) async fn setup_project_post_creation(
                             &webhook_url,
                             &webhook_secret,
                             vec!["push".to_string(), "pull_request".to_string()],
-                            token,
+                            &token,
                         )
                         .await
                         .map(|wh| wh.id.to_string()),
                     "gitlab" => state
                         .gitlab
-                        .register_webhook(owner, repo, &webhook_url, &webhook_secret, token)
+                        .register_webhook(owner, repo, &webhook_url, &webhook_secret, &token)
                         .await
                         .map(|wh| wh.id.to_string()),
                     _ => Err(crate::Error::Validation("Unknown provider".into())),
@@ -2723,13 +2723,13 @@ async fn sync_project(
                 .as_deref()
                 .ok_or_else(|| Error::Validation("Remote repo not configured".to_string()))?;
             let branch = project.remote_branch.as_deref().unwrap_or("main");
-            let token = project.access_token.as_deref().unwrap_or("");
+            let token = resolve_project_access_token(&state, &project).await?;
 
             // Fetch commits since last sync
             let since_sha = project.last_commit_sha.clone();
             let commits = state
                 .github
-                .get_commits(owner, repo, Some(branch), since_sha.as_deref(), 100, token)
+                .get_commits(owner, repo, Some(branch), since_sha.as_deref(), 100, &token)
                 .await
                 .map_err(|e| Error::Internal(format!("Failed to fetch commits: {}", e)))?;
 

@@ -602,12 +602,12 @@ async fn process_pr_diff_hybrid(
         .remote_repo
         .as_deref()
         .ok_or_else(|| Error::Internal("Project has no remote_repo configured".into()))?;
-    let access_token = project.access_token.as_deref().unwrap_or("");
+    let access_token = resolve_webhook_project_token(state, &project).await?;
 
     // Fetch PR files from GitHub
     let files = state
         .github
-        .get_pull_request_files(owner, repo, pr_number, access_token)
+        .get_pull_request_files(owner, repo, pr_number, &access_token)
         .await?;
 
     if files.is_empty() {
@@ -895,4 +895,23 @@ async fn process_gitlab_merge_request(
     }
 
     Ok(None)
+}
+
+/// Resolve a valid access token for a project, refreshing if expired.
+///
+/// Tries connected_account_id first (with token refresh), then falls back to
+/// the project's stored access_token.
+async fn resolve_webhook_project_token(
+    state: &AppState,
+    project: &db::Project,
+) -> Result<String> {
+    if let Some(ref account_id) = project.connected_account_id {
+        if let Some(account) = db::get_connected_account(&state.db, account_id).await? {
+            return crate::services::get_valid_token(&state.db, &account).await;
+        }
+    }
+    project
+        .access_token
+        .clone()
+        .ok_or_else(|| Error::Internal("No access token available for this project".into()))
 }

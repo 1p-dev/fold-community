@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use git2::{Cred, PushOptions, RemoteCallbacks, Repository as Git2Repo, Signature};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::db::{self, DbPool, Memory, MemoryLink, Project};
 use crate::error::{Error, Result};
@@ -30,6 +30,26 @@ impl MetadataSyncService {
     /// Create a new metadata sync service.
     pub fn new(db: DbPool, work_dir: PathBuf) -> Self {
         Self { db, work_dir }
+    }
+
+    /// Resolve a valid access token for a project.
+    ///
+    /// If the project has a `connected_account_id`, looks up the connected
+    /// account and refreshes the GitHub App token if it has expired.
+    /// Falls back to the project's stored `access_token` for legacy tokens
+    /// or projects without a connected account.
+    async fn resolve_project_token(&self, project: &Project) -> Result<String> {
+        if let Some(ref account_id) = project.connected_account_id {
+            if let Some(account) = db::get_connected_account(&self.db, account_id).await? {
+                return crate::services::get_valid_token(&self.db, &account).await;
+            }
+            warn!(
+                project = %project.full_name(),
+                connected_account_id = %account_id,
+                "Connected account not found, falling back to project access_token"
+            );
+        }
+        Ok(project.access_token.clone().unwrap_or_default())
     }
 
     /// Sync metadata for a project (which now contains repository info).
@@ -158,7 +178,7 @@ impl MetadataSyncService {
             "Cloning repository"
         );
 
-        let token = project.access_token.clone().unwrap_or_default();
+        let token = self.resolve_project_token(project).await?;
         let repo_dir = repo_dir.to_path_buf();
 
         // Clone in a blocking task since git2 is sync
@@ -196,8 +216,8 @@ impl MetadataSyncService {
             "Pulling latest changes"
         );
 
+        let token = self.resolve_project_token(project).await?;
         let repo_dir = repo_dir.to_path_buf();
-        let token = project.access_token.clone().unwrap_or_default();
 
         tokio::task::spawn_blocking(move || {
             let git_repo = Git2Repo::open(&repo_dir)
@@ -432,8 +452,8 @@ impl MetadataSyncService {
         project: &Project,
         changes: &[FileChange],
     ) -> Result<String> {
+        let token = self.resolve_project_token(project).await?;
         let repo_dir = repo_dir.to_path_buf();
-        let token = project.access_token.clone().unwrap_or_default();
 
         let file_count = changes.len();
         let message = if file_count == 1 {
