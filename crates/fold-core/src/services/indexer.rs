@@ -307,6 +307,11 @@ impl IndexerService {
         false
     }
 
+    /// Public version of matches_patterns for use by other services (e.g. job_worker).
+    pub fn matches_patterns_pub(path: &str, patterns: &[String]) -> bool {
+        Self::matches_patterns(path, patterns)
+    }
+
     /// Generate a full SHA256 hash of file content for change detection.
     /// Returns the full 64-char hex hash.
     fn content_hash(content: &str) -> String {
@@ -371,6 +376,14 @@ impl IndexerService {
         // Find all matching files
         let index_patterns = project.index_patterns_vec();
         let ignore_patterns = project.effective_ignore_patterns();
+
+        debug!(
+            project = %project.slug,
+            include = ?index_patterns,
+            exclude_count = ignore_patterns.len(),
+            root = %root.display(),
+            "File discovery patterns"
+        );
 
         let files = self
             .find_files(&root, &index_patterns, &ignore_patterns)

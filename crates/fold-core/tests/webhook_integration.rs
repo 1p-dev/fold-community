@@ -38,6 +38,8 @@ async fn create_test_project(pool: &db::DbPool, id: &str) {
             access_token: None,
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await
@@ -66,6 +68,8 @@ async fn create_test_repository(
             access_token: Some("test-token".to_string()),
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await

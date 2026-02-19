@@ -95,6 +95,8 @@ async fn create_test_project(pool: &DbPool, id: &str, slug: &str, name: &str) ->
             access_token: None,
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await?;
@@ -597,6 +599,8 @@ async fn test_project_create_slug_generation() -> Result<()> {
             access_token: None,
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await?;

@@ -101,6 +101,8 @@ async fn create_test_project(pool: &DbPool, slug: &str, name: &str) -> String {
             access_token: None,
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await

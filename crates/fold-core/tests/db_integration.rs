@@ -38,6 +38,8 @@ async fn setup_test_db_with_project() -> db::DbPool {
             access_token: None,
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await
@@ -105,6 +107,8 @@ async fn test_project_create() -> Result<()> {
             access_token: None,
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await?;
@@ -216,6 +220,8 @@ async fn test_project_list() -> Result<()> {
                 access_token: None,
                 connected_account_id: None,
                 project_group: None,
+                index_patterns: None,
+                ignore_patterns: None,
             },
         )
         .await?;
@@ -253,6 +259,8 @@ async fn test_project_duplicate_slug_error() -> Result<()> {
             access_token: None,
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await?;
@@ -273,6 +281,8 @@ async fn test_project_duplicate_slug_error() -> Result<()> {
             access_token: None,
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await;
@@ -583,6 +593,8 @@ async fn test_repository_create_and_get() -> Result<()> {
             access_token: Some("token123".to_string()),
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await?;
@@ -616,6 +628,8 @@ async fn test_repository_update() -> Result<()> {
             access_token: Some("old-token".to_string()),
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await?;
@@ -655,6 +669,8 @@ async fn test_repository_delete() -> Result<()> {
             access_token: Some("token".to_string()),
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await?;
@@ -687,6 +703,8 @@ async fn test_repository_list_by_project() -> Result<()> {
             access_token: None,
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await?;
@@ -707,6 +725,8 @@ async fn test_repository_list_by_project() -> Result<()> {
             access_token: Some("token".to_string()),
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await?;
@@ -726,6 +746,8 @@ async fn test_repository_list_by_project() -> Result<()> {
             access_token: Some("token".to_string()),
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await?;
@@ -745,6 +767,8 @@ async fn test_repository_list_by_project() -> Result<()> {
             access_token: Some("token".to_string()),
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await?;
@@ -1527,6 +1551,8 @@ async fn test_project_search() -> Result<()> {
             access_token: None,
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await?;
@@ -1546,6 +1572,8 @@ async fn test_project_search() -> Result<()> {
             access_token: None,
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await?;
@@ -1589,6 +1617,8 @@ async fn test_project_count() -> Result<()> {
                 access_token: None,
                 connected_account_id: None,
                 project_group: None,
+                index_patterns: None,
+                ignore_patterns: None,
             },
         )
         .await?;

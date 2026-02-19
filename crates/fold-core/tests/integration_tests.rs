@@ -56,6 +56,8 @@ async fn test_project_crud() -> Result<()> {
             access_token: None,
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await?;
@@ -251,6 +253,8 @@ async fn test_repository_crud() -> Result<()> {
             access_token: None,
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await?;
@@ -271,6 +275,8 @@ async fn test_repository_crud() -> Result<()> {
             access_token: Some("token123".to_string()),
             connected_account_id: None,
             project_group: None,
+            index_patterns: None,
+            ignore_patterns: None,
         },
     )
     .await?;
