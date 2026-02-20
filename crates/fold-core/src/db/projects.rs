@@ -1172,27 +1172,9 @@ fn default_ignore_patterns() -> Vec<String> {
 
 /// Safety ignore patterns that ALWAYS apply, even when the user provides custom excludes.
 /// These prevent indexing of large generated/dependency directories.
+/// Central list lives in fold-models. This re-exports it for convenience.
 pub fn safety_ignore_patterns() -> Vec<String> {
-    vec![
-        "**/node_modules/**",
-        "**/.git/**",
-        "**/dist/**",
-        "**/build/**",
-        "**/__pycache__/**",
-        "**/bin/**",
-        "**/obj/**",
-        "**/target/**",
-        "**/vendor/**",
-        "**/*.min.js",
-        "**/*.min.css",
-        "**/*.generated.*",
-        "**/*.g.cs",
-        "**/*.designer.cs",
-        ".fold/**",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect()
+    fold_models::safety_ignore_patterns()
 }
 
 #[cfg(test)]

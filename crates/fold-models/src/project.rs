@@ -197,24 +197,95 @@ fn default_ignore_patterns() -> Vec<String> {
 /// These prevent indexing of large generated/dependency directories.
 pub fn safety_ignore_patterns() -> Vec<String> {
     vec![
-        "**/node_modules/**".to_string(),
-        "**/.git/**".to_string(),
-        "**/dist/**".to_string(),
-        "**/build/**".to_string(),
-        "**/__pycache__/**".to_string(),
-        "**/bin/**".to_string(),
-        "**/obj/**".to_string(),
-        "**/target/**".to_string(),
-        "**/vendor/**".to_string(),
-        "**/*.min.js".to_string(),
-        "**/*.min.css".to_string(),
-        "**/*.generated.*".to_string(),
-        "**/*.g.cs".to_string(),
-        "**/*.designer.cs".to_string(),
-        // Note: fold/ directory is NOT ignored - files there are indexed as agent memories
-        // Only the internal .fold/ directory is ignored
-        ".fold/**".to_string(),
+        // Directories
+        "**/node_modules/**",
+        "**/.git/**",
+        "**/dist/**",
+        "**/build/**",
+        "**/__pycache__/**",
+        "**/bin/**",
+        "**/obj/**",
+        "**/target/**",
+        "**/vendor/**",
+        ".fold/**",
+        // Generated/minified code
+        "**/*.min.js",
+        "**/*.min.css",
+        "**/*.generated.*",
+        "**/*.g.cs",
+        "**/*.designer.cs",
+        // Binary images
+        "**/*.png",
+        "**/*.jpg",
+        "**/*.jpeg",
+        "**/*.gif",
+        "**/*.bmp",
+        "**/*.ico",
+        "**/*.webp",
+        "**/*.svg",
+        "**/*.tiff",
+        "**/*.tif",
+        // Binary executables and libraries
+        "**/*.exe",
+        "**/*.dll",
+        "**/*.so",
+        "**/*.dylib",
+        "**/*.bin",
+        "**/*.o",
+        "**/*.a",
+        "**/*.lib",
+        "**/*.class",
+        "**/*.pyc",
+        "**/*.pyo",
+        // Archives
+        "**/*.zip",
+        "**/*.tar",
+        "**/*.gz",
+        "**/*.bz2",
+        "**/*.xz",
+        "**/*.7z",
+        "**/*.rar",
+        "**/*.jar",
+        "**/*.war",
+        // Media
+        "**/*.mp3",
+        "**/*.mp4",
+        "**/*.avi",
+        "**/*.mov",
+        "**/*.mkv",
+        "**/*.wav",
+        "**/*.flac",
+        "**/*.ogg",
+        "**/*.webm",
+        // Fonts
+        "**/*.woff",
+        "**/*.woff2",
+        "**/*.ttf",
+        "**/*.otf",
+        "**/*.eot",
+        // Data / binary blobs
+        "**/*.pdf",
+        "**/*.doc",
+        "**/*.docx",
+        "**/*.xls",
+        "**/*.xlsx",
+        "**/*.ppt",
+        "**/*.pptx",
+        "**/*.sqlite",
+        "**/*.db",
+        "**/*.wasm",
+        // Lock files (large, auto-generated)
+        "**/package-lock.json",
+        "**/yarn.lock",
+        "**/pnpm-lock.yaml",
+        "**/Cargo.lock",
+        "**/composer.lock",
+        "**/Gemfile.lock",
+        "**/poetry.lock",
     ]
+    .into_iter()
+    .map(String::from)
+    .collect()
 }
 
 impl Default for ProjectCreate {
