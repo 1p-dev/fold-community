@@ -5,7 +5,24 @@ description: Semantic search and session transcript conversion for AI agent memo
 
 # Agent Memory with Fold
 
-Semantic search over agent memory using [Fold](https://fold.dev). Fold indexes markdown files automatically via its filesystem watcher -- write files to a watched directory, and they become searchable. This skill provides recall (search) and session transcript conversion scripts.
+Semantic search over agent memory using [Fold](https://fold.dev). Fold indexes files automatically via its filesystem watcher -- write files to a watched directory, and they become searchable. This skill provides recall (search) and session transcript conversion scripts.
+
+## What Fold Indexes
+
+Fold indexes **all files** by default (`["**/*"]`), not just markdown. It uses different chunking strategies depending on file type:
+
+| Strategy | File Types | How It Works |
+|----------|-----------|--------------|
+| **Tree-sitter AST** | 25+ programming languages | Semantic code splitting by functions, classes, structs |
+| **Heading-based** | Markdown (`.md`) | Splits on heading hierarchy |
+| **Semantic text** | Plain text (`.txt`, etc.) | Splits on sentence/paragraph boundaries |
+| **Line-based** | Everything else | Overlap-based line chunking |
+
+**Tree-sitter languages:** Rust, C, C++, Zig, Java, Kotlin, Scala, C#, Python, Ruby, PHP, Lua, Elixir, Bash, TypeScript, TSX, JavaScript, JSX, HTML, CSS/SCSS, Swift, Go, JSON, TOML, YAML
+
+**Safety ignores** (always excluded): `node_modules`, `.git`, `target`, `dist`, `build`, `vendor`, `__pycache__`, `*.min.js`, `*.min.css`, `*.generated.*`
+
+Per-project include/exclude patterns can be configured via the API (glob syntax, e.g. `["src/**/*.rs", "docs/**/*.md"]`).
 
 ## Requirements
 
@@ -31,7 +48,7 @@ scripts/convert-sessions.sh --all
 
 ## How It Works
 
-Fold watches a directory of markdown files and indexes them for semantic search. The agent writes markdown files (session summaries, decisions, notes) into the watched directory. Fold indexes them automatically -- no manual reindex needed.
+Fold watches a directory and indexes files for semantic search. The agent writes files (session summaries, decisions, notes, code) into the watched directory. Fold detects changes and indexes them automatically -- no manual reindex needed.
 
 The `recall.sh` script queries Fold's search API and returns semantically relevant results with titles, scores, sources, and content.
 
