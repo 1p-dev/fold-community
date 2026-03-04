@@ -1,16 +1,15 @@
 ---
 name: fold-memory
-description: Persistent memory system for AI agents using Fold semantic search and file-based storage. Designed for OpenClaw agents but works with any agent that has filesystem access. Use when remembering things, recalling past conversations, managing agent memory, writing memories, searching memories, or designing memory workflows. Triggers on keywords like remember, recall, memory, forget, what did we discuss, short-term, long-term, context, knowledge.
+description: Semantic search and session transcript conversion for AI agent memory using Fold. Use when recalling past conversations, searching memories, converting session transcripts, or setting up agent memory workflows. Triggers on keywords like recall, memory, search memories, what did we discuss, past conversations, session history, context.
 ---
 
 # Agent Memory with Fold
 
-Persistent memory for AI agents with filesystem access. Designed primarily for [OpenClaw](https://openclaw.ai) agents, but works with any agent that can read and write files. Fold provides semantic search over markdown files -- write files, Fold indexes them automatically.
+Semantic search over agent memory using [Fold](https://fold.dev). Fold indexes markdown files automatically via its filesystem watcher -- write files to a watched directory, and they become searchable. This skill provides recall (search) and session transcript conversion scripts.
 
 ## Requirements
 
-- **Fold** instance with a local filesystem provider project
-- Agent with filesystem read/write access to a workspace directory
+- **Fold** instance with a project (local filesystem provider or GitHub-connected)
 - `curl` and `jq` available
 - Fold config at `~/.config/fold/env`:
   ```bash
@@ -22,151 +21,68 @@ Persistent memory for AI agents with filesystem access. Designed primarily for [
 ## Quick Reference
 
 ```bash
-# Recall — search all memories
+# Search all memories
 scripts/recall.sh "what did we discuss about authentication" 5
 
-# Remember — write a file, then register it
-echo "# Decision\nWe chose PostgreSQL for..." > memory/conversations/2026-02-12-database-choice.md
-scripts/remember.sh "Chose PostgreSQL for the main DB" "memory/conversations/2026-02-12-database-choice.md"
+# Convert session transcripts to markdown
+scripts/convert-sessions.sh --recent 50
+scripts/convert-sessions.sh --all
 ```
 
-## Memory Architecture
+## How It Works
 
-Three layers: hot (loaded every session), warm (Fold search), cold (raw transcripts).
+Fold watches a directory of markdown files and indexes them for semantic search. The agent writes markdown files (session summaries, decisions, notes) into the watched directory. Fold indexes them automatically -- no manual reindex needed.
 
-```
-HOT    MEMORY.md + short-term.md     ← Loaded every session
-       │
-WARM   memory/**/*.md                ← Searchable via Fold
-       │
-COLD   ~/.openclaw/agents/*/sessions/*.jsonl  ← Raw transcripts, never lost
-```
-
-### Hot Layer — Bootstrap Files
-
-Loaded into context every session:
-
-**MEMORY.md** — Slim index (~100 lines max). Short blurbs linking to detail files:
-```markdown
-## People
-- **Alice** — Lead engineer → [details](memory/concepts/people/alice.md)
-
-## Projects
-- **Fold** — Semantic memory system → [details](memory/concepts/projects/fold.md)
-```
-
-**memory/short-term.md** — Rolling FIFO of 30 most recent items:
-```markdown
-# Short-Term Memory
-1. [2026-02-12 19:11] Redesigned memory system → [memory/conversations/2026-02-12-memory-redesign.md]
-2. [2026-02-12 16:37] Updated Fold containers → [memory/conversations/2026-02-12-fold-update.md]
-```
-
-### Warm Layer — Fold Semantic Search
-
-All files in `memory/` are indexed by Fold's filesystem watcher. Write a markdown file → Fold detects and indexes it automatically. No manual reindex needed.
-
-### Cold Layer — Session Transcripts
-
-OpenClaw stores full conversation transcripts as JSONL at `~/.openclaw/agents/{id}/sessions/`. Context compression only affects the active window -- the JSONL is never deleted. Convert to markdown for Fold indexing using the included scripts.
-
-> **Other agents**: If your agent stores session transcripts in a different format or location, adapt the conversion scripts accordingly. The key principle is the same -- convert raw transcripts to markdown files in `memory/sessions/` so Fold can index them.
-
-## Workspace Layout
-
-```
-workspace/
-├── MEMORY.md                        ← Slim index (loaded every session)
-├── memory/
-│   ├── short-term.md                ← FIFO 30 recent items (loaded every session)
-│   ├── concepts/                    ← Permanent knowledge
-│   │   ├── people/                  ← People profiles
-│   │   ├── projects/                ← Project overviews
-│   │   └── infrastructure/          ← Systems, services, config
-│   ├── conversations/               ← Decisions & session summaries
-│   │   └── YYYY-MM-DD-{slug}.md
-│   ├── sessions/                    ← Auto-converted transcripts
-│   │   └── {session-id}.md
-│   ├── dictations/                  ← Voice transcriptions
-│   │   └── YYYY-MM-DD-HH-MM.md
-│   └── temporal/                    ← Periodic snapshots
-│       └── YYYY/MM/DD/HH-MM.md
-```
-
-### What Goes Where
-
-| Type | Location | Example |
-|------|----------|---------|
-| People | `memory/concepts/people/` | Team profiles, family |
-| Projects | `memory/concepts/projects/` | Project overviews |
-| Infrastructure | `memory/concepts/infrastructure/` | Services, config |
-| Decisions/events | `memory/conversations/YYYY-MM-DD-slug.md` | Architecture decisions |
-| Periodic snapshots | `memory/temporal/YYYY/MM/DD/HH-MM.md` | Cron context saves |
-| Voice dictations | `memory/dictations/YYYY-MM-DD-HH-MM.md` | Verbatim transcriptions |
-| Session transcripts | `memory/sessions/` | Auto-converted from JSONL |
+The `recall.sh` script queries Fold's search API and returns semantically relevant results with titles, scores, sources, and content.
 
 ## Scripts
 
-### recall.sh — Search memories
+### recall.sh -- Search memories
 
 ```bash
 scripts/recall.sh "search query" [limit]
 ```
 
-Searches Fold for semantically relevant memories. Returns titles, scores, and content. **Primary recall tool** — use before answering any question about past work, decisions, or preferences.
+Searches Fold for semantically relevant memories. Returns titles, similarity scores, source types, file paths, and content. Use before answering questions about past work, decisions, or preferences.
 
-### remember.sh — Store a memory
+The search endpoint supports semantic similarity with a decay-based strength model. Results include:
+- **score** -- semantic similarity (0.0--1.0)
+- **source** -- where the memory came from (file, agent, git)
+- **file_path** -- original file path if applicable
 
-```bash
-# 1. Write the file
-# 2. Register it
-scripts/remember.sh "Short description" "memory/path/to/file.md"
-```
-
-Updates `short-term.md` (FIFO, pushes to position 1, drops item 31+). Fold picks up the new file automatically via filesystem watcher.
-
-### convert-sessions.sh — Batch convert transcripts
+### convert-sessions.sh -- Batch convert transcripts
 
 ```bash
-scripts/convert-sessions.sh --all       # All sessions
-scripts/convert-sessions.sh --recent 50 # Latest 50
+scripts/convert-sessions.sh --all                # All sessions
+scripts/convert-sessions.sh --recent 50          # Latest 50
+scripts/convert-sessions.sh --all 0 /path/to/sessions /path/to/output
 ```
 
-Converts OpenClaw JSONL session transcripts to clean markdown. Filters out:
-- Exec completion notifications
-- Heartbeat polls and acks
-- Empty tool-call-only messages
-- Short assistant acks (<30 chars)
-- Sessions with <3 meaningful messages
+Converts JSONL session transcripts to clean markdown for Fold indexing. Filters out noise: exec notifications, heartbeats, empty tool calls, short acks (<30 chars), and sessions with fewer than 3 meaningful messages.
 
-### session-watcher.sh — Auto-convert daemon
+Designed for [OpenClaw](https://openclaw.ai) transcripts but adaptable to any JSONL format.
 
-Watches the sessions directory via `inotifywait`. Converts new JSONL files to markdown automatically. Run as a systemd service:
-
-```ini
-# ~/.config/systemd/user/session-watcher.service
-[Unit]
-Description=Session Watcher — converts JSONL transcripts to markdown for Fold
-
-[Service]
-Type=simple
-ExecStart=/path/to/skills/fold-memory/scripts/session-watcher.sh
-Restart=on-failure
-RestartSec=10
-
-[Install]
-WantedBy=default.target
-```
+### convert-session-single.sh -- Convert one transcript
 
 ```bash
-systemctl --user enable --now session-watcher
+scripts/convert-session-single.sh /path/to/session.jsonl [output_dir]
 ```
 
-Requires `inotify-tools` (`apt install inotify-tools`).
+Converts a single JSONL file. Used internally by `convert-sessions.sh` and `session-watcher.sh`.
+
+### session-watcher.sh -- Auto-convert daemon
+
+Watches a sessions directory via `inotifywait` and converts new JSONL files automatically. Run as a systemd user service:
+
+```bash
+scripts/session-watcher.sh [sessions_dir]
+```
+
+Requires `inotify-tools`.
 
 ## Fold Setup
 
-Create a local provider project pointing at `memory/`:
+Create a local provider project pointing at your memory directory:
 
 ```bash
 source ~/.config/fold/env
@@ -178,43 +94,27 @@ curl -X POST "$FOLD_URL/projects" \
     "slug": "my-agent",
     "name": "My Agent",
     "provider": "local",
-    "root_path": "/path/to/workspace/memory"
+    "root_path": "/path/to/memory"
   }'
 ```
 
-Mount in Docker (read-only is fine — agent writes to the host filesystem):
+If running Fold in Docker, mount the memory directory (read-only is fine):
 ```yaml
 volumes:
-  - /path/to/workspace/memory:/path/to/workspace/memory:ro
+  - /path/to/memory:/path/to/memory:ro
 ```
 
-Fold's filesystem watcher detects changes and indexes automatically.
+## Search API Reference
 
-## MEMORY.md Guidelines
+The recall script calls `POST /projects/{project_id}/search` with:
 
-- Maximum ~100 lines
-- Each entry: 1-2 lines — blurb + link to detail file
-- No full content — just enough to know it exists
-- Update only for major new categories, people, projects
-- Links use relative paths: `→ [details](memory/concepts/people/name.md)`
-
-## Agent Bootstrap Integration
-
-Add to the agent's session startup (e.g. `AGENTS.md`):
-
-```markdown
-## Every Session
-1. Read `memory/short-term.md` — recent context
-2. Read `MEMORY.md` — index of important things
-3. For recall, use: `scripts/recall.sh "query"`
-4. For remembering, write file then: `scripts/remember.sh "desc" "path"`
+```json
+{
+  "query": "natural language search query",
+  "limit": 5
+}
 ```
 
-## Design Decisions
+Additional optional filters: `source` (agent/file/git), `tags`, `author`, `file_pattern`, `after`/`before` (ISO 8601), `min_score` (default 0.4).
 
-- **Fold replaces local search** — semantic search across all memory files, sessions, and conversations
-- **Filesystem is the source of truth** — write markdown files, Fold watches and indexes them
-- **JSONL transcripts are never lost** — context compression only affects the active window
-- **Session conversion filters aggressively** — only meaningful exchanges become searchable
-- **short-term.md bridges hot and warm** — tells the agent what happened recently without a Fold query
-- **No manual reindex** — Fold's filesystem watcher handles indexing automatically
+Response includes `results[]` with `title`, `content`, `score`, `strength`, `combined_score`, and `metadata` (source, file_path, author, tags).

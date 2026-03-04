@@ -20,4 +20,4 @@ curl -s -X POST "$FOLD_URL/projects/$FOLD_PROJECT_ID/search" \
   -H "Authorization: Bearer $FOLD_TOKEN" \
   -H "Content-Type: application/json" \
   -d "{\"query\": $(echo "$QUERY" | jq -Rs .), \"limit\": $LIMIT}" | \
-  jq -r '.results[] | "## \(.title) (score: \(.score | . * 100 | round / 100))\n\(.content)\n"'
+  jq -r '.results[] | "## \(.title // "Untitled") (score: \(.score | . * 100 | round / 100))\nSource: \(.metadata.source // "unknown") | File: \(.metadata.file_path // "n/a")\n\(.content)\n"'
