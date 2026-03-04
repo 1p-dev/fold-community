@@ -5,7 +5,7 @@ description: Semantic search and session transcript conversion for AI agent memo
 
 # Agent Memory with Fold
 
-Semantic search over agent memory using [Fold](https://fold.dev). Fold indexes files automatically via its filesystem watcher -- write files to a watched directory, and they become searchable. This skill provides recall (search) and session transcript conversion scripts.
+Semantic search over agent memory. Fold indexes files automatically via its filesystem watcher -- write files to a watched directory, and they become searchable. This skill provides recall (search) and session transcript conversion scripts.
 
 ## What Fold Indexes
 
