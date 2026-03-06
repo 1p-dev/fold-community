@@ -933,12 +933,12 @@ async fn create_project(
                 .ok();
             (token, Some(account_id))
         } else {
-            warn!(
-                provider = %request.provider,
-                user_id = %auth.user_id,
-                "No connected account found for user; project will have no credentials"
-            );
-            (None, None)
+            return Err(Error::Validation(
+                "No connected GitHub/GitLab account found for your user. \
+                 Connect your account via the Fold UI first, or provide an \
+                 access_token or connected_account_id in the request."
+                    .into(),
+            ));
         }
     } else {
         (None, None)

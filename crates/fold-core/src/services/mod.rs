@@ -76,11 +76,6 @@ pub use indexer::IndexerService;
 pub use job_worker::JobWorker;
 pub use linker::LinkerService;
 pub use llm::LlmService;
-// Re-export fold-llm types for external use
-pub use fold_llm::{
-    default_endpoint as llm_default_endpoint, default_model as llm_default_model,
-    Error as LlmError, GeneratedMetadata, LlmConfig, LlmProviderConfig, RuntimeLlmProvider,
-};
 pub use fold_qdrant::{CollectionInfo, QdrantService, SearchFilter, VectorSearchResult};
 pub use memory::MemoryService;
 pub use meta_storage::MetaStorageService;

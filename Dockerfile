@@ -4,7 +4,7 @@
 # 2. Build dependencies (cached until Cargo.* changes)
 # 3. Build the application (only rebuilds when source changes)
 
-FROM rust:1.85-bookworm AS chef
+FROM rust:1.88-bookworm AS chef
 RUN cargo install cargo-chef
 WORKDIR /app
 

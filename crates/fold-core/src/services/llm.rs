@@ -7,6 +7,7 @@
 //! Providers are loaded from the database with fallback to environment variables
 //! for initial seeding.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -66,6 +67,7 @@ pub struct RuntimeLlmProvider {
     pub api_key: Option<String>,
     pub oauth_access_token: Option<String>,
     pub priority: i32,
+    pub extra_headers: Option<HashMap<String, String>>,
 }
 
 impl RuntimeLlmProvider {
@@ -114,6 +116,9 @@ impl From<LlmProviderRow> for RuntimeLlmProvider {
             api_key: row.api_key,
             oauth_access_token: row.oauth_access_token,
             priority: row.priority,
+            extra_headers: config
+                .get("extra_headers")
+                .and_then(|v| serde_json::from_value::<HashMap<String, String>>(v.clone()).ok()),
         }
     }
 }
@@ -329,6 +334,7 @@ impl LlmService {
                 },
                 oauth_access_token: None,
                 priority: p.priority as i32,
+                extra_headers: p.extra_headers.clone(),
             })
             .collect();
 
@@ -616,6 +622,18 @@ impl LlmService {
                 }
             }
         };
+
+        // Merge extra headers from provider config (e.g. gateway routing headers).
+        // Authorization and Content-Type must not be overridden.
+        if let Some(ref headers) = provider.extra_headers {
+            for (key, value) in headers {
+                let lower = key.to_lowercase();
+                if lower == "authorization" || lower == "content-type" {
+                    continue;
+                }
+                request = request.header(key.as_str(), value.as_str());
+            }
+        }
 
         let response = request
             .json(&body)

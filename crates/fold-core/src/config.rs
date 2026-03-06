@@ -10,6 +10,7 @@ use std::env;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
+use serde_json;
 
 /// Global configuration instance
 static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -133,6 +134,7 @@ pub struct LlmProvider {
     pub model: String,
     pub api_key: String,
     pub priority: u8,
+    pub extra_headers: Option<std::collections::HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -342,6 +344,7 @@ impl Config {
                 model: env_or("ANTHROPIC_MODEL", "claude-3-5-haiku-20241022"),
                 api_key,
                 priority: 1,
+                extra_headers: None,
             });
         }
 
@@ -354,6 +357,7 @@ impl Config {
                 model: env_or("OPENROUTER_MODEL", "meta-llama/llama-3-8b-instruct:free"),
                 api_key,
                 priority: 2,
+                extra_headers: None,
             });
         }
 
@@ -366,6 +370,7 @@ impl Config {
                 model: env_or("OPENAI_MODEL", "gpt-4o-mini"),
                 api_key,
                 priority: 3,
+                extra_headers: None,
             });
         }
 
@@ -374,6 +379,9 @@ impl Config {
         if let Ok(base_url) = env::var("OPENAI_COMPAT_BASE_URL") {
             let api_key = env::var("OPENAI_COMPAT_API_KEY").unwrap_or_default();
             let priority = env_or("OPENAI_COMPAT_PRIORITY", "4").parse().unwrap_or(4);
+            let extra_headers = env::var("OPENAI_COMPAT_EXTRA_HEADERS")
+                .ok()
+                .and_then(|v| serde_json::from_str(&v).ok());
             providers.push(LlmProvider {
                 name: "openai_compat".to_string(),
                 provider_type: Some("openai_compat".to_string()),
@@ -381,6 +389,7 @@ impl Config {
                 model: env_or("OPENAI_COMPAT_MODEL", "default"),
                 api_key,
                 priority,
+                extra_headers,
             });
         }
 
@@ -441,6 +450,10 @@ impl Config {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(10);
 
+            let extra_headers = env::var(format!("{}EXTRA_HEADERS", prefix))
+                .ok()
+                .and_then(|v| serde_json::from_str(&v).ok());
+
             providers.push(LlmProvider {
                 name: label,
                 provider_type: Some(provider_type),
@@ -448,6 +461,7 @@ impl Config {
                 model,
                 api_key,
                 priority,
+                extra_headers,
             });
         }
 

@@ -1276,11 +1276,12 @@ async fn execute_github_project_create(
                 .ok();
             (token, Some(account_id))
         } else {
-            tracing::warn!(
-                user_id = %auth.user_id,
-                "No GitHub connected account found for user; project will have no credentials"
-            );
-            (None, None)
+            return Err(Error::Validation(
+                "No connected GitHub account found for your user. \
+                 Connect your account via the Fold UI first, or provide an \
+                 access_token or connected_account_id parameter."
+                    .into(),
+            ));
         }
     };
 

@@ -2,6 +2,8 @@
 
 Fold is a semantic memory system for development teams and AI agents. It indexes codebases, stores decisions, and retrieves full context via natural language search. Built with Rust/Axum, Qdrant vectors, and SQLite metadata.
 
+ALWAYS USE FOLD TO SEARCH BEFORE STARTING, DO NOT GREP!
+
 ### Related Projects
 
 - **[Fold UI](https://github.com/1p-dev/fold-community-ui)** -- React web interface for managing Fold. Required for human operators to manage projects, users, providers, and monitor jobs. Separate repository.
