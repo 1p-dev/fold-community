@@ -214,7 +214,7 @@ pub fn safety_ignore_patterns() -> Vec<String> {
         "**/*.generated.*",
         "**/*.g.cs",
         "**/*.designer.cs",
-        // Binary images
+        // Images
         "**/*.png",
         "**/*.jpg",
         "**/*.jpeg",
@@ -225,7 +225,14 @@ pub fn safety_ignore_patterns() -> Vec<String> {
         "**/*.svg",
         "**/*.tiff",
         "**/*.tif",
-        // Binary executables and libraries
+        "**/*.avif",
+        "**/*.heic",
+        "**/*.heif",
+        "**/*.jxl",
+        "**/*.raw",
+        "**/*.cr2",
+        "**/*.nef",
+        // Executables, libraries, and debug symbols
         "**/*.exe",
         "**/*.dll",
         "**/*.so",
@@ -237,7 +244,8 @@ pub fn safety_ignore_patterns() -> Vec<String> {
         "**/*.class",
         "**/*.pyc",
         "**/*.pyo",
-        // Archives
+        "**/*.pdb",
+        // Archives and packages
         "**/*.zip",
         "**/*.tar",
         "**/*.gz",
@@ -247,6 +255,14 @@ pub fn safety_ignore_patterns() -> Vec<String> {
         "**/*.rar",
         "**/*.jar",
         "**/*.war",
+        "**/*.whl",
+        "**/*.egg",
+        // Installers
+        "**/*.msi",
+        "**/*.dmg",
+        "**/*.AppImage",
+        "**/*.deb",
+        "**/*.rpm",
         // Media
         "**/*.mp3",
         "**/*.mp4",
@@ -274,6 +290,12 @@ pub fn safety_ignore_patterns() -> Vec<String> {
         "**/*.sqlite",
         "**/*.db",
         "**/*.wasm",
+        // Source maps (large, generated)
+        "**/*.map",
+        // OS junk
+        "**/.DS_Store",
+        "**/Thumbs.db",
+        "**/desktop.ini",
         // Lock files (large, auto-generated)
         "**/package-lock.json",
         "**/yarn.lock",
