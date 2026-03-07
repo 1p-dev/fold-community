@@ -352,17 +352,22 @@ impl Config {
             });
         }
 
-        // OpenRouter (priority 2)
+        // OpenRouter (priority 2) - disable with OPENROUTER_LLM_ENABLED=false
         if let Ok(api_key) = env::var("OPENROUTER_API_KEY") {
-            providers.push(LlmProvider {
-                name: "openrouter".to_string(),
-                provider_type: None,
-                base_url: "https://openrouter.ai/api/v1".to_string(),
-                model: env_or("OPENROUTER_MODEL", "meta-llama/llama-3-8b-instruct:free"),
-                api_key,
-                priority: 2,
-                extra_headers: None,
-            });
+            let enabled = env::var("OPENROUTER_LLM_ENABLED")
+                .map(|v| v.to_lowercase() != "false")
+                .unwrap_or(true);
+            if enabled {
+                providers.push(LlmProvider {
+                    name: "openrouter".to_string(),
+                    provider_type: None,
+                    base_url: "https://openrouter.ai/api/v1".to_string(),
+                    model: env_or("OPENROUTER_MODEL", "meta-llama/llama-3-8b-instruct:free"),
+                    api_key,
+                    priority: 2,
+                    extra_headers: None,
+                });
+            }
         }
 
         // OpenAI (priority 3)
@@ -475,7 +480,7 @@ impl Config {
     }
 
     /// Parse embedding providers from environment.
-    /// Supports Gemini, OpenAI, and Ollama with automatic fallback ordering.
+    /// Supports Gemini, OpenAI, OpenRouter, and Ollama with automatic fallback ordering.
     fn parse_embedding_config() -> EmbeddingConfig {
         let mut providers = Vec::new();
 
@@ -501,6 +506,24 @@ impl Config {
                 priority: 2,
                 search_priority: None,
             });
+        }
+
+        // OpenRouter embeddings (priority 3 - OpenAI-compatible)
+        // Disable with OPENROUTER_EMBEDDING_ENABLED=false
+        if let Ok(api_key) = env::var("OPENROUTER_API_KEY") {
+            let enabled = env::var("OPENROUTER_EMBEDDING_ENABLED")
+                .map(|v| v.to_lowercase() != "false")
+                .unwrap_or(true);
+            if enabled {
+                providers.push(EmbeddingProvider {
+                    name: "openrouter".to_string(),
+                    base_url: "https://openrouter.ai/api/v1".to_string(),
+                    model: env_or("OPENROUTER_EMBEDDING_MODEL", "openai/text-embedding-3-small"),
+                    api_key,
+                    priority: 3,
+                    search_priority: None,
+                });
+            }
         }
 
         // Ollama embeddings - local/self-hosted (priority 10 for index, 1 for search)
