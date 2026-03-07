@@ -78,6 +78,9 @@ pub struct EmbeddingProvider {
 pub struct AuthConfig {
     pub providers: HashMap<String, AuthProvider>,
     pub bootstrap_token: Option<String>,
+    /// Pre-configured admin API key injected at boot. When set, the server
+    /// ensures an admin user and matching token exist on startup.
+    pub admin_api_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,6 +208,7 @@ impl Config {
             auth: AuthConfig {
                 providers: Self::parse_auth_providers(),
                 bootstrap_token: env::var("ADMIN_BOOTSTRAP_TOKEN").ok(),
+                admin_api_key: env::var("ADMIN_API_KEY").ok(),
             },
             llm: LlmConfig {
                 providers: Self::parse_llm_providers(),

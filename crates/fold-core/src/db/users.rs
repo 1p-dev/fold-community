@@ -593,6 +593,101 @@ pub async fn verify_api_token(pool: &DbPool, token_hash: &str) -> Result<Option<
     Ok(Some((token, user)))
 }
 
+/// Ensure an admin user and API token exist for the given pre-configured key.
+///
+/// Called at startup when `ADMIN_API_KEY` is set. Idempotent: if a token with
+/// the same hash already exists, this is a no-op.
+///
+/// The key must use the standard `fold_{prefix}_{secret}` format.
+pub async fn ensure_admin_api_key(pool: &DbPool, api_key: &str) -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    // Validate format
+    if !api_key.starts_with("fold_") {
+        return Err(Error::InvalidInput(
+            "ADMIN_API_KEY must start with 'fold_'".into(),
+        ));
+    }
+    let key_body = &api_key[5..];
+    if key_body.len() < 10 {
+        // 8-char prefix + separator + at least 1 char secret
+        return Err(Error::InvalidInput(
+            "ADMIN_API_KEY too short: expected fold_{8-char-prefix}_{secret}".into(),
+        ));
+    }
+    let prefix = &key_body[..8];
+
+    // Hash the key
+    let mut hasher = Sha256::new();
+    hasher.update(api_key.as_bytes());
+    let token_hash = hex::encode(hasher.finalize());
+
+    // Check if a token with this hash already exists
+    if get_api_token_by_hash(pool, &token_hash).await?.is_some() {
+        tracing::info!("Admin API key already provisioned");
+        return Ok(());
+    }
+
+    // Find or create the injected admin user
+    let user_id = match sqlx::query_as::<_, User>(
+        "SELECT * FROM users WHERE provider = 'injected' AND subject = 'admin_api_key'",
+    )
+    .fetch_optional(pool)
+    .await?
+    {
+        Some(user) => user.id,
+        None => {
+            let id = uuid::Uuid::new_v4().to_string();
+            sqlx::query(
+                r#"
+                INSERT INTO users (id, provider, subject, email, display_name, role, created_at)
+                VALUES (?, 'injected', 'admin_api_key', 'admin@fold.local', 'Admin (API Key)', 'admin', datetime('now'))
+                "#,
+            )
+            .bind(&id)
+            .execute(pool)
+            .await?;
+
+            // Ensure admin group exists and add user
+            sqlx::query(
+                r#"
+                INSERT OR IGNORE INTO groups (id, name, description, is_system, created_at, updated_at)
+                VALUES ('group_admin', 'Admins', 'System administrators with global access', 1, datetime('now'), datetime('now'))
+                "#,
+            )
+            .execute(pool)
+            .await?;
+
+            sqlx::query(
+                "INSERT OR IGNORE INTO group_members (group_id, user_id, created_at) VALUES ('group_admin', ?, datetime('now'))",
+            )
+            .bind(&id)
+            .execute(pool)
+            .await?;
+
+            id
+        }
+    };
+
+    // Create the token
+    let token_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        r#"
+        INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, project_ids, created_at)
+        VALUES (?, ?, 'Injected Admin Key', ?, ?, '[]', datetime('now'))
+        "#,
+    )
+    .bind(&token_id)
+    .bind(&user_id)
+    .bind(&token_hash)
+    .bind(prefix)
+    .execute(pool)
+    .await?;
+
+    tracing::info!("Admin API key provisioned (prefix: {}...)", prefix);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

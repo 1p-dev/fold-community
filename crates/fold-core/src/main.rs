@@ -51,6 +51,11 @@ async fn main() -> Result<()> {
     let state = AppState::new_with_events(events).await?;
     tracing::info!("Application state initialized");
 
+    // Provision injected admin API key if configured
+    if let Some(ref admin_key) = config.auth.admin_api_key {
+        db::ensure_admin_api_key(&state.db, admin_key).await?;
+    }
+
     // Initialize startup time for uptime tracking
     api::status::init_startup_time();
 
