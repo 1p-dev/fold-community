@@ -310,6 +310,73 @@ Include: what you tried, what happened, relevant logs, and your environment (OS,
 
 ---
 
+## Memory
+
+<!-- engram_installed_from: aabd709 -->
+
+This repo uses Engram with **project memory**.
+
+### Session start
+1. Load `internal-notes` -- scan Protocol and Conscious tier
+2. Search Fold for current task context (project slugs are in memory.md)
+
+### On every response
+Follow the "Before every response" checklist in `internal-notes`. Always search Fold before grepping source files.
+
+### After context compaction
+Re-read this file and `internal-notes` immediately before continuing work.
+
+### User triggers
+
+When the user says any of the following, act immediately:
+
+- **"remember this"** or **"remember everything"**: write a compressed summary of the conversation so far to `internal-notes/session-YYYY-MM-DD.md`, then spawn Engram with "Process internal-notes/session-YYYY-MM-DD.md". Include the key exchanges, decisions, and context.
+- **"remember [specific fact]"**: spawn Engram directly with "Remember: [the fact]". No file needed.
+- **"remember what just happened"**: write a summary of the most recent topic to `internal-notes/recent-YYYY-MM-DD.md`, then spawn Engram with "Process internal-notes/recent-YYYY-MM-DD.md".
+
+These are not suggestions. When the user says "remember", you act.
+
+### Remembering (automatic)
+
+You can also spawn Engram on your own when you learn something worth keeping:
+
+- Quick fact: Spawn Engram with "Remember: [what you learned]"
+- Large content: write to `internal-notes/`, then spawn Engram with "Process internal-notes/filename.md"
+- With context: Spawn Engram with "User said to remember this. Process internal-notes/file.md"
+
+### Before committing
+
+Before any significant or final commit-and-push, run a "remember" pass first. Write a session summary to `internal-notes/`, spawn Engram, and **wait for Engram to report back** before committing. This ensures decisions, context, and rationale from the session are captured in memory before the code ships. Do not skip this for large changes.
+
+### Prompting the user
+
+Occasionally remind the user to remember things, especially:
+
+- After a long stretch of work with many decisions or findings
+- When the conversation has covered important context that is not yet in memory
+- When the user shares transcripts, meeting notes, or planning documents
+- Before the session ends naturally
+
+A gentle prompt is enough: "There is a fair amount of context from this session -- want me to remember it?" Do not nag, but do not let significant work go unrecorded either.
+
+### Hit tracking
+
+When you reference a memory (read the linked file or use it in conversation), tell Engram: "Bump srv/engram/path/to/file.md"
+
+### Spawning
+
+To spawn Engram: read `.claude/agents/engram.md`, then use the Task tool with `subagent_type: "general-purpose"`. The prompt must start with the full contents of the agent file, followed by `---`, followed by your command. This ensures Engram runs with its own instructions, not as a generic agent.
+
+### Updating
+
+When the user asks to update Engram, read [UPDATE.md](https://github.com/1p-dev/fold-community/blob/main/UPDATE.md) for recent changes, then read `.claude/agents/engram.md` and follow its Updating section.
+
+### Sleep
+
+Run periodically (nightly or on session end): Spawn Engram with "Sleep"
+
+---
+
 ## Further Reading
 
 - [Deployment skill](./skills/deploying-fold/SKILL.md) -- detailed deployment with Traefik, TLS, and production hardening
