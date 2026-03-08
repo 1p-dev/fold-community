@@ -166,6 +166,12 @@ pub struct IndexingConfig {
     /// one indexing job at a time, but this controls how many projects
     /// can index simultaneously. (default: 3)
     pub max_concurrent_indexing: usize,
+    /// Whether to enable the OS-level file watcher for local projects.
+    /// Disable this when running in Docker with network/shared filesystems
+    /// (SMB, NFS, CIFS) where inotify events are not propagated.
+    /// Use POST /projects/:id/notify-changes to push changes externally
+    /// instead. (default: true, env: FILE_WATCHER_ENABLED)
+    pub file_watcher_enabled: bool,
 }
 
 impl Config {
@@ -233,6 +239,9 @@ impl Config {
                 max_concurrent_indexing: env_or("JOB_MAX_CONCURRENT_INDEXING", "3")
                     .parse()
                     .unwrap_or(3),
+                file_watcher_enabled: env_or("FILE_WATCHER_ENABLED", "true")
+                    .parse()
+                    .unwrap_or(true),
             },
         }
     }

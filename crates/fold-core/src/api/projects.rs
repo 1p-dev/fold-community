@@ -77,6 +77,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/:id/reindex", post(reindex_project))
         .route("/:id/sync", post(sync_project))
         .route("/:id/sync-commits", post(sync_commits))
+        .route("/:id/notify-changes", post(notify_changes))
         .route(
             "/:id/webhook",
             get(get_webhook_status)
@@ -2821,6 +2822,132 @@ async fn sync_project(
             project.provider
         ))),
     }
+}
+
+/// Request body for the notify-changes endpoint.
+#[derive(Debug, Deserialize)]
+struct NotifyChangesRequest {
+    /// Files that were created or modified (relative paths from project root).
+    #[serde(default)]
+    changed: Vec<String>,
+    /// Files that were deleted (relative paths from project root).
+    #[serde(default)]
+    removed: Vec<String>,
+}
+
+/// Response for the notify-changes endpoint.
+#[derive(Debug, Serialize)]
+struct NotifyChangesResponse {
+    job_id: Option<Uuid>,
+    message: String,
+}
+
+/// Notify Fold of file changes in a local project.
+///
+/// POST /projects/:id/notify-changes
+///
+/// Designed for environments where the OS-level file watcher cannot detect
+/// changes (e.g. Docker with network/shared filesystems). An external system
+/// (cron job, CI hook, inotifywait wrapper, etc.) can call this endpoint to
+/// push granular file change notifications.
+///
+/// If both `changed` and `removed` are empty, a full scan is queued instead.
+///
+/// Request body:
+/// ```json
+/// {
+///   "changed": ["src/main.rs", "Cargo.toml"],
+///   "removed": ["old_file.rs"]
+/// }
+/// ```
+#[axum::debug_handler]
+async fn notify_changes(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<NotifyChangesRequest>,
+) -> Result<Json<NotifyChangesResponse>> {
+    let project = crate::db::get_project(&state.db, &id).await?;
+
+    if !project.is_local() {
+        return Err(Error::Validation(
+            "notify-changes is only for local projects".into(),
+        ));
+    }
+
+    let job_id = crate::models::new_id();
+
+    // If no specific files provided, queue a full scan (IndexRepo without file list)
+    let payload = if body.changed.is_empty() && body.removed.is_empty() {
+        None
+    } else {
+        Some(serde_json::json!({
+            "files": body.changed,
+            "removed": body.removed,
+        }))
+    };
+
+    let total_items = body.changed.len() + body.removed.len();
+
+    let mut create_job =
+        crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::IndexRepo)
+            .with_project(&project.id);
+
+    if let Some(payload) = payload {
+        create_job = create_job.with_payload(payload);
+        create_job = create_job.with_total_items(total_items as i32);
+    }
+
+    let result =
+        crate::db::create_project_job_deduplicated(&state.db, create_job).await?;
+
+    let job = result.job();
+    let message = if result.is_created() {
+        let desc = if total_items > 0 {
+            format!(
+                "{} changed, {} removed",
+                body.changed.len(),
+                body.removed.len()
+            )
+        } else {
+            "full scan".to_string()
+        };
+        info!(
+            project_id = %project.id,
+            project_slug = %project.slug,
+            job_id = %job.id,
+            files = total_items,
+            "Queued index job from notify-changes ({desc})"
+        );
+        format!("Index job queued for {} ({desc})", project.slug)
+    } else {
+        info!(
+            project_id = %project.id,
+            project_slug = %project.slug,
+            existing_job_id = %job.id,
+            "Index already queued, skipping notify-changes"
+        );
+        format!(
+            "Index already in progress for {} (job {})",
+            project.slug, job.id
+        )
+    };
+
+    // Emit SSE event for real-time UI feedback (same as file watcher)
+    if !body.changed.is_empty() || !body.removed.is_empty() {
+        let created_files: Vec<String> = Vec::new();
+        state.events.file_changed(
+            &project.id,
+            &project.name,
+            created_files,
+            body.changed,
+            body.removed,
+        );
+    }
+
+    Ok(Json(NotifyChangesResponse {
+        job_id: Some(Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4())),
+        message,
+    }))
 }
 
 /// Query parameters for sync-commits.
