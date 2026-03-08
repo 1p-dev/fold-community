@@ -857,48 +857,27 @@ async fn get_database_status(state: &AppState) -> Result<DatabaseStatus> {
 }
 
 /// Get Qdrant status.
+///
+/// Performs a single connectivity check rather than iterating every project's
+/// collection, which was causing the /status endpoint to block for seconds
+/// when many projects existed (one sequential Qdrant round-trip per project).
 async fn get_qdrant_status(state: &AppState) -> Result<QdrantStatus> {
-    // Get list of projects to count collections and total points
-    let projects = crate::db::list_projects(&state.db)
-        .await
-        .unwrap_or_default();
-
-    let mut collections = 0u32;
-    let mut total_points = 0u64;
-    let mut connected = false;
-
-    // Try to get info for each project's collection
-    for project in &projects {
-        match state.qdrant.collection_info(&project.slug).await {
-            Ok(info) => {
-                connected = true;
-                collections += 1;
-                total_points += info.points_count;
-            }
-            Err(e) => {
-                let err_str = e.to_string();
-                // "Not found" just means collection doesn't exist yet
-                if err_str.contains("Not found") || err_str.contains("doesn't exist") {
-                    connected = true; // Qdrant is up, just no collection
-                }
-            }
+    // Single connectivity check — use a dummy collection name.
+    // Any response (including "not found") proves Qdrant is reachable.
+    let connected = match state.qdrant.collection_info("_health_check").await {
+        Ok(_) => true,
+        Err(e) => {
+            let err_str = e.to_string();
+            err_str.contains("Not found") || err_str.contains("doesn't exist")
         }
-    }
+    };
 
-    // If no projects exist, try a health check on a dummy collection
-    if projects.is_empty() {
-        connected = state
-            .qdrant
-            .collection_info("_health_check")
-            .await
-            .map(|_| true)
-            .unwrap_or_else(|e| e.to_string().contains("Not found"));
-    }
-
+    // Skip per-collection stats — they are expensive and not critical for the
+    // status bar. The project detail page can show per-project point counts.
     Ok(QdrantStatus {
         connected,
-        collections,
-        total_points,
+        collections: 0,
+        total_points: 0,
     })
 }
 

@@ -252,9 +252,12 @@ pub struct CreateProviderOAuthState {
 /// Create a new LLM provider.
 pub async fn create_llm_provider(
     pool: &DbPool,
-    input: CreateLlmProvider,
+    mut input: CreateLlmProvider,
 ) -> Result<LlmProviderRow> {
     let id = crate::models::new_id();
+    if input.api_key.as_ref().is_some_and(|k| k.trim().is_empty()) {
+        input.api_key = None;
+    }
     let config_json = serde_json::to_string(&input.config)?;
 
     sqlx::query_as::<_, LlmProviderRow>(
@@ -327,8 +330,12 @@ pub async fn list_enabled_llm_providers(pool: &DbPool) -> Result<Vec<LlmProvider
 pub async fn update_llm_provider(
     pool: &DbPool,
     id: &str,
-    input: UpdateLlmProvider,
+    mut input: UpdateLlmProvider,
 ) -> Result<LlmProviderRow> {
+    if input.api_key.as_ref().is_some_and(|k| k.trim().is_empty()) {
+        input.api_key = None;
+    }
+
     let mut updates = Vec::new();
     let mut bindings: Vec<String> = Vec::new();
 
@@ -415,9 +422,12 @@ pub async fn delete_llm_provider(pool: &DbPool, id: &str) -> Result<()> {
 /// Upsert an LLM provider (insert or update by name).
 pub async fn upsert_llm_provider(
     pool: &DbPool,
-    input: CreateLlmProvider,
+    mut input: CreateLlmProvider,
 ) -> Result<LlmProviderRow> {
     let id = crate::models::new_id();
+    if input.api_key.as_ref().is_some_and(|k| k.trim().is_empty()) {
+        input.api_key = None;
+    }
     let config_json = serde_json::to_string(&input.config)?;
 
     sqlx::query_as::<_, LlmProviderRow>(
@@ -453,9 +463,13 @@ pub async fn upsert_llm_provider(
 /// Create a new embedding provider.
 pub async fn create_embedding_provider(
     pool: &DbPool,
-    input: CreateEmbeddingProvider,
+    mut input: CreateEmbeddingProvider,
 ) -> Result<EmbeddingProviderRow> {
     let id = crate::models::new_id();
+    // Normalise empty API keys to None so they are stored as NULL
+    if input.api_key.as_ref().is_some_and(|k| k.trim().is_empty()) {
+        input.api_key = None;
+    }
     // Merge search_priority into config if set
     let mut config = input.config.clone();
     if let Some(sp) = input.search_priority {
@@ -541,8 +555,13 @@ pub async fn list_enabled_embedding_providers(pool: &DbPool) -> Result<Vec<Embed
 pub async fn update_embedding_provider(
     pool: &DbPool,
     id: &str,
-    input: UpdateEmbeddingProvider,
+    mut input: UpdateEmbeddingProvider,
 ) -> Result<EmbeddingProviderRow> {
+    // Normalise empty API keys to None so we don't overwrite existing keys
+    if input.api_key.as_ref().is_some_and(|k| k.trim().is_empty()) {
+        input.api_key = None;
+    }
+
     let mut updates = Vec::new();
     let mut bindings: Vec<String> = Vec::new();
 
@@ -659,9 +678,13 @@ pub async fn delete_embedding_provider(pool: &DbPool, id: &str) -> Result<()> {
 /// Upsert an embedding provider (insert or update by name).
 pub async fn upsert_embedding_provider(
     pool: &DbPool,
-    input: CreateEmbeddingProvider,
+    mut input: CreateEmbeddingProvider,
 ) -> Result<EmbeddingProviderRow> {
     let id = crate::models::new_id();
+    // Normalise empty API keys to None so COALESCE preserves existing keys
+    if input.api_key.as_ref().is_some_and(|k| k.trim().is_empty()) {
+        input.api_key = None;
+    }
     // Merge search_priority into config if set
     let mut config = input.config.clone();
     if let Some(sp) = input.search_priority {
