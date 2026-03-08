@@ -224,6 +224,14 @@ impl ChunkerService {
             }
         }
 
+        // If tree-sitter found no interesting nodes but the file has real
+        // content (e.g. data-only files with const arrays, re-export barrels),
+        // fall back to line-based chunking so the file is still indexed.
+        if final_chunks.is_empty() && content.lines().count() >= self.config.min_chunk_lines {
+            debug!(language = %language, "No AST nodes found, falling back to line-based");
+            return self.chunk_lines(content);
+        }
+
         debug!(language = %language, chunks = final_chunks.len(), "AST chunking complete");
         final_chunks
     }
