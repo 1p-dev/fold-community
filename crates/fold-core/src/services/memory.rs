@@ -140,6 +140,12 @@ impl MemoryService {
             return Ok(ContentAnalysis::default());
         }
 
+        let trimmed = content.trim();
+        if trimmed.is_empty() || trimmed == "(no indexable content)" {
+            debug!("Skipping LLM analysis for empty/placeholder content");
+            return Ok(ContentAnalysis::default());
+        }
+
         let prompt = format!(
             r#"Analyse this content and extract semantic metadata for a knowledge base.
 
