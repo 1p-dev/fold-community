@@ -65,6 +65,8 @@ CREATE TABLE IF NOT EXISTS projects (
 );
 
 CREATE INDEX IF NOT EXISTS idx_projects_provider ON projects(provider);
+CREATE INDEX IF NOT EXISTS idx_projects_name ON projects(name);
+CREATE INDEX IF NOT EXISTS idx_projects_group ON projects(project_group);
 
 -- ============================================================================
 -- Memories (simplified - content stored in fold/)

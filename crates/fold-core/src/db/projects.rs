@@ -580,47 +580,149 @@ pub async fn count_projects(pool: &DbPool) -> Result<i64> {
     Ok(count)
 }
 
-/// List projects with optional group filter and pagination.
+/// List projects with optional name/group filter and pagination (admin path).
 pub async fn list_projects_filtered(
     pool: &DbPool,
+    name: Option<&str>,
     group: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Project>> {
-    match group {
-        Some(g) => {
-            sqlx::query_as::<_, Project>(
-                r#"
-                SELECT * FROM projects
-                WHERE project_group = ?
-                ORDER BY name ASC
-                LIMIT ? OFFSET ?
-                "#,
-            )
-            .bind(g)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(pool)
-            .await
-            .map_err(Error::Database)
-        }
-        None => list_projects_paginated(pool, limit, offset).await,
+    // Build dynamic query based on which filters are present
+    let mut sql = String::from("SELECT * FROM projects WHERE 1=1");
+    if name.is_some() {
+        sql.push_str(" AND name LIKE '%' || ? || '%'");
     }
+    if group.is_some() {
+        sql.push_str(" AND project_group = ?");
+    }
+    sql.push_str(" ORDER BY name ASC LIMIT ? OFFSET ?");
+
+    let mut query = sqlx::query_as::<_, Project>(&sql);
+    if let Some(n) = name {
+        query = query.bind(n);
+    }
+    if let Some(g) = group {
+        query = query.bind(g);
+    }
+    query = query.bind(limit).bind(offset);
+
+    query.fetch_all(pool).await.map_err(Error::Database)
 }
 
-/// Count projects with optional group filter.
-pub async fn count_projects_filtered(pool: &DbPool, group: Option<&str>) -> Result<i64> {
-    match group {
-        Some(g) => {
-            let (count,): (i64,) =
-                sqlx::query_as("SELECT COUNT(*) FROM projects WHERE project_group = ?")
-                    .bind(g)
-                    .fetch_one(pool)
-                    .await?;
-            Ok(count)
-        }
-        None => count_projects(pool).await,
+/// Count projects with optional name/group filter (admin path).
+pub async fn count_projects_filtered(
+    pool: &DbPool,
+    name: Option<&str>,
+    group: Option<&str>,
+) -> Result<i64> {
+    let mut sql = String::from("SELECT COUNT(*) FROM projects WHERE 1=1");
+    if name.is_some() {
+        sql.push_str(" AND name LIKE '%' || ? || '%'");
     }
+    if group.is_some() {
+        sql.push_str(" AND project_group = ?");
+    }
+
+    let mut query = sqlx::query_as::<_, (i64,)>(&sql);
+    if let Some(n) = name {
+        query = query.bind(n);
+    }
+    if let Some(g) = group {
+        query = query.bind(g);
+    }
+
+    let (count,) = query.fetch_one(pool).await?;
+    Ok(count)
+}
+
+/// List projects accessible to a non-admin user, with optional name/group filter and pagination.
+///
+/// Combines the permission check and project fetch into a single query using
+/// the same UNION pattern as `PermissionService::get_accessible_projects`.
+pub async fn list_accessible_projects(
+    pool: &DbPool,
+    user_id: &str,
+    name: Option<&str>,
+    group: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<Project>> {
+    let mut sql = String::from(
+        r#"
+        SELECT DISTINCT p.* FROM projects p
+        INNER JOIN (
+            SELECT project_id FROM project_members WHERE user_id = ?
+            UNION
+            SELECT pgm.project_id
+            FROM project_group_members pgm
+            INNER JOIN group_members gm ON pgm.group_id = gm.group_id
+            WHERE gm.user_id = ?
+        ) access ON p.id = access.project_id
+        WHERE 1=1
+        "#,
+    );
+    if name.is_some() {
+        sql.push_str(" AND p.name LIKE '%' || ? || '%'");
+    }
+    if group.is_some() {
+        sql.push_str(" AND p.project_group = ?");
+    }
+    sql.push_str(" ORDER BY p.name ASC LIMIT ? OFFSET ?");
+
+    let mut query = sqlx::query_as::<_, Project>(&sql);
+    // Bind user_id twice (once for each branch of the UNION)
+    query = query.bind(user_id).bind(user_id);
+    if let Some(n) = name {
+        query = query.bind(n);
+    }
+    if let Some(g) = group {
+        query = query.bind(g);
+    }
+    query = query.bind(limit).bind(offset);
+
+    query.fetch_all(pool).await.map_err(Error::Database)
+}
+
+/// Count projects accessible to a non-admin user, with optional name/group filter.
+pub async fn count_accessible_projects(
+    pool: &DbPool,
+    user_id: &str,
+    name: Option<&str>,
+    group: Option<&str>,
+) -> Result<i64> {
+    let mut sql = String::from(
+        r#"
+        SELECT COUNT(DISTINCT p.id) FROM projects p
+        INNER JOIN (
+            SELECT project_id FROM project_members WHERE user_id = ?
+            UNION
+            SELECT pgm.project_id
+            FROM project_group_members pgm
+            INNER JOIN group_members gm ON pgm.group_id = gm.group_id
+            WHERE gm.user_id = ?
+        ) access ON p.id = access.project_id
+        WHERE 1=1
+        "#,
+    );
+    if name.is_some() {
+        sql.push_str(" AND p.name LIKE '%' || ? || '%'");
+    }
+    if group.is_some() {
+        sql.push_str(" AND p.project_group = ?");
+    }
+
+    let mut query = sqlx::query_as::<_, (i64,)>(&sql);
+    query = query.bind(user_id).bind(user_id);
+    if let Some(n) = name {
+        query = query.bind(n);
+    }
+    if let Some(g) = group {
+        query = query.bind(g);
+    }
+
+    let (count,) = query.fetch_one(pool).await?;
+    Ok(count)
 }
 
 /// Get distinct project group names.

@@ -152,6 +152,8 @@ async fn run_migrations(pool: &DbPool) {
         // Add project_group column for grouping projects
         "ALTER TABLE projects ADD COLUMN project_group TEXT",
         "CREATE INDEX IF NOT EXISTS idx_projects_group ON projects(project_group)",
+        // Index on name for search/sort
+        "CREATE INDEX IF NOT EXISTS idx_projects_name ON projects(name)",
     ];
 
     for sql in &migrations {

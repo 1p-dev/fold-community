@@ -101,7 +101,6 @@ pub fn routes(state: AppState) -> Router<AppState> {
 #[derive(Debug, Deserialize, Default)]
 pub struct ListProjectsQuery {
     /// Filter by name (partial match)
-    #[allow(dead_code)]
     pub name: Option<String>,
     /// Filter by project group
     pub group: Option<String>,
@@ -668,92 +667,35 @@ async fn list_projects(
     axum::extract::Extension(auth): axum::extract::Extension<crate::middleware::AuthUser>,
 ) -> Result<Json<ListProjectsResponse>> {
     let limit = query.limit.min(100);
+    let name = query.name.as_deref();
+    let group = query.group.as_deref();
 
-    // Admin users see all projects
-    if auth.is_admin() {
-        // Fetch all projects from database (with optional group filter)
-        let projects =
-            crate::db::list_projects_filtered(&state.db, query.group.as_deref(), limit as i64, query.offset as i64)
-                .await?;
+    // Fetch projects and count -- admin sees all, non-admin uses permission-aware query
+    let (projects, total) = if auth.is_admin() {
+        let projects = crate::db::list_projects_filtered(
+            &state.db, name, group, limit as i64, query.offset as i64,
+        ).await?;
+        let total = crate::db::count_projects_filtered(
+            &state.db, name, group,
+        ).await.unwrap_or(0) as u32;
+        (projects, total)
+    } else {
+        let projects = crate::db::list_accessible_projects(
+            &state.db, &auth.user_id, name, group, limit as i64, query.offset as i64,
+        ).await?;
+        let total = crate::db::count_accessible_projects(
+            &state.db, &auth.user_id, name, group,
+        ).await.unwrap_or(0) as u32;
+        (projects, total)
+    };
 
-        // Get total count
-        let total = crate::db::count_projects_filtered(&state.db, query.group.as_deref()).await.unwrap_or(0) as u32;
+    // Batch-fetch memory counts for this page of projects
+    let project_ids: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
+    let memory_counts = crate::db::count_memories_batch(&state.db, &project_ids)
+        .await
+        .unwrap_or_default();
 
-        let project_responses: Vec<ProjectResponse> = projects
-            .into_iter()
-            .map(|p| {
-                let ignored_authors = p
-                    .ignored_commit_authors
-                    .as_ref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or_default();
-                let webhook_registered = if p.is_remote() {
-                    Some(p.webhook_id.is_some())
-                } else {
-                    None
-                };
-                let include = p.index_patterns_vec();
-                let exclude = p.ignore_patterns_vec();
-                ProjectResponse {
-                    id: p.id.parse().unwrap_or_default(),
-                    slug: p.slug,
-                    name: p.name,
-                    description: p.description,
-                    provider: p.provider,
-                    root_path: p.root_path,
-                    remote_owner: p.remote_owner,
-                    remote_repo: p.remote_repo,
-                    remote_branch: p.remote_branch,
-                    memory_count: 0,
-                    project_group: p.project_group.clone(),
-                    ignored_commit_authors: ignored_authors,
-                    webhook_registered,
-                    include,
-                    exclude,
-                    created_at: p.created_at.parse().unwrap_or_else(|_| Utc::now()),
-                    updated_at: p.updated_at.parse().unwrap_or_else(|_| Utc::now()),
-                }
-            })
-            .collect();
-
-        return Ok(Json(ListProjectsResponse {
-            projects: project_responses,
-            total,
-            offset: query.offset,
-            limit,
-        }));
-    }
-
-    // Non-admin users: get projects they have access to
-    let perm_service = crate::services::PermissionService::new(state.db.clone());
-    let accessible_projects = perm_service
-        .get_accessible_projects(&auth.user_id, &auth.role)
-        .await?;
-
-    // Fetch all projects and filter to accessible ones
-    let all_projects = crate::db::list_projects_paginated(
-        &state.db, 10000, // Large number to get all
-        0,
-    )
-    .await?;
-
-    let accessible_project_ids: std::collections::HashSet<String> =
-        accessible_projects.into_iter().collect();
-
-    let filtered_projects: Vec<_> = all_projects
-        .into_iter()
-        .filter(|p| accessible_project_ids.contains(&p.id))
-        .collect();
-
-    // Apply pagination to filtered results
-    let total = filtered_projects.len() as u32;
-    let paginated = filtered_projects
-        .into_iter()
-        .skip(query.offset as usize)
-        .take(limit as usize)
-        .collect::<Vec<_>>();
-
-    let project_responses: Vec<ProjectResponse> = paginated
+    let project_responses: Vec<ProjectResponse> = projects
         .into_iter()
         .map(|p| {
             let ignored_authors = p
@@ -768,6 +710,7 @@ async fn list_projects(
             };
             let include = p.index_patterns_vec();
             let exclude = p.ignore_patterns_vec();
+            let mem_count = memory_counts.get(&p.id).copied().unwrap_or(0);
             ProjectResponse {
                 id: p.id.parse().unwrap_or_default(),
                 slug: p.slug,
@@ -778,14 +721,14 @@ async fn list_projects(
                 remote_owner: p.remote_owner,
                 remote_repo: p.remote_repo,
                 remote_branch: p.remote_branch,
-                memory_count: 0,
+                memory_count: mem_count,
+                project_group: p.project_group.clone(),
                 ignored_commit_authors: ignored_authors,
                 webhook_registered,
                 include,
                 exclude,
                 created_at: p.created_at.parse().unwrap_or_else(|_| Utc::now()),
                 updated_at: p.updated_at.parse().unwrap_or_else(|_| Utc::now()),
-                project_group: p.project_group.clone(),
             }
         })
         .collect();

@@ -787,6 +787,32 @@ pub async fn count_project_memories(pool: &DbPool, project_id: &str) -> Result<i
     Ok(count)
 }
 
+/// Count memories for multiple projects in a single query.
+/// Returns a map of project_id -> count.
+pub async fn count_memories_batch(
+    pool: &DbPool,
+    project_ids: &[String],
+) -> Result<std::collections::HashMap<String, u32>> {
+    if project_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+
+    // Build IN clause with positional params
+    let placeholders: Vec<&str> = project_ids.iter().map(|_| "?").collect();
+    let sql = format!(
+        "SELECT project_id, COUNT(*) as cnt FROM memories WHERE project_id IN ({}) GROUP BY project_id",
+        placeholders.join(", ")
+    );
+
+    let mut query = sqlx::query_as::<_, (String, i64)>(&sql);
+    for id in project_ids {
+        query = query.bind(id);
+    }
+
+    let rows = query.fetch_all(pool).await?;
+    Ok(rows.into_iter().map(|(id, cnt)| (id, cnt as u32)).collect())
+}
+
 /// Count memories by type for a project.
 pub async fn count_project_memories_by_type(
     pool: &DbPool,
