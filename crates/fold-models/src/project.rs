@@ -197,17 +197,50 @@ fn default_ignore_patterns() -> Vec<String> {
 /// These prevent indexing of large generated/dependency directories.
 pub fn safety_ignore_patterns() -> Vec<String> {
     vec![
-        // Directories
+        // Hidden directories (dot-prefixed)
+        "**/.*/**",
+        // Package managers / dependencies
         "**/node_modules/**",
-        "**/.git/**",
+        "**/bower_components/**",
+        "**/jspm_packages/**",
+        "**/.pnpm-store/**",
+        "**/vendor/**",
+        // Build output
         "**/dist/**",
         "**/build/**",
-        "**/__pycache__/**",
+        "**/out/**",
+        "**/output/**",
+        "**/target/**",
         "**/bin/**",
         "**/obj/**",
-        "**/target/**",
-        "**/vendor/**",
-        ".fold/**",
+        "**/Debug/**",
+        "**/Release/**",
+        "**/x64/**",
+        "**/x86/**",
+        // Python
+        "**/__pycache__/**",
+        "**/*.egg-info/**",
+        "**/venv/**",
+        "**/env/**",
+        "**/.venv/**",
+        // Java / JVM
+        "**/.gradle/**",
+        "**/.m2/**",
+        "**/.mvn/**",
+        // .NET / NuGet
+        "**/packages/**",
+        // Coverage and test output
+        "**/coverage/**",
+        "**/htmlcov/**",
+        "**/.nyc_output/**",
+        "**/test-results/**",
+        // Terraform / IaC
+        "**/.terraform/**",
+        // Temp / cache
+        "**/tmp/**",
+        "**/temp/**",
+        "**/cache/**",
+        "**/.cache/**",
         // Generated/minified code
         "**/*.min.js",
         "**/*.min.css",
