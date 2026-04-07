@@ -54,10 +54,8 @@ pub struct SearchRequest {
     #[allow(dead_code)]
     pub file_pattern: Option<String>,
 
-    /// Filter by date range
-    #[allow(dead_code)]
+    /// Filter by date range (inclusive)
     pub after: Option<DateTime<Utc>>,
-    #[allow(dead_code)]
     pub before: Option<DateTime<Utc>>,
 
     /// Maximum results
@@ -257,6 +255,18 @@ async fn search(
             // Apply score filter
             if result.score < request.min_score {
                 return None;
+            }
+
+            // Apply date range filter
+            if let Some(after) = &request.after {
+                if memory.created_at < *after {
+                    return None;
+                }
+            }
+            if let Some(before) = &request.before {
+                if memory.created_at > *before {
+                    return None;
+                }
             }
 
             let source = memory.source.as_deref().and_then(MemorySource::from_str);
