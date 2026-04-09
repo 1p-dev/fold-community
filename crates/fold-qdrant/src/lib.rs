@@ -14,7 +14,8 @@ use qdrant_client::qdrant::{
 };
 use qdrant_client::Qdrant;
 use serde_json::Value;
-use tracing::{debug, info};
+use std::time::Duration;
+use tracing::{debug, info, warn};
 
 /// Error types for the Qdrant service.
 #[derive(Debug, thiserror::Error)]
@@ -71,26 +72,66 @@ pub struct VectorSearchResult {
 }
 
 impl QdrantService {
+    /// Maximum number of connection retry attempts on startup.
+    const MAX_CONNECT_RETRIES: u32 = 10;
+    /// Initial backoff delay between retries (doubles each attempt).
+    const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+    /// Maximum backoff delay between retries.
+    const MAX_BACKOFF: Duration = Duration::from_secs(10);
+
     /// Create a new Qdrant service.
+    ///
+    /// Retries the connection with exponential backoff if Qdrant is not yet
+    /// ready (common in sidecar / docker-compose deployments where both
+    /// services start concurrently).
     pub async fn new(config: &QdrantConfig) -> Result<Self> {
         let client = Qdrant::from_url(&config.url)
             .build()
             .map_err(|e| Error::VectorStore(format!("Failed to connect to Qdrant: {}", e)))?;
 
-        // Test connection
-        client
-            .list_collections()
-            .await
-            .map_err(|e| Error::VectorStore(format!("Qdrant connection test failed: {}", e)))?;
+        // Test connection with retry + exponential backoff
+        let mut delay = Self::INITIAL_BACKOFF;
+        let mut last_err = String::new();
 
-        info!(url = %config.url, prefix = %config.collection_prefix, "Qdrant service connected");
+        for attempt in 1..=Self::MAX_CONNECT_RETRIES {
+            match client.list_collections().await {
+                Ok(_) => {
+                    if attempt > 1 {
+                        info!(url = %config.url, attempt, "Qdrant connection succeeded after retry");
+                    }
+                    // Connection successful — break out of retry loop
+                    info!(url = %config.url, prefix = %config.collection_prefix, "Qdrant service connected");
 
-        Ok(Self {
-            inner: Arc::new(QdrantServiceInner {
-                client,
-                prefix: config.collection_prefix.clone(),
-            }),
-        })
+                    return Ok(Self {
+                        inner: Arc::new(QdrantServiceInner {
+                            client,
+                            prefix: config.collection_prefix.clone(),
+                        }),
+                    });
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    if attempt < Self::MAX_CONNECT_RETRIES {
+                        warn!(
+                            url = %config.url,
+                            attempt,
+                            max_retries = Self::MAX_CONNECT_RETRIES,
+                            retry_in = ?delay,
+                            error = %last_err,
+                            "Qdrant not ready, retrying..."
+                        );
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Self::MAX_BACKOFF);
+                    }
+                }
+            }
+        }
+
+        Err(Error::VectorStore(format!(
+            "Qdrant connection test failed after {} attempts: {}",
+            Self::MAX_CONNECT_RETRIES,
+            last_err
+        )))
     }
 
     /// Get the collection name for a project
