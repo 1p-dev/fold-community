@@ -682,7 +682,20 @@ async fn bootstrap(
         .as_ref()
         .ok_or_else(|| Error::Forbidden)?;
 
-    if request.token != *expected_token {
+    // Constant-time comparison: prevents byte-by-byte timing oracle. The plain
+    // `!=` short-circuits on first mismatch and leaks the matched prefix length
+    // through response timing.
+    fn constant_time_eq(a: &str, b: &str) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut r = 0u8;
+        for (x, y) in a.bytes().zip(b.bytes()) {
+            r |= x ^ y;
+        }
+        r == 0
+    }
+    if !constant_time_eq(&request.token, expected_token) {
         return Err(Error::InvalidCredentials);
     }
 

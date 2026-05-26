@@ -213,6 +213,16 @@ async fn handle_github_webhook(
     // Get webhook secret from database
     let webhook_secret = get_github_webhook_secret(&state, repo_id).await?;
 
+    // A project with no configured webhook secret has not enabled webhook
+    // ingestion. Accepting unsigned payloads in that case lets any caller
+    // who knows (or guesses) a project id spoof commit events, trigger
+    // reindex jobs, and otherwise drive the project's pipelines.
+    if webhook_secret.is_empty() {
+        return Err(Error::Webhook(
+            "Webhooks not enabled for this project (no secret configured)".into(),
+        ));
+    }
+
     // Verify signature using the provider abstraction
     if let Some(signature) = headers.get("X-Hub-Signature-256") {
         let signature = signature
@@ -229,10 +239,7 @@ async fn handle_github_webhook(
             return Err(Error::Webhook("Signature verification failed".into()));
         }
     } else {
-        // Signature required if secret is configured
-        if !webhook_secret.is_empty() {
-            return Err(Error::Webhook("Missing signature header".into()));
-        }
+        return Err(Error::Webhook("Missing signature header".into()));
     }
 
     // Parse payload
@@ -292,20 +299,36 @@ async fn handle_gitlab_webhook(
     // Fetch repository webhook token from database
     let webhook_token = get_gitlab_webhook_token(&state, repo_id).await?;
 
-    // Verify token
+    // Reject when no webhook token is configured for the project -- the
+    // webhook endpoint is not active and accepting unsigned payloads here
+    // is a spoofing vector identical to the GitHub case above.
+    if webhook_token.is_empty() {
+        return Err(Error::Webhook(
+            "Webhooks not enabled for this project (no token configured)".into(),
+        ));
+    }
+
+    // Verify token (constant-time comparison to avoid leaking it byte-by-byte
+    // through response timing).
+    let ct_eq = |a: &str, b: &str| -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut r = 0u8;
+        for (x, y) in a.bytes().zip(b.bytes()) {
+            r |= x ^ y;
+        }
+        r == 0
+    };
     if let Some(token) = headers.get("X-Gitlab-Token") {
         let token = token
             .to_str()
             .map_err(|_| Error::Webhook("Invalid token header".into()))?;
-
-        if token != webhook_token {
+        if !ct_eq(token, &webhook_token) {
             return Err(Error::Webhook("Invalid webhook token".into()));
         }
     } else {
-        // Token required if configured
-        if !webhook_token.is_empty() {
-            return Err(Error::Webhook("Missing token header".into()));
-        }
+        return Err(Error::Webhook("Missing token header".into()));
     }
 
     // Parse payload
