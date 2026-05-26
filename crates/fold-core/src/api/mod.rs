@@ -83,27 +83,33 @@ fn protected_routes(state: AppState) -> Router<AppState> {
         // Project CRUD
         .merge(projects::routes(state.clone()))
         // Merge project members routes (use merge instead of nest for proper path param handling)
-        .merge(projects::members_routes())
+        .merge(projects::members_routes(state.clone()))
         // Merge project group members routes
-        .merge(projects::group_members_routes())
+        .merge(projects::group_members_routes(state.clone()))
         // Nested project resources
         .nest("/:project_id/memories", memories::routes(state.clone()))
         .nest("/:project_id/files", files::routes(state.clone()))
-        .nest("/:project_id/config", projects::config_routes())
+        .nest("/:project_id/config", projects::config_routes(state.clone()))
         // Search and context endpoints
         .merge(search::routes(state.clone()))
         // Apply token authentication to all protected routes
         .layer(axum::middleware::from_fn_with_state(state, require_token))
 }
 
-/// Admin routes that require authentication (token or session).
-/// These routes manage system-wide settings like LLM providers.
+/// Admin routes that require authentication (token or session) AND the global
+/// admin role. These routes manage system-wide settings like LLM and embedding
+/// providers, which contain API keys and govern outbound LLM traffic. Without
+/// the admin gate, any authenticated user could enumerate or replace provider
+/// configurations -- a serious credential-leak and traffic-hijack vector.
 pub fn admin_routes(state: AppState) -> Router<AppState> {
+    use crate::middleware::{require_admin, require_auth};
     Router::<AppState>::new()
         // Provider management (LLM and embedding providers)
         .merge(providers::routes())
-        // Use token auth for API access (same as other protected routes)
-        .layer(axum::middleware::from_fn_with_state(state, require_token))
+        // Inner: enforce admin role (reads AuthUser set by require_auth)
+        .layer(axum::middleware::from_fn(require_admin))
+        // Outer: unified session/token auth that injects AuthUser
+        .layer(axum::middleware::from_fn_with_state(state, require_auth))
 }
 
 /// Global memories routes (cross-project).
@@ -128,10 +134,16 @@ fn groups_routes(state: AppState) -> Router<AppState> {
 }
 
 /// Status routes (token auth required).
+///
+/// Uses `require_auth` (rather than `require_token`) so individual job
+/// handlers can see the caller's `AuthUser` and apply per-job project access
+/// checks. Token-only callers still work -- `require_auth` falls back to
+/// token authentication and injects the same `AuthUser`.
 fn status_routes(state: AppState) -> Router<AppState> {
+    use crate::middleware::require_auth;
     Router::<AppState>::new()
         .merge(status::protected_routes())
-        .layer(axum::middleware::from_fn_with_state(state, require_token))
+        .layer(axum::middleware::from_fn_with_state(state, require_auth))
 }
 
 /// SSE events routes (token auth required).

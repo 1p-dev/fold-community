@@ -59,7 +59,13 @@ impl PermissionService {
         user_id: &str,
         project_id: &str,
     ) -> Result<ProjectAccess> {
-        let access: Option<(String,)> = sqlx::query_as(
+        // The outer aggregate (MAX/COUNT) always returns a single row, and the
+        // CASE...ELSE NULL produces a NULL `highest_role` when there is no
+        // membership. The column type MUST therefore be Option<String>: with a
+        // bare String, sqlx-sqlite silently coerced NULL into an empty string,
+        // which fell into the `Some((_,))` arm below and granted Viewer access
+        // to every user on every project -- a critical cross-tenant read leak.
+        let access: Option<(Option<String>,)> = sqlx::query_as(
             r#"
             SELECT
                 CASE
@@ -90,8 +96,8 @@ impl PermissionService {
         .await?;
 
         let access = match access {
-            Some((role,)) if role == "member" => ProjectAccess::Member,
-            Some((_,)) => ProjectAccess::Viewer,
+            Some((Some(role),)) if role == "member" => ProjectAccess::Member,
+            Some((Some(_),)) => ProjectAccess::Viewer,
             _ => ProjectAccess::NoAccess,
         };
 

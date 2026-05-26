@@ -727,9 +727,22 @@ async fn handle_tools_call(
         );
     }
 
-    // For project-scoped tools that require write access, check membership
+    // For project-scoped tools that require write access, check membership.
+    // memory_search/list/context, codebase_search, and list_branches were
+    // previously absent from this list, letting any authenticated user query
+    // any project's memories or branches by supplying its slug/id as the
+    // `project` argument -- a cross-tenant read leak surfaced by the
+    // isolation test suite.
     let write_tools = ["memory_add", "memory_update", "memory_delete"];
-    let read_tools = ["project_stats", "file_read"];
+    let read_tools = [
+        "project_stats",
+        "file_read",
+        "memory_search",
+        "memory_list",
+        "memory_context",
+        "codebase_search",
+        "list_branches",
+    ];
 
     if write_tools.contains(&call_params.name.as_str())
         || read_tools.contains(&call_params.name.as_str())
@@ -798,7 +811,7 @@ async fn handle_tools_call(
     }
 
     let result = match call_params.name.as_str() {
-        "project_list" => execute_project_list(state).await,
+        "project_list" => execute_project_list(state, auth).await,
         "list_connections" => execute_list_connections(state, auth, call_params.arguments).await,
         "connect_account" => execute_connect_account(auth, call_params.arguments).await,
         "list_repos" => execute_list_repos(state, auth, call_params.arguments).await,
@@ -908,12 +921,30 @@ fn handle_resources_read(id: Option<Value>, _params: Value) -> JsonRpcResponse {
 // Tool Implementations
 // ============================================================================
 
-async fn execute_project_list(state: &AppState) -> Result<String> {
+async fn execute_project_list(
+    state: &AppState,
+    auth: &crate::middleware::AuthContext,
+) -> Result<String> {
+    // Admins see all projects; everyone else is filtered to the projects they
+    // have access to (direct membership or group membership). Without this
+    // filter, project_list enumerated every tenant's project to any caller.
+    let role = if auth.is_admin { "admin" } else { "member" };
+    let perm = crate::services::PermissionService::new(state.db.clone());
+    let accessible: std::collections::HashSet<String> = perm
+        .get_accessible_projects(&auth.user_id, role)
+        .await?
+        .into_iter()
+        .collect();
+
     let projects = db::list_projects(&state.db).await?;
+    let filtered: Vec<_> = projects
+        .into_iter()
+        .filter(|p| auth.is_admin || accessible.contains(&p.id))
+        .collect();
 
     Ok(serde_json::to_string_pretty(&serde_json::json!({
-        "count": projects.len(),
-        "projects": projects.iter().map(|p| serde_json::json!({
+        "count": filtered.len(),
+        "projects": filtered.iter().map(|p| serde_json::json!({
             "id": p.id,
             "slug": p.slug,
             "name": p.name,

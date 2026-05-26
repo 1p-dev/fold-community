@@ -745,13 +745,41 @@ async fn list_projects(
 ///
 /// GET /projects/groups
 ///
-/// Returns an array of distinct group names used across all projects.
+/// Returns an array of distinct project_group labels visible to the caller.
+///
+/// Admins see all labels. Non-admins see only labels attached to projects
+/// they have access to -- without this scoping, the endpoint enumerates the
+/// internal naming taxonomy of every tenant.
 #[axum::debug_handler]
 async fn list_project_groups(
     State(state): State<AppState>,
-    axum::extract::Extension(_auth): axum::extract::Extension<crate::middleware::AuthUser>,
+    axum::extract::Extension(auth): axum::extract::Extension<crate::middleware::AuthUser>,
 ) -> Result<Json<serde_json::Value>> {
-    let groups = crate::db::list_project_groups(&state.db).await?;
+    let groups: Vec<String> = if auth.is_admin() {
+        crate::db::list_project_groups(&state.db).await?
+    } else {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            r#"
+            SELECT DISTINCT p.project_group FROM projects p
+            WHERE p.project_group IS NOT NULL AND p.project_group != ''
+              AND (
+                p.id IN (SELECT project_id FROM project_members WHERE user_id = ?)
+                OR p.id IN (
+                    SELECT pgm.project_id FROM project_group_members pgm
+                    INNER JOIN group_members gm ON pgm.group_id = gm.group_id
+                    WHERE gm.user_id = ?
+                )
+              )
+            ORDER BY p.project_group ASC
+            "#,
+        )
+        .bind(&auth.user_id)
+        .bind(&auth.user_id)
+        .fetch_all(&state.db)
+        .await
+        .map_err(Error::Database)?;
+        rows.into_iter().map(|(g,)| g).collect()
+    };
     Ok(Json(serde_json::json!({ "groups": groups })))
 }
 
@@ -844,6 +872,38 @@ async fn create_project(
             format!("{}/{}/{}-{}", abs_base.display(), request.slug, owner, repo)
         }
     };
+
+    // Reject root_paths that point at the server's own state.
+    //
+    // Without this, a non-admin user could create a project whose root_path is
+    // the database directory, the cloned-repos directory, or any other path
+    // containing server-managed files, then exfiltrate them via the file-read
+    // endpoint. Admins are trusted to point projects wherever they want.
+    if !auth.is_admin() {
+        let config = crate::config();
+        let abs_root = normalize_path(std::path::PathBuf::from(&root_path));
+        let mut forbidden: Vec<std::path::PathBuf> = Vec::new();
+        let db_path = std::path::PathBuf::from(&config.database.path);
+        if let Some(parent) = db_path.parent() {
+            let p = if parent.as_os_str().is_empty() {
+                std::path::PathBuf::from(".")
+            } else {
+                parent.to_path_buf()
+            };
+            forbidden.push(normalize_path(
+                std::env::current_dir().unwrap_or_default().join(&p),
+            ));
+        }
+        let repos_path = std::path::PathBuf::from(&config.storage.repos_path);
+        forbidden.push(normalize_path(
+            std::env::current_dir().unwrap_or_default().join(&repos_path),
+        ));
+        for f in &forbidden {
+            if abs_root == *f || abs_root.starts_with(f) || f.starts_with(&abs_root) {
+                return Err(Error::Forbidden);
+            }
+        }
+    }
 
     // Resolve access token: manual PAT > connected account (with refresh) > auto-resolve from user's connections > none
     let (resolved_token, resolved_account_id) = if request.access_token.is_some() {
@@ -1959,17 +2019,33 @@ fn is_valid_slug(s: &str) -> bool {
 
 /// Build project members routes.
 ///
-/// These routes use the full path pattern /:project_id/members
-pub fn members_routes() -> Router<AppState> {
-    Router::new()
-        .route("/:project_id/members", get(list_members).post(add_member))
+/// These routes use the full path pattern /:project_id/members.
+///
+/// Read operations require project read access; write operations require
+/// project write access. Membership management without these guards would
+/// let any authenticated user enumerate or modify the members of any
+/// project (cross-tenant IDOR).
+pub fn members_routes(state: AppState) -> Router<AppState> {
+    let read = Router::new()
+        .route("/:project_id/members", get(list_members))
+        .route("/:project_id/members/:user_id", get(get_member))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_project_read,
+        ));
+    let write = Router::new()
+        .route("/:project_id/members", post(add_member))
         .route(
             "/:project_id/members/:user_id",
-            get(get_member)
-                .put(update_member)
+            put(update_member)
                 .patch(update_member)
                 .delete(remove_member),
         )
+        .layer(middleware::from_fn_with_state(
+            state,
+            require_project_write,
+        ));
+    read.merge(write)
 }
 
 // ============================================================================
@@ -2201,19 +2277,34 @@ async fn remove_member(
 // ============================================================================
 
 /// Build project group members routes.
-pub fn group_members_routes() -> Router<AppState> {
-    Router::new()
-        .route(
-            "/:project_id/group-members",
-            get(list_group_members).post(add_group_member),
-        )
+///
+/// Same isolation rationale as `members_routes`: read = project_read,
+/// write = project_write. Without these layers, any authenticated user
+/// could list or modify which groups a foreign project belongs to.
+pub fn group_members_routes(state: AppState) -> Router<AppState> {
+    let read = Router::new()
+        .route("/:project_id/group-members", get(list_group_members))
         .route(
             "/:project_id/group-members/:group_id",
-            get(get_group_member)
-                .put(update_group_member)
+            get(get_group_member),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_project_read,
+        ));
+    let write = Router::new()
+        .route("/:project_id/group-members", post(add_group_member))
+        .route(
+            "/:project_id/group-members/:group_id",
+            put(update_group_member)
                 .patch(update_group_member)
                 .delete(remove_group_member),
         )
+        .layer(middleware::from_fn_with_state(
+            state,
+            require_project_write,
+        ));
+    read.merge(write)
 }
 
 // ============================================================================
@@ -2432,12 +2523,24 @@ async fn remove_group_member(
 
 /// Build algorithm configuration routes.
 ///
-/// These are mounted under /projects/:project_id/config
-pub fn config_routes() -> Router<AppState> {
-    Router::new().route(
-        "/algorithm",
-        get(get_algorithm_config).put(update_algorithm_config),
-    )
+/// Mounted under /projects/:project_id/config. Read requires project read
+/// access, write requires project write access. Without these layers any
+/// authenticated user could read or, worse, *rewrite* the decay algorithm
+/// parameters of any project (an integrity attack on search ranking).
+pub fn config_routes(state: AppState) -> Router<AppState> {
+    let read = Router::new()
+        .route("/algorithm", get(get_algorithm_config))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_project_read,
+        ));
+    let write = Router::new()
+        .route("/algorithm", put(update_algorithm_config))
+        .layer(middleware::from_fn_with_state(
+            state,
+            require_project_write,
+        ));
+    read.merge(write)
 }
 
 // ============================================================================

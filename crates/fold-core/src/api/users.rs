@@ -86,13 +86,44 @@ pub fn routes(_state: AppState) -> Router<AppState> {
 // Handlers
 // ============================================================================
 
-/// List all users (authenticated users can search for users to add to projects).
+/// List users visible to the caller.
+///
+/// Admins see all users. Non-admins see only users with whom they share at
+/// least one group, or who are members of a project the caller is also a
+/// member of. This preserves the "search for someone to add to a project"
+/// UX within an organisation while preventing one tenant from enumerating
+/// every other tenant's user list.
 async fn list_users(
     State(state): State<AppState>,
-    Extension(_auth): Extension<AuthUser>,
+    Extension(auth): Extension<AuthUser>,
 ) -> Result<Json<Vec<UserResponse>>> {
-    // All authenticated users can list users (for adding to projects)
-    let users = db::list_users(&state.db, None).await?;
+    let users = if auth.is_admin() {
+        db::list_users(&state.db, None).await?
+    } else {
+        sqlx::query_as::<_, db::User>(
+            r#"
+            SELECT DISTINCT u.* FROM users u
+            WHERE u.id = ?
+               OR u.id IN (
+                   SELECT gm2.user_id FROM group_members gm1
+                   INNER JOIN group_members gm2 ON gm1.group_id = gm2.group_id
+                   WHERE gm1.user_id = ?
+               )
+               OR u.id IN (
+                   SELECT pm2.user_id FROM project_members pm1
+                   INNER JOIN project_members pm2 ON pm1.project_id = pm2.project_id
+                   WHERE pm1.user_id = ?
+               )
+            ORDER BY u.email
+            "#,
+        )
+        .bind(&auth.user_id)
+        .bind(&auth.user_id)
+        .bind(&auth.user_id)
+        .fetch_all(&state.db)
+        .await
+        .map_err(Error::Database)?
+    };
     Ok(Json(users.into_iter().map(UserResponse::from).collect()))
 }
 

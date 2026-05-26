@@ -109,20 +109,57 @@ pub fn routes(_state: AppState) -> Router<AppState> {
 // Handlers
 // ============================================================================
 
-/// List all groups.
+/// List groups visible to the caller.
+///
+/// Admins see all groups. Other users see only groups they are themselves a
+/// member of -- listing all groups to every authenticated user lets one
+/// tenant enumerate the existence and naming of every other tenant.
 async fn list_groups(
     State(state): State<AppState>,
-    Extension(_auth): Extension<AuthUser>,
+    Extension(auth): Extension<AuthUser>,
 ) -> Result<Json<Vec<GroupResponse>>> {
-    let groups = db::list_groups(&state.db).await?;
+    let groups = if auth.is_admin() {
+        db::list_groups(&state.db).await?
+    } else {
+        sqlx::query_as::<_, db::Group>(
+            r#"
+            SELECT g.* FROM groups g
+            INNER JOIN group_members gm ON gm.group_id = g.id
+            WHERE gm.user_id = ?
+            ORDER BY g.name
+            "#,
+        )
+        .bind(&auth.user_id)
+        .fetch_all(&state.db)
+        .await
+        .map_err(Error::Database)?
+    };
     Ok(Json(groups.into_iter().map(GroupResponse::from).collect()))
 }
 
 /// Get a specific group by ID.
+///
+/// Restricted to admins or members of the group itself. Without this check,
+/// any authenticated user can read the metadata of any group simply by
+/// holding its id, defeating tenant isolation.
 async fn get_group(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Extension(auth): Extension<AuthUser>,
 ) -> Result<Json<GroupResponse>> {
+    if !auth.is_admin() {
+        let is_member: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM group_members WHERE group_id = ? AND user_id = ?",
+        )
+        .bind(&id)
+        .bind(&auth.user_id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(Error::Database)?;
+        if is_member.0 == 0 {
+            return Err(Error::Forbidden);
+        }
+    }
     let group = db::get_group(&state.db, &id).await?;
     Ok(Json(GroupResponse::from(group)))
 }
@@ -198,10 +235,28 @@ async fn delete_group(
 }
 
 /// List members of a group.
+///
+/// Restricted to admins or members of the group. Returning the full member
+/// list to any authenticated user would leak the user_ids and roles of
+/// every other tenant's group composition.
 async fn list_group_members(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Extension(auth): Extension<AuthUser>,
 ) -> Result<Json<Vec<GroupMemberResponse>>> {
+    if !auth.is_admin() {
+        let is_member: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM group_members WHERE group_id = ? AND user_id = ?",
+        )
+        .bind(&id)
+        .bind(&auth.user_id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(Error::Database)?;
+        if is_member.0 == 0 {
+            return Err(Error::Forbidden);
+        }
+    }
     let members = db::list_group_members(&state.db, &id).await?;
     Ok(Json(
         members.into_iter().map(GroupMemberResponse::from).collect(),

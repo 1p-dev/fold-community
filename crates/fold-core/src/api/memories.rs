@@ -695,6 +695,15 @@ async fn delete_memory(
         ));
     }
 
+    // Verify the memory belongs to the URL's project. Without this check,
+    // a caller with write access on project A could delete memories belonging
+    // to project B by referencing B's memory_id under A's URL.
+    let memory = db::get_memory_optional(&state.db, &path.memory_id.to_string()).await?;
+    match memory {
+        Some(m) if m.project_id == project.id => {}
+        Some(_) | None => return Err(Error::NotFound("Memory not found".into())),
+    }
+
     // Delete memory from database
     db::delete_memory(&state.db, &path.memory_id.to_string()).await?;
 
