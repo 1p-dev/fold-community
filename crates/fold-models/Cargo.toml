@@ -18,7 +18,7 @@ sha2 = "0.10"
 hex = "0.4"
 
 # Optional sqlx support for FromRow derive
-sqlx = { version = "0.7", features = ["runtime-tokio", "sqlite", "chrono", "uuid"], optional = true }
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono", "uuid"], optional = true }
 
 # Optional fold-storage support for MemoryData trait
 fold-storage = { path = "../fold-storage", optional = true }

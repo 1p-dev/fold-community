@@ -31,7 +31,7 @@ serde_yaml = "0.9"
 toml = "0.8"
 
 # Database
-sqlx = { version = "0.7", features = ["runtime-tokio", "sqlite", "chrono", "uuid"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono", "uuid"] }
 
 # Vector database
 fold-qdrant = { path = "../fold-qdrant" }
@@ -85,7 +85,7 @@ rand = "0.8"
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }
-time = "=0.3.36"  # Pin for Rust 1.85 compatibility
+time = ">=0.3.47, <0.4"  # >=0.3.47 closes RUSTSEC-2024 stack-DoS
 
 # Unique IDs
 uuid = { version = "1.6", features = ["v4", "serde"] }
