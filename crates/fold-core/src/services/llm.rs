@@ -937,7 +937,7 @@ ONLY valid JSON."#,
             &chunk_content[..floor_char_boundary(chunk_content, chunk_content.len().min(16000))];
 
         let prompt = format!(
-            r#"Summarise this section of a larger document. Be brief and specific.
+            r#"Summarise this section of a larger document. Be specific and thorough.
 
 File: {file_path}
 Section {chunk_index} of {total_chunks}
@@ -948,7 +948,7 @@ Section {chunk_index} of {total_chunks}
 
 Return JSON:
 - "title": A short title for this section (max 80 chars)
-- "summary": 1-2 sentences describing what this section covers
+- "summary": 6-9 sentences describing what this section covers
 
 ONLY valid JSON."#,
             file_path = file_path,
@@ -957,7 +957,7 @@ ONLY valid JSON."#,
             content = truncated,
         );
 
-        let response = self.complete(&prompt, 200).await?;
+        let response = self.complete(&prompt, 800).await?;
         let json = self.extract_json(&response).unwrap_or_else(|| json!({}));
 
         let title = json["title"]

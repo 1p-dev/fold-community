@@ -49,7 +49,7 @@ impl Default for ChunkerConfig {
             line_chunk_size: 50,
             line_overlap: 10,
             min_chunk_lines: 3,
-            max_chunk_lines: 200,
+            max_chunk_lines: 400,
         }
     }
 }
@@ -213,6 +213,13 @@ impl ChunkerService {
 
         // Filter out tiny chunks
         chunks.retain(|c| c.end_line - c.start_line + 1 >= self.config.min_chunk_lines);
+
+        // Coalesce consecutive chunks up toward the target size. Without this
+        // each small AST node (a 20-line function, a one-line export) becomes
+        // its own chunk and its own LLM summary call. Packing them into
+        // ~max_chunk_lines sections cuts the per-file LLM round-trips and gives
+        // the summariser more context per call.
+        let chunks = self.coalesce_chunks(chunks, content);
 
         // Split very large chunks
         let mut final_chunks = Vec::new();
@@ -579,6 +586,52 @@ impl ChunkerService {
         .to_string()
     }
 
+    /// Coalesce consecutive chunks into larger sections approaching the target
+    /// size (`max_chunk_lines`).
+    ///
+    /// `extract_nodes` emits one chunk per interesting AST node and does not
+    /// descend into them, so the input is in source order and non-overlapping.
+    /// We greedily grow a group while the span from its first chunk's start to
+    /// the candidate's end stays within the target, rebuilding the group's
+    /// content from the source line range (this also folds in any interstitial
+    /// lines — imports, comments, constants — that sit between the nodes).
+    fn coalesce_chunks(&self, chunks: Vec<CodeChunk>, content: &str) -> Vec<CodeChunk> {
+        if chunks.len() <= 1 {
+            return chunks;
+        }
+
+        let target = self.config.max_chunk_lines.max(self.config.min_chunk_lines);
+        let lines: Vec<&str> = content.lines().collect();
+        let mut result: Vec<CodeChunk> = Vec::with_capacity(chunks.len());
+
+        for chunk in chunks {
+            if let Some(group) = result.last_mut() {
+                // Merge when the candidate follows the group in source order and
+                // the combined span still fits the target.
+                let merged_span = chunk.end_line.saturating_sub(group.start_line) + 1;
+                if chunk.start_line >= group.start_line && merged_span <= target {
+                    group.end_line = chunk.end_line.max(group.end_line);
+                    group.end_byte = chunk.end_byte.max(group.end_byte);
+
+                    let start = group.start_line.saturating_sub(1);
+                    let end = group.end_line.min(lines.len());
+                    if start < end {
+                        group.content = lines[start..end].join("\n");
+                    }
+
+                    // A multi-node chunk no longer maps to a single named node.
+                    // The indexer overwrites node_name with the LLM title anyway.
+                    group.node_type = "section".to_string();
+                    group.node_name = None;
+                    continue;
+                }
+            }
+            result.push(chunk);
+        }
+
+        result
+    }
+
     /// Split a large chunk into smaller pieces
     fn split_large_chunk(&self, chunk: &CodeChunk, _full_content: &str) -> Vec<CodeChunk> {
         let lines: Vec<&str> = chunk.content.lines().collect();
@@ -907,10 +960,53 @@ impl User {
         let chunks = service.chunk(code, "rust");
         assert!(!chunks.is_empty());
 
-        let types: Vec<&str> = chunks.iter().map(|c| c.node_type.as_str()).collect();
-        assert!(types.contains(&"function"));
-        assert!(types.contains(&"struct"));
-        assert!(types.contains(&"impl"));
+        // This small file's AST nodes coalesce into a single section, but the
+        // tree-sitter extraction must still have captured all three constructs.
+        let all: String = chunks
+            .iter()
+            .map(|c| c.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("fn hello"), "missing function in {all}");
+        assert!(all.contains("struct User"), "missing struct in {all}");
+        assert!(all.contains("impl User"), "missing impl in {all}");
+    }
+
+    #[test]
+    fn test_ast_coalescing_targets_larger_chunks() {
+        let service = ChunkerService::new();
+        // 100 small functions (~5 lines each). Without coalescing this is 100
+        // chunks and 100 LLM calls; with coalescing toward max_chunk_lines it
+        // should collapse to a handful of ~200-line sections.
+        let mut code = String::new();
+        for i in 0..100 {
+            code.push_str(&format!(
+                "fn func_{i}() {{\n    let x = {i};\n    println!(\"{{}}\", x);\n}}\n\n"
+            ));
+        }
+
+        let chunks = service.chunk(&code, "rust");
+
+        assert!(
+            chunks.len() < 10,
+            "expected coalesced sections, got {} chunks",
+            chunks.len()
+        );
+        assert!(!chunks.is_empty());
+        for c in &chunks {
+            let span = c.end_line - c.start_line + 1;
+            assert!(
+                span <= service.config.max_chunk_lines,
+                "chunk exceeds max: {span} lines"
+            );
+        }
+        // Most sections should be substantial, not tiny slivers.
+        let biggest = chunks
+            .iter()
+            .map(|c| c.end_line - c.start_line + 1)
+            .max()
+            .unwrap();
+        assert!(biggest > 100, "expected a large section, biggest was {biggest}");
     }
 
     #[test]
