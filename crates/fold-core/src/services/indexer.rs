@@ -216,6 +216,8 @@ pub struct IndexerService {
     concurrency_limit: usize,
     /// Chunker service for extracting semantic code chunks
     chunker: Arc<ChunkerService>,
+    /// Shared slowdown state for LLM error bursts
+    throttle: Arc<LlmThrottle>,
 }
 
 /// Progress callback for indexing
@@ -243,6 +245,27 @@ struct ResolvedDates {
     updated_at: Option<DateTime<Utc>>,
 }
 
+/// Slowdown mode: when LLM failures burst (SLOWDOWN_ERROR_THRESHOLD within
+/// SLOWDOWN_ERROR_WINDOW_SECS), pause indexing briefly and then run at half
+/// speed for a while, giving a struggling provider breathing room instead
+/// of sustained full pressure. Re-trips (extending) if errors continue.
+const SLOWDOWN_ERROR_THRESHOLD: usize = 5;
+const SLOWDOWN_ERROR_WINDOW_SECS: u64 = 60;
+const SLOWDOWN_PAUSE_SECS: u64 = 60;
+const SLOWDOWN_HALF_SPEED_SECS: u64 = 600;
+
+/// Shared throttle state across all clones of the indexer (the provider is
+/// a global resource, so concurrent jobs share one slowdown).
+#[derive(Default)]
+struct LlmThrottle {
+    /// Timestamps of recent LLM failures (sliding window)
+    recent_errors: std::sync::Mutex<std::collections::VecDeque<std::time::Instant>>,
+    /// All LLM-bound work waits until this instant
+    paused_until: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Half-speed mode is active until this instant
+    slow_until: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
 impl IndexerService {
     /// Create a new indexer service.
     pub fn new(memory_service: MemoryService, llm: Arc<LlmService>) -> Self {
@@ -254,6 +277,7 @@ impl IndexerService {
             file_hashes: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             concurrency_limit: DEFAULT_CONCURRENCY,
             chunker: Arc::new(ChunkerService::new()),
+            throttle: Arc::new(LlmThrottle::default()),
         }
     }
 
@@ -271,6 +295,72 @@ impl IndexerService {
             file_hashes: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             concurrency_limit: DEFAULT_CONCURRENCY,
             chunker: Arc::new(ChunkerService::new()),
+            throttle: Arc::new(LlmThrottle::default()),
+        }
+    }
+
+    /// Record an LLM failure; trip slowdown mode on a burst.
+    fn record_llm_failure(&self) {
+        let now = std::time::Instant::now();
+        let window = std::time::Duration::from_secs(SLOWDOWN_ERROR_WINDOW_SECS);
+        let trip = {
+            let mut errs = self.throttle.recent_errors.lock().unwrap();
+            errs.push_back(now);
+            while errs
+                .front()
+                .is_some_and(|t| now.duration_since(*t) > window)
+            {
+                errs.pop_front();
+            }
+            if errs.len() >= SLOWDOWN_ERROR_THRESHOLD {
+                let count = errs.len();
+                errs.clear();
+                Some(count)
+            } else {
+                None
+            }
+        };
+        if let Some(count) = trip {
+            *self.throttle.paused_until.lock().unwrap() =
+                Some(now + std::time::Duration::from_secs(SLOWDOWN_PAUSE_SECS));
+            *self.throttle.slow_until.lock().unwrap() = Some(
+                now + std::time::Duration::from_secs(
+                    SLOWDOWN_PAUSE_SECS + SLOWDOWN_HALF_SPEED_SECS,
+                ),
+            );
+            warn!(
+                errors_in_window = count,
+                window_secs = SLOWDOWN_ERROR_WINDOW_SECS,
+                pause_secs = SLOWDOWN_PAUSE_SECS,
+                half_speed_secs = SLOWDOWN_HALF_SPEED_SECS,
+                "SLOWDOWN: high LLM error rate — pausing, then resuming at 50% speed"
+            );
+        }
+    }
+
+    /// Gate before LLM-bound work: waits out a pause and reports whether
+    /// half-speed mode is active. Logs once when the slowdown ends.
+    async fn throttle_gate(&self) -> bool {
+        let pause = *self.throttle.paused_until.lock().unwrap();
+        if let Some(until) = pause {
+            let now = std::time::Instant::now();
+            if until > now {
+                tokio::time::sleep(until - now).await;
+            }
+        }
+        let slow = *self.throttle.slow_until.lock().unwrap();
+        match slow {
+            Some(until) if until > std::time::Instant::now() => true,
+            Some(_) => {
+                let mut s = self.throttle.slow_until.lock().unwrap();
+                if s.is_some() {
+                    *s = None;
+                    *self.throttle.paused_until.lock().unwrap() = None;
+                    info!("SLOWDOWN ended, resuming full speed");
+                }
+                false
+            }
+            None => false,
         }
     }
 
@@ -834,20 +924,35 @@ impl IndexerService {
             }
         }
 
+        // Slowdown gate: waits out an error-burst pause; true = half speed.
+        let half_speed = self.throttle_gate().await;
+        let llm_work_start = std::time::Instant::now();
+
         // Unified chunk-first indexing: chunk → summarise each chunk → synthesise overall summary.
         // Every file goes through this path so the LLM sees the full content, never a truncated snippet.
-        self.index_file_chunked(
-            &content,
-            &rel_path,
-            &language,
-            &memory_id,
-            &content_hash_value,
-            file_path,
-            root,
-            project,
-            author,
-        )
-        .await
+        let result = self
+            .index_file_chunked(
+                &content,
+                &rel_path,
+                &language,
+                &memory_id,
+                &content_hash_value,
+                file_path,
+                root,
+                project,
+                author,
+            )
+            .await;
+
+        if matches!(&result, Err(Error::Llm(_))) {
+            self.record_llm_failure();
+        }
+        if half_speed {
+            // Half speed: idle for as long as the file took to process
+            tokio::time::sleep(llm_work_start.elapsed()).await;
+        }
+
+        result
     }
 
     /// Index a file using the chunk-first approach.
