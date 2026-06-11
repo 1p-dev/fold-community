@@ -973,36 +973,74 @@ impl IndexerService {
                 batches.push((start, current));
             }
         }
-        let summary_futures: Vec<_> = batches
-            .into_iter()
-            .map(|(first_index, contents)| {
-                let fut: futures::future::BoxFuture<'_, Result<Vec<(String, String)>>> =
-                    Box::pin(async move {
-                        let last = first_index + contents.len();
-                        self.llm
-                            .summarize_chunks_batch(&contents, first_index, total_chunks, rel_path)
-                            .await
-                            .map_err(|e| {
-                                Error::Llm(format!(
-                                    "Failed to summarise sections {}-{}/{} of {}: {}",
-                                    first_index + 1,
-                                    last,
+        // When the whole file fits in one batch (most files), a single
+        // combined call returns the section summaries AND the file-level
+        // summary, removing the separate summarize_large_file round-trip.
+        let mut combined_file_summary: Option<crate::models::CodeSummary> = None;
+        let chunk_summaries: Vec<(String, String)> = if batches.len() == 1 {
+            let contents = &batches[0].1;
+            match self
+                .llm
+                .try_summarize_file_single_batch(contents, rel_path, language, content.len())
+                .await?
+            {
+                Some((sections, file_summary)) => {
+                    combined_file_summary = Some(file_summary);
+                    sections
+                }
+                // Unusable combined reply: fall back to the two-step path
+                // (the batch call has its own halving fallback).
+                None => self
+                    .llm
+                    .summarize_chunks_batch(contents, 0, total_chunks, rel_path)
+                    .await
+                    .map_err(|e| {
+                        Error::Llm(format!(
+                            "Failed to summarise sections 1-{}/{} of {}: {}",
+                            contents.len(),
+                            total_chunks,
+                            rel_path,
+                            e
+                        ))
+                    })?,
+            }
+        } else {
+            let summary_futures: Vec<_> = batches
+                .into_iter()
+                .map(|(first_index, contents)| {
+                    let fut: futures::future::BoxFuture<'_, Result<Vec<(String, String)>>> =
+                        Box::pin(async move {
+                            let last = first_index + contents.len();
+                            self.llm
+                                .summarize_chunks_batch(
+                                    &contents,
+                                    first_index,
                                     total_chunks,
                                     rel_path,
-                                    e
-                                ))
-                            })
-                    });
-                fut
-            })
-            .collect();
-        let chunk_summaries: Vec<(String, String)> = stream::iter(summary_futures)
-            .buffered(summary_concurrency)
-            .try_collect::<Vec<Vec<(String, String)>>>()
-            .await?
-            .into_iter()
-            .flatten()
-            .collect();
+                                )
+                                .await
+                                .map_err(|e| {
+                                    Error::Llm(format!(
+                                        "Failed to summarise sections {}-{}/{} of {}: {}",
+                                        first_index + 1,
+                                        last,
+                                        total_chunks,
+                                        rel_path,
+                                        e
+                                    ))
+                                })
+                        });
+                    fut
+                })
+                .collect();
+            stream::iter(summary_futures)
+                .buffered(summary_concurrency)
+                .try_collect::<Vec<Vec<(String, String)>>>()
+                .await?
+                .into_iter()
+                .flatten()
+                .collect()
+        };
 
         let summarise_ms = summarise_start.elapsed().as_millis() as u64;
         let summaries_bytes: usize = chunk_summaries.iter().map(|(t, s)| t.len() + s.len()).sum();
@@ -1025,18 +1063,23 @@ impl IndexerService {
             }
         }
 
-        // Step 4: LLM produces overall file summary from chunk summaries
+        // Step 4: file-level summary — already produced by the combined call
+        // for single-batch files; synthesised from chunk summaries otherwise.
         let file_summary_start = std::time::Instant::now();
-        let code_summary = self
-            .llm
-            .summarize_large_file(
-                rel_path,
-                language,
-                &chunk_summaries,
-                content.len(),
-                total_chunks,
-            )
-            .await?;
+        let code_summary = match combined_file_summary {
+            Some(s) => s,
+            None => {
+                self.llm
+                    .summarize_large_file(
+                        rel_path,
+                        language,
+                        &chunk_summaries,
+                        content.len(),
+                        total_chunks,
+                    )
+                    .await?
+            }
+        };
         let file_summary_ms = file_summary_start.elapsed().as_millis() as u64;
         let store_start = std::time::Instant::now();
 

@@ -1087,6 +1087,143 @@ ONLY valid JSON."#,
         })
     }
 
+    /// Summarise a whole file — every section plus the file-level summary —
+    /// in a single LLM call. Used when all chunks fit in one batch, which
+    /// removes the separate summarize_large_file round-trip (most files).
+    ///
+    /// `Ok(None)` = reply unusable; the caller falls back to the separate
+    /// batch + file-summary calls.
+    pub async fn try_summarize_file_single_batch(
+        &self,
+        chunk_contents: &[&str],
+        file_path: &str,
+        language: &str,
+        total_size: usize,
+    ) -> Result<Option<(Vec<(String, String)>, CodeSummary)>> {
+        let mut sections = String::new();
+        for (i, content) in chunk_contents.iter().enumerate() {
+            let truncated = &content[..floor_char_boundary(content, content.len().min(16000))];
+            sections.push_str(&format!(
+                "### Section {}\n```\n{}\n```\n\n",
+                i + 1,
+                truncated
+            ));
+        }
+
+        let prompt = format!(
+            r#"Summarise each numbered section of this file for a search index, then the file as a whole.
+
+File: {file_path}
+Type: {language}
+Size: {total_size} bytes, {n} sections (the entire file is shown)
+
+{sections}Return ONLY valid JSON in this shape:
+{{
+  "sections": [
+    {{"id": 1, "title": "short title (max 80 chars)", "summary": "2-4 sentences covering the section's overall purpose and responsibilities. High level; do not narrate the code step by step."}}
+  ],
+  "file": {{
+    "title": "what this file contains or is about (max 80 chars)",
+    "summary": "2-3 sentences describing the overall content",
+    "keywords": ["key terms and topics (max 15)"],
+    "tags": ["relevant categories (max 5)"],
+    "created_date": "earliest date found or null"
+  }}
+}}
+One sections object per section, in order."#,
+            file_path = file_path,
+            language = if language.is_empty() { "text" } else { language },
+            total_size = total_size,
+            n = chunk_contents.len(),
+            sections = sections,
+        );
+
+        // ~250 output tokens per section plus the file object.
+        let max_tokens = (chunk_contents.len() as u32) * 250 + 500;
+        let response = self.complete(&prompt, max_tokens).await?;
+
+        let Some(json) = self.extract_json(&response).filter(|v| v.is_object()) else {
+            warn!(file = %file_path, "CHUNK_FAIL: combined file summary reply was not a JSON object");
+            return Ok(None);
+        };
+
+        let Some(items) = json["sections"].as_array() else {
+            warn!(file = %file_path, "CHUNK_FAIL: combined reply missing sections array");
+            return Ok(None);
+        };
+
+        let mut out: Vec<Option<(String, String)>> = vec![None; chunk_contents.len()];
+        for (pos, item) in items.iter().enumerate() {
+            let idx = item["id"]
+                .as_u64()
+                .map(|id| id as usize)
+                .filter(|id| (1..=chunk_contents.len()).contains(id))
+                .map(|id| id - 1)
+                .unwrap_or(pos);
+            if idx < out.len() && out[idx].is_none() {
+                let title = item["title"]
+                    .as_str()
+                    .unwrap_or("Untitled section")
+                    .to_string();
+                let summary = item["summary"].as_str().unwrap_or("").to_string();
+                out[idx] = Some((title, summary));
+            }
+        }
+        if !out.iter().all(|o| o.is_some()) {
+            warn!(
+                file = %file_path,
+                expected = chunk_contents.len(),
+                got = items.len(),
+                "CHUNK_FAIL: combined reply has incomplete sections"
+            );
+            return Ok(None);
+        }
+
+        let file_obj = &json["file"];
+        let summary = file_obj["summary"].as_str().unwrap_or("").to_string();
+        if summary.trim().is_empty() {
+            warn!(file = %file_path, "CHUNK_FAIL: combined reply missing file summary");
+            return Ok(None);
+        }
+
+        let code_summary = CodeSummary {
+            title: file_obj["title"].as_str().unwrap_or("").to_string(),
+            summary,
+            keywords: file_obj["keywords"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            tags: file_obj["tags"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            language: if language.is_empty() {
+                None
+            } else {
+                Some(language.to_string())
+            },
+            created_date: file_obj["created_date"]
+                .as_str()
+                .filter(|s| !s.is_empty() && *s != "null")
+                .map(String::from),
+        };
+
+        debug!(
+            file = %file_path,
+            sections = chunk_contents.len(),
+            "Combined file and section summaries in one call"
+        );
+        Ok(Some((out.into_iter().flatten().collect(), code_summary)))
+    }
+
     /// One attempt at a batched summary. `Ok(None)` = reply unusable
     /// (malformed JSON or wrong section count); `Err` = provider failure.
     async fn try_summarize_batch(
