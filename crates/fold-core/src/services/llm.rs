@@ -28,8 +28,10 @@ use crate::db::{
 use crate::error::{Error, Result};
 use crate::models::{CodeSummary, CommitInfo, Memory, SuggestedLink};
 
-/// Maximum retries per provider before fallback
-const MAX_RETRIES: u32 = 2;
+/// Maximum attempts per provider before fallback. Six attempts with
+/// doubling backoff (0.5s start) rides out provider 5xx bursts of up to
+/// ~15s without failing the file.
+const MAX_RETRIES: u32 = 6;
 
 /// Safe floor char boundary (stable alternative to str::floor_char_boundary)
 fn floor_char_boundary(s: &str, index: usize) -> usize {
