@@ -463,7 +463,7 @@ impl IndexerService {
                             warn!(
                                 file = %file_path.display(),
                                 error = %e,
-                                "Error indexing file"
+                                "CHUNK_FAIL: error indexing file"
                             );
                             error_count.fetch_add(1, Ordering::Relaxed);
                         }
@@ -863,7 +863,7 @@ impl IndexerService {
         let mut code_chunks = self.chunker.chunk(content, language);
         let chunk_ms = chunk_start.elapsed().as_millis() as u64;
         if code_chunks.is_empty() {
-            warn!(file = %rel_path, "File produced no chunks");
+            warn!(file = %rel_path, "CHUNK_FAIL: file produced no chunks");
 
             // Cache the hash so we don't re-process this file on every scan.
             // 1. In-memory cache (survives within this server session)
@@ -913,53 +913,52 @@ impl IndexerService {
             "MEMORY_PROFILE: after chunking"
         );
 
-        // Step 2: LLM summarises each chunk. Summaries dominate per-file wall
-        // time (~75% in production), so run up to chunk_summary_concurrency
-        // calls in flight at once. `buffered` keeps results in chunk order and
-        // `try_collect` fails fast on the first error.
-        let summary_concurrency = crate::config::config()
-            .indexing
-            .chunk_summary_concurrency
-            .max(1);
+        // Step 2: LLM summarises the chunks. Summaries dominate per-file wall
+        // time, so chunks are batched into one prompt per chunk_summary_batch
+        // sections (one round-trip each) and up to chunk_summary_concurrency
+        // batches run in flight at once. `buffered` keeps results in order
+        // and `try_collect` fails fast on the first error.
+        let indexing_cfg = &crate::config::config().indexing;
+        let summary_concurrency = indexing_cfg.chunk_summary_concurrency.max(1);
+        let batch_size = indexing_cfg.chunk_summary_batch.max(1);
         let summarise_start = std::time::Instant::now();
-        // Box the per-chunk futures: the opaque closure/future type otherwise
+        // Box the per-batch futures: the opaque closure/future type otherwise
         // fails higher-ranked lifetime inference ("FnOnce is not general
         // enough") once this future passes through the job worker's
         // tokio::spawn. Boxing is noise next to multi-second LLM calls.
         let summary_futures: Vec<_> = code_chunks
-            .iter()
+            .chunks(batch_size)
             .enumerate()
-            .map(|(i, chunk)| {
-                let fut: futures::future::BoxFuture<'_, Result<(String, String)>> =
+            .map(|(batch_no, group)| {
+                let first_index = batch_no * batch_size;
+                let contents: Vec<&str> = group.iter().map(|c| c.content.as_str()).collect();
+                let fut: futures::future::BoxFuture<'_, Result<Vec<(String, String)>>> =
                     Box::pin(async move {
-                        let (title, summary) = self
-                            .llm
-                            .summarize_chunk(&chunk.content, i, total_chunks, rel_path)
+                        let last = first_index + contents.len();
+                        self.llm
+                            .summarize_chunks_batch(&contents, first_index, total_chunks, rel_path)
                             .await
                             .map_err(|e| {
                                 Error::Llm(format!(
-                                    "Failed to summarise chunk {}/{} of {}: {}",
-                                    i + 1,
+                                    "Failed to summarise sections {}-{}/{} of {}: {}",
+                                    first_index + 1,
+                                    last,
                                     total_chunks,
                                     rel_path,
                                     e
                                 ))
-                            })?;
-                        debug!(
-                            file = %rel_path,
-                            chunk = i + 1,
-                            title = %title,
-                            "Summarised chunk"
-                        );
-                        Ok((title, summary))
+                            })
                     });
                 fut
             })
             .collect();
         let chunk_summaries: Vec<(String, String)> = stream::iter(summary_futures)
             .buffered(summary_concurrency)
-            .try_collect()
-            .await?;
+            .try_collect::<Vec<Vec<(String, String)>>>()
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
 
         let summarise_ms = summarise_start.elapsed().as_millis() as u64;
         let summaries_bytes: usize = chunk_summaries.iter().map(|(t, s)| t.len() + s.len()).sum();

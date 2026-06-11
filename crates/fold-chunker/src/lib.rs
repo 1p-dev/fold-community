@@ -46,8 +46,11 @@ pub struct ChunkerConfig {
 impl Default for ChunkerConfig {
     fn default() -> Self {
         Self {
-            line_chunk_size: 50,
-            line_overlap: 10,
+            // line_chunk_size drives both the line-based fallback and the
+            // pieces an oversized AST node is split into — keep it near the
+            // coalescing target so code chunks stay large either way.
+            line_chunk_size: 400,
+            line_overlap: 20,
             min_chunk_lines: 3,
             max_chunk_lines: 500,
         }

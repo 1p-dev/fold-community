@@ -176,6 +176,10 @@ pub struct IndexingConfig {
     /// Multiplies with `concurrency_limit` (files in parallel) for total
     /// LLM pressure, so keep it modest. (default: 4, env: CHUNK_SUMMARY_CONCURRENCY)
     pub chunk_summary_concurrency: usize,
+    /// Number of chunks summarised per LLM call (batched prompt with
+    /// numbered sections). Cuts per-call overhead roughly by this factor.
+    /// (default: 7, env: CHUNK_SUMMARY_BATCH)
+    pub chunk_summary_batch: usize,
 }
 
 impl Config {
@@ -249,6 +253,7 @@ impl Config {
                 chunk_summary_concurrency: env_or("CHUNK_SUMMARY_CONCURRENCY", "4")
                     .parse()
                     .unwrap_or(4),
+                chunk_summary_batch: env_or("CHUNK_SUMMARY_BATCH", "7").parse().unwrap_or(7),
             },
         }
     }

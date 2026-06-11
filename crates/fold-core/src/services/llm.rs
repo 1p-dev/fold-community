@@ -869,22 +869,29 @@ impl LlmService {
             }
         }
 
-        // Try to find raw JSON object
-        if let Some(start) = text.find('{') {
-            // Find matching closing brace
+        // Try raw JSON: object or array, whichever starts first (an array of
+        // objects must be matched as an array, not its first element).
+        let obj_start = text.find('{');
+        let arr_start = text.find('[');
+        let candidates: Vec<(usize, char, char)> = match (obj_start, arr_start) {
+            (Some(o), Some(a)) if a < o => vec![(a, '[', ']'), (o, '{', '}')],
+            (Some(o), Some(a)) => vec![(o, '{', '}'), (a, '[', ']')],
+            (Some(o), None) => vec![(o, '{', '}')],
+            (None, Some(a)) => vec![(a, '[', ']')],
+            (None, None) => vec![],
+        };
+        for (start, open, close) in candidates {
             let mut depth = 0;
             let mut end = start;
             for (i, c) in text[start..].char_indices() {
-                match c {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = start + i + 1;
-                            break;
-                        }
+                if c == open {
+                    depth += 1;
+                } else if c == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = start + i + 1;
+                        break;
                     }
-                    _ => {}
                 }
             }
             if end > start {
@@ -983,7 +990,7 @@ ONLY valid JSON."#,
             &chunk_content[..floor_char_boundary(chunk_content, chunk_content.len().min(16000))];
 
         let prompt = format!(
-            r#"Summarise this section of a larger document. Be specific and thorough.
+            r#"Summarise this section of a larger file for a search index.
 
 File: {file_path}
 Section {chunk_index} of {total_chunks}
@@ -994,7 +1001,7 @@ Section {chunk_index} of {total_chunks}
 
 Return JSON:
 - "title": A short title for this section (max 80 chars)
-- "summary": 6-9 sentences describing what this section covers
+- "summary": 2-4 sentences covering the section's overall purpose and responsibilities. Summarise the whole section at a high level; do not narrate the code step by step.
 
 ONLY valid JSON."#,
             file_path = file_path,
@@ -1003,7 +1010,7 @@ ONLY valid JSON."#,
             content = truncated,
         );
 
-        let response = self.complete(&prompt, 800).await?;
+        let response = self.complete(&prompt, 500).await?;
         let json = self.extract_json(&response).unwrap_or_else(|| json!({}));
 
         let title = json["title"]
@@ -1013,6 +1020,155 @@ ONLY valid JSON."#,
         let summary = json["summary"].as_str().unwrap_or("").to_string();
 
         Ok((title, summary))
+    }
+
+    /// Summarise several chunks of the same file in one LLM call.
+    ///
+    /// Sections are numbered 1..n in the prompt and the model returns a JSON
+    /// array with matching ids. One call per batch instead of one per chunk
+    /// cuts round-trips roughly by the batch size — the dominant indexing
+    /// cost on serialised providers.
+    ///
+    /// When a batch reply is malformed or incomplete (the model got
+    /// confused), the batch is resent as two halves, recursively, bottoming
+    /// out at single-chunk calls — so one bad reply never fails a file and
+    /// costs at most a few extra round-trips.
+    pub fn summarize_chunks_batch<'a>(
+        &'a self,
+        chunk_contents: &'a [&'a str],
+        first_index: usize,
+        total_chunks: usize,
+        file_path: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<Vec<(String, String)>>> {
+        Box::pin(async move {
+            if chunk_contents.is_empty() {
+                return Ok(Vec::new());
+            }
+            if chunk_contents.len() == 1 {
+                let pair = self
+                    .summarize_chunk(chunk_contents[0], first_index, total_chunks, file_path)
+                    .await?;
+                return Ok(vec![pair]);
+            }
+
+            // Provider errors propagate (they already went through retry);
+            // None means the reply itself was unusable.
+            if let Some(parsed) = self
+                .try_summarize_batch(chunk_contents, first_index, total_chunks, file_path)
+                .await?
+            {
+                return Ok(parsed);
+            }
+
+            // Model confusion: resend in smaller batches.
+            let mid = chunk_contents.len() / 2;
+            warn!(
+                file = %file_path,
+                sections = chunk_contents.len(),
+                "CHUNK_FAIL: batch reply unusable, resending as two smaller batches"
+            );
+            let mut left = self
+                .summarize_chunks_batch(&chunk_contents[..mid], first_index, total_chunks, file_path)
+                .await?;
+            let right = self
+                .summarize_chunks_batch(
+                    &chunk_contents[mid..],
+                    first_index + mid,
+                    total_chunks,
+                    file_path,
+                )
+                .await?;
+            left.extend(right);
+            Ok(left)
+        })
+    }
+
+    /// One attempt at a batched summary. `Ok(None)` = reply unusable
+    /// (malformed JSON or wrong section count); `Err` = provider failure.
+    async fn try_summarize_batch(
+        &self,
+        chunk_contents: &[&str],
+        first_index: usize,
+        total_chunks: usize,
+        file_path: &str,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        // Per-section truncation matches summarize_chunk's input cap.
+        let mut sections = String::new();
+        for (i, content) in chunk_contents.iter().enumerate() {
+            let truncated = &content[..floor_char_boundary(content, content.len().min(16000))];
+            sections.push_str(&format!(
+                "### Section {}\n```\n{}\n```\n\n",
+                i + 1,
+                truncated
+            ));
+        }
+
+        let prompt = format!(
+            r#"Summarise each numbered section of this file for a search index.
+
+File: {file_path}
+This batch covers sections {from}-{to} of {total} (numbered 1-{n} below).
+
+{sections}Return a JSON array with exactly one object per section, in order:
+[
+  {{"id": 1, "title": "short title (max 80 chars)", "summary": "2-4 sentences covering the section's overall purpose and responsibilities. High level; do not narrate the code step by step."}},
+  ...
+]
+
+ONLY valid JSON."#,
+            file_path = file_path,
+            from = first_index + 1,
+            to = first_index + chunk_contents.len(),
+            total = total_chunks,
+            n = chunk_contents.len(),
+            sections = sections,
+        );
+
+        // ~250 output tokens per section plus headroom.
+        let max_tokens = (chunk_contents.len() as u32) * 250 + 200;
+        let response = self.complete(&prompt, max_tokens).await?;
+
+        let Some(parsed) = self.extract_json(&response).filter(|v| v.is_array()) else {
+            warn!(file = %file_path, "CHUNK_FAIL: batch summary response was not a JSON array");
+            return Ok(None);
+        };
+        let items = parsed.as_array().expect("checked is_array");
+
+        let mut out: Vec<Option<(String, String)>> = vec![None; chunk_contents.len()];
+        for (pos, item) in items.iter().enumerate() {
+            // Prefer the declared id (1-based); fall back to position.
+            let idx = item["id"]
+                .as_u64()
+                .map(|id| id as usize)
+                .filter(|id| (1..=chunk_contents.len()).contains(id))
+                .map(|id| id - 1)
+                .unwrap_or(pos);
+            if idx < out.len() && out[idx].is_none() {
+                let title = item["title"]
+                    .as_str()
+                    .unwrap_or("Untitled section")
+                    .to_string();
+                let summary = item["summary"].as_str().unwrap_or("").to_string();
+                out[idx] = Some((title, summary));
+            }
+        }
+
+        if out.iter().all(|o| o.is_some()) {
+            debug!(
+                file = %file_path,
+                sections = chunk_contents.len(),
+                "Batch summarised sections"
+            );
+            Ok(Some(out.into_iter().flatten().collect()))
+        } else {
+            warn!(
+                file = %file_path,
+                expected = chunk_contents.len(),
+                got = items.len(),
+                "CHUNK_FAIL: batch summary response incomplete"
+            );
+            Ok(None)
+        }
     }
 
     /// Produce an overall file summary from per-chunk summaries.
