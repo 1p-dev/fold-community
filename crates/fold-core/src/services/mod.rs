@@ -72,7 +72,7 @@ pub use git_local::GitLocalService;
 pub use github::{get_valid_token, refresh_github_token, GitHubService};
 pub use gitlab::GitLabService;
 pub use graph::GraphService;
-pub use indexer::IndexerService;
+pub use indexer::{IndexerService, ProgressCallback};
 pub use job_worker::JobWorker;
 pub use linker::LinkerService;
 pub use llm::LlmService;

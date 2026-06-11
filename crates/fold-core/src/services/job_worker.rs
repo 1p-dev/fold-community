@@ -932,6 +932,14 @@ impl JobWorker {
     /// Always uses local clone for efficient full-repo indexing.
     async fn process_reindex_repo(&self, job_id: &str) -> Result<()> {
         let job = db::get_job(&self.inner.db, job_id).await?;
+
+        // A cancel can race the claim: the claim overwrites 'cancelled' with
+        // 'running' and the job resurrects. Re-check before doing any work.
+        if job.status == "cancelled" {
+            info!(job_id, "Job was cancelled before execution, skipping");
+            return Ok(());
+        }
+
         let retry_count = job.retry_count.unwrap_or(0);
 
         // `force` in the job payload bypasses content-hash change detection,
@@ -1166,12 +1174,51 @@ impl JobWorker {
             }
         });
 
+        // Report progress as the walk proceeds — reindex jobs previously
+        // wrote nothing until completion and read as stalled in the UI.
+        // Throttled to every 10 files; DB write + SSE event off-thread.
+        let progress_db = self.inner.db.clone();
+        let progress_events = self.inner.events.clone();
+        let progress_job_id = job_id.to_string();
+        let progress_project_id = project.id.clone();
+        let progress_project_name = project.name.clone();
+        let progress: crate::services::ProgressCallback =
+            Box::new(move |completed, total, _current_file| {
+                if completed % 10 != 0 && completed != total {
+                    return;
+                }
+                let db = progress_db.clone();
+                let events = progress_events.clone();
+                let jid = progress_job_id.clone();
+                let pid = progress_project_id.clone();
+                let pname = progress_project_name.clone();
+                tokio::spawn(async move {
+                    let _ = db::update_job_progress_with_total(
+                        &db,
+                        &jid,
+                        completed as i32,
+                        0,
+                        total as i32,
+                    )
+                    .await;
+                    events.job_progress(
+                        &jid,
+                        "reindex_repo",
+                        Some(&pid),
+                        Some(&pname),
+                        completed as i32,
+                        0,
+                        Some(total as i32),
+                    );
+                });
+            });
+
         // Use the indexer service for local file indexing
         let result = indexer
             .index_project(
                 &indexed_project,
                 Some("system"),
-                None,
+                Some(progress),
                 Some(cancel_flag.clone()),
                 force,
             )

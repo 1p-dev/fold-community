@@ -703,6 +703,36 @@ pub async fn update_job_progress(
     .ok_or_else(|| Error::NotFound(format!("Job not found: {}", id)))
 }
 
+/// Update job progress including the total item count.
+///
+/// Used by full-reindex jobs, which previously reported nothing until
+/// completion and read as stalled in the UI.
+pub async fn update_job_progress_with_total(
+    pool: &DbPool,
+    id: &str,
+    processed: i32,
+    failed: i32,
+    total: i32,
+) -> Result<Job> {
+    sqlx::query_as::<_, Job>(
+        r#"
+        UPDATE jobs SET
+            processed_items = ?,
+            failed_items = ?,
+            total_items = ?
+        WHERE id = ?
+        RETURNING *
+        "#,
+    )
+    .bind(processed)
+    .bind(failed)
+    .bind(total)
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("Job not found: {}", id)))
+}
+
 /// Increment job progress.
 pub async fn increment_job_progress(
     pool: &DbPool,
