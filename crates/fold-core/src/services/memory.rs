@@ -950,13 +950,15 @@ Return JSON:
 
     /// Get the stored content hash and index-format version for a memory.
     ///
-    /// Returns `None` when the memory doesn't exist. Memories indexed before
-    /// versioning report version 0, so they re-index on the next full pass.
+    /// Returns `None` when the memory doesn't exist. The version is `None`
+    /// when the memory predates versioning — callers treat that as CURRENT
+    /// so existing indexes stay intact across upgrades. Only an explicit
+    /// older stamp (e.g. set deliberately to trigger a rebuild) re-indexes.
     pub async fn get_index_state(
         &self,
         project_id: &str,
         memory_id: &str,
-    ) -> Result<Option<(Option<String>, u32)>> {
+    ) -> Result<Option<(Option<String>, Option<u32>)>> {
         let row: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
             "SELECT json_extract(metadata, '$.content_hash'), json_extract(metadata, '$.index_version') FROM memories WHERE id = ? AND project_id = ?",
         )
@@ -965,7 +967,7 @@ Return JSON:
         .fetch_optional(&self.db)
         .await?;
 
-        Ok(row.map(|(hash, version)| (hash, version.unwrap_or(0).max(0) as u32)))
+        Ok(row.map(|(hash, version)| (hash, version.map(|v| v.max(0) as u32))))
     }
 
     /// Get a memory without updating access tracking (for internal use).

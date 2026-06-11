@@ -90,10 +90,11 @@ use super::{ChunkerService, FoldStorageService, LinkerService, LlmService, Memor
 const MAX_FILE_SIZE: usize = 2_000_000;
 
 /// Version of the indexing format (chunking strategy + summary style).
-/// Stamped into every file-source memory's metadata. Bump this whenever the
-/// chunker or summarisation output changes shape: files indexed under an
-/// older version are re-indexed on their project's next full pass even when
-/// their content hash is unchanged. Memories without the stamp count as 0.
+/// Stamped into every file-source memory's metadata. Files stamped with an
+/// OLDER version re-index on their project's next full pass even when their
+/// content hash is unchanged. Memories without a stamp (pre-versioning)
+/// count as CURRENT so existing indexes stay intact; stamp them with an old
+/// value (e.g. 0) to deliberately trigger a rebuild for one project.
 pub const INDEX_FORMAT_VERSION: u32 = 1;
 
 /// Language detection by extension
@@ -768,7 +769,12 @@ impl IndexerService {
             {
                 Ok(Some((existing_hash, stored_version))) => {
                     if existing_hash.as_deref() == Some(content_hash_value.as_str()) {
-                        if stored_version == INDEX_FORMAT_VERSION {
+                        // Unstamped (pre-versioning) memories count as current
+                        // so existing indexes stay intact; only an explicit
+                        // older stamp triggers re-indexing.
+                        let format_current =
+                            stored_version.map_or(true, |v| v == INDEX_FORMAT_VERSION);
+                        if format_current {
                             debug!(file = %rel_path, "Skipping unchanged file (db hit)");
                             // Populate the in-memory cache so subsequent checks are faster
                             let mut hashes = self.file_hashes.write().await;
@@ -780,7 +786,7 @@ impl IndexerService {
                         }
                         info!(
                             file = %rel_path,
-                            stored_version,
+                            stored_version = ?stored_version,
                             current_version = INDEX_FORMAT_VERSION,
                             "Index format outdated, re-indexing unchanged file"
                         );
