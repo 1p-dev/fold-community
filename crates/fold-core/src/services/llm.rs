@@ -555,11 +555,18 @@ impl LlmService {
 
     /// Check if an error is retryable
     fn is_retryable(error: &Error) -> bool {
+        let msg = error.to_string();
         matches!(error, Error::RateLimitExceeded)
-            || error.to_string().contains("rate limit")
-            || error.to_string().contains("429")
-            || error.to_string().contains("503")
-            || error.to_string().contains("timeout")
+            || msg.contains("rate limit")
+            || msg.contains("429")
+            || msg.contains("503")
+            || msg.contains("timeout")
+            // Any provider 5xx (500/502/504...): transient server-side
+            // failures. Observed in production as intermittent 500
+            // "internal error" from the passthrough proxy under load —
+            // without retry each one permanently failed its file for the
+            // whole indexing pass (7,603 errors in one reindex).
+            || msg.contains("Provider returned 5")
     }
 
     /// Make the actual API call to a provider.
