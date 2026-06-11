@@ -7,7 +7,7 @@
 # Build with: docker buildx build ...  or  DOCKER_BUILDKIT=1 docker build ...
 
 FROM rust:1.85-bookworm AS chef
-RUN cargo install cargo-chef
+RUN cargo install cargo-chef --locked
 WORKDIR /app
 
 # ============================================================================

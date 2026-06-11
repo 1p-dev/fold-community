@@ -5,7 +5,7 @@
 # 3. Build the application (only rebuilds when source changes)
 
 FROM rust:1.88-bookworm AS chef
-RUN cargo install cargo-chef
+RUN cargo install cargo-chef --locked
 WORKDIR /app
 
 # ============================================================================
