@@ -801,11 +801,6 @@ impl IndexerService {
             Error::Internal(format!("Failed to read {}: {}", file_path.display(), e))
         })?;
 
-        // Skip empty files
-        if content.trim().is_empty() {
-            return Ok(false);
-        }
-
         // Skip files that exceed the hard limit
         if content.len() > MAX_FILE_SIZE {
             debug!(file = %file_path.display(), size = content.len(), "Skipping file over 2MB");
@@ -832,6 +827,23 @@ impl IndexerService {
 
         // Generate stable memory ID from path (consistent across machines, survives content changes)
         let memory_id = Self::path_hash(&project.slug, &rel_path);
+
+        // Tiny files (including empty ones) carry no indexable signal: mark
+        // them done with a lightweight skip record — no LLM, no embedding —
+        // so they are never revisited, instead of being re-checked on every
+        // pass. Configurable via INDEXING_MIN_FILE_CHARS.
+        let min_chars = crate::config::config().indexing.min_file_chars;
+        if content.trim().chars().count() < min_chars {
+            debug!(
+                file = %rel_path,
+                chars = content.trim().chars().count(),
+                min_chars,
+                "Skipping tiny file, marking as done"
+            );
+            self.write_skip_marker(project, &memory_id, &rel_path, &content_hash_value, "tiny_file")
+                .await;
+            return Ok(false);
+        }
 
         if force {
             debug!(file = %rel_path, "Force mode: bypassing content-hash change detection");
@@ -955,6 +967,57 @@ impl IndexerService {
         result
     }
 
+    /// Write a lightweight "done, nothing to index" record for a file.
+    ///
+    /// Stores the content hash and index version (so change detection skips
+    /// the file on later passes) without any LLM call or Qdrant vector.
+    /// `reason` lands in the metadata: "tiny_file" | "no_chunks".
+    async fn write_skip_marker(
+        &self,
+        project: &Project,
+        memory_id: &str,
+        rel_path: &str,
+        content_hash_value: &str,
+        reason: &str,
+    ) {
+        // In-memory cache (survives within this server session)
+        {
+            let mut hashes = self.file_hashes.write().await;
+            let project_hashes = hashes
+                .entry(project.slug.clone())
+                .or_insert_with(HashMap::new);
+            project_hashes.insert(rel_path.to_string(), content_hash_value.to_string());
+        }
+        // Lightweight DB record (survives server restarts).
+        // skip_embedding=true so no Qdrant vector is created.
+        let mut skip_metadata = HashMap::new();
+        skip_metadata.insert(
+            "content_hash".to_string(),
+            serde_json::Value::String(content_hash_value.to_string()),
+        );
+        skip_metadata.insert(reason.to_string(), serde_json::Value::Bool(true));
+        skip_metadata.insert(
+            "index_version".to_string(),
+            serde_json::Value::Number(INDEX_FORMAT_VERSION.into()),
+        );
+        let skip_create = MemoryCreate {
+            id: Some(memory_id.to_string()),
+            memory_type: MemoryType::Codebase,
+            content: "(no indexable content)".to_string(),
+            file_path: Some(rel_path.to_string()),
+            source: Some(MemorySource::File),
+            metadata: skip_metadata,
+            ..Default::default()
+        };
+        if let Err(e) = self
+            .memory_service
+            .add(&project.id, &project.slug, skip_create, true)
+            .await
+        {
+            warn!(file = %rel_path, error = %e, "Failed to persist skip marker");
+        }
+    }
+
     /// Index a file using the chunk-first approach.
     ///
     /// 1. Chunk the content using the chunker service
@@ -1013,45 +1076,8 @@ impl IndexerService {
         let chunk_ms = chunk_start.elapsed().as_millis() as u64;
         if code_chunks.is_empty() {
             warn!(file = %rel_path, "CHUNK_FAIL: file produced no chunks");
-
-            // Cache the hash so we don't re-process this file on every scan.
-            // 1. In-memory cache (survives within this server session)
-            {
-                let mut hashes = self.file_hashes.write().await;
-                let project_hashes = hashes
-                    .entry(project.slug.clone())
-                    .or_insert_with(HashMap::new);
-                project_hashes.insert(rel_path.to_string(), content_hash_value.to_string());
-            }
-            // 2. Lightweight DB record (survives server restarts).
-            //    skip_embedding=true so no Qdrant vector is created.
-            let mut skip_metadata = HashMap::new();
-            skip_metadata.insert(
-                "content_hash".to_string(),
-                serde_json::Value::String(content_hash_value.to_string()),
-            );
-            skip_metadata.insert("no_chunks".to_string(), serde_json::Value::Bool(true));
-            skip_metadata.insert(
-                "index_version".to_string(),
-                serde_json::Value::Number(INDEX_FORMAT_VERSION.into()),
-            );
-            let skip_create = MemoryCreate {
-                id: Some(memory_id.to_string()),
-                memory_type: MemoryType::Codebase,
-                content: "(no indexable content)".to_string(),
-                file_path: Some(rel_path.to_string()),
-                source: Some(MemorySource::File),
-                metadata: skip_metadata,
-                ..Default::default()
-            };
-            if let Err(e) = self
-                .memory_service
-                .add(&project.id, &project.slug, skip_create, true)
-                .await
-            {
-                warn!(file = %rel_path, error = %e, "Failed to persist skip marker for unchunkable file");
-            }
-
+            self.write_skip_marker(project, memory_id, rel_path, content_hash_value, "no_chunks")
+                .await;
             return Ok(false);
         }
 

@@ -180,6 +180,10 @@ pub struct IndexingConfig {
     /// numbered sections). Cuts per-call overhead roughly by this factor.
     /// (default: 7, env: CHUNK_SUMMARY_BATCH)
     pub chunk_summary_batch: usize,
+    /// Files with fewer trimmed characters than this are marked as done
+    /// with a lightweight skip record instead of being summarised.
+    /// (default: 20, env: INDEXING_MIN_FILE_CHARS)
+    pub min_file_chars: usize,
 }
 
 impl Config {
@@ -254,6 +258,7 @@ impl Config {
                     .parse()
                     .unwrap_or(4),
                 chunk_summary_batch: env_or("CHUNK_SUMMARY_BATCH", "7").parse().unwrap_or(7),
+                min_file_chars: env_or("INDEXING_MIN_FILE_CHARS", "20").parse().unwrap_or(20),
             },
         }
     }
