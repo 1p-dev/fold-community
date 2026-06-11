@@ -262,6 +262,9 @@ pub struct SearchResult {
     pub memory: MemoryResponse,
     /// Semantic similarity score from Qdrant (0.0-1.0)
     pub score: f32,
+    /// Further hits from the same file (best hit stays top-level)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub related_sections: Vec<SearchResult>,
 }
 
 /// List memories response.
@@ -806,17 +809,39 @@ async fn search_memories(
             }
             true
         })
-        .take(request.limit as usize)
         .collect();
 
-    // Convert to API response format
-    let results: Vec<SearchResult> = filtered_results
-        .into_iter()
-        .map(|r| SearchResult {
+    // Convert to API response format, grouping same-file hits: the best hit
+    // per file stays top-level, up to five more nest under it as
+    // related_sections, freeing slots for other files within the limit.
+    const MAX_RELATED_SECTIONS: usize = 5;
+    let limit = request.limit as usize;
+    let mut results: Vec<SearchResult> = Vec::new();
+    let mut by_file: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for r in filtered_results {
+        let item = SearchResult {
             memory: memory_to_response_from_model(r.memory),
             score: r.score,
-        })
-        .collect();
+            related_sections: Vec::new(),
+        };
+        match item.memory.file_path.clone() {
+            Some(fp) => {
+                if let Some(&idx) = by_file.get(&fp) {
+                    if results[idx].related_sections.len() < MAX_RELATED_SECTIONS {
+                        results[idx].related_sections.push(item);
+                    }
+                } else if results.len() < limit {
+                    by_file.insert(fp, results.len());
+                    results.push(item);
+                }
+            }
+            None => {
+                if results.len() < limit {
+                    results.push(item);
+                }
+            }
+        }
+    }
 
     Ok(Json(SearchMemoriesResponse {
         results,

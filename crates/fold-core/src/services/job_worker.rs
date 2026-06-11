@@ -471,8 +471,18 @@ impl JobWorker {
                         project_name.as_deref(),
                         &e.to_string(),
                     );
-                    // Attempt retry (this handles max retries automatically)
-                    let _ = db::retry_job(&worker.inner.db, &job_id, &e.to_string()).await;
+                    // A cancel can land while the attempt is failing — never
+                    // overwrite 'cancelled' with a retry (the job would
+                    // resurrect and run alongside its replacement).
+                    match db::get_job(&worker.inner.db, &job_id).await {
+                        Ok(j) if j.status == "cancelled" => {
+                            info!(job_id = %job_id, "Job was cancelled during the attempt, not retrying");
+                        }
+                        _ => {
+                            // Attempt retry (this handles max retries automatically)
+                            let _ = db::retry_job(&worker.inner.db, &job_id, &e.to_string()).await;
+                        }
+                    }
                 }
             }
 

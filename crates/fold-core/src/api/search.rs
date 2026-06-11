@@ -122,6 +122,9 @@ pub struct SearchResultItem {
     pub line_start: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_end: Option<i32>,
+    /// Further hits from the same file (best hit stays top-level)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub related_sections: Vec<SearchResultItem>,
 }
 
 #[derive(Debug, Serialize)]
@@ -223,7 +226,7 @@ async fn search(
             &project.id,
             &project.slug,
             &request.query,
-            request.limit as usize * 2,
+            request.limit as usize * 3,
         )
         .await?;
 
@@ -289,6 +292,7 @@ async fn search(
                 created_at: memory.created_at,
                 line_start: memory.line_start,
                 line_end: memory.line_end,
+                related_sections: Vec::new(),
             })
         })
         .collect();
@@ -300,8 +304,33 @@ async fn search(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Apply limit
-    results.truncate(request.limit as usize);
+    // Group same-file hits: the best hit per file stays top-level, up to
+    // five more nest under it as related_sections, freeing slots for other
+    // files within the limit. Mirrors the MCP memory_search behaviour.
+    const MAX_RELATED_SECTIONS: usize = 5;
+    let limit = request.limit as usize;
+    let mut grouped: Vec<SearchResultItem> = Vec::new();
+    let mut by_file: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for item in results {
+        match item.metadata.file_path.clone() {
+            Some(fp) => {
+                if let Some(&idx) = by_file.get(&fp) {
+                    if grouped[idx].related_sections.len() < MAX_RELATED_SECTIONS {
+                        grouped[idx].related_sections.push(item);
+                    }
+                } else if grouped.len() < limit {
+                    by_file.insert(fp, grouped.len());
+                    grouped.push(item);
+                }
+            }
+            None => {
+                if grouped.len() < limit {
+                    grouped.push(item);
+                }
+            }
+        }
+    }
+    let results = grouped;
 
     let took_ms = start.elapsed().as_millis() as u64;
 
