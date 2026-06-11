@@ -49,7 +49,7 @@ impl Default for ChunkerConfig {
             line_chunk_size: 50,
             line_overlap: 10,
             min_chunk_lines: 3,
-            max_chunk_lines: 400,
+            max_chunk_lines: 500,
         }
     }
 }

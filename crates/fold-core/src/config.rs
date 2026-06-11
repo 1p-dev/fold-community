@@ -172,6 +172,10 @@ pub struct IndexingConfig {
     /// Use POST /projects/:id/notify-changes to push changes externally
     /// instead. (default: true, env: FILE_WATCHER_ENABLED)
     pub file_watcher_enabled: bool,
+    /// Maximum chunk-summary LLM calls in flight at once per file.
+    /// Multiplies with `concurrency_limit` (files in parallel) for total
+    /// LLM pressure, so keep it modest. (default: 4, env: CHUNK_SUMMARY_CONCURRENCY)
+    pub chunk_summary_concurrency: usize,
 }
 
 impl Config {
@@ -242,6 +246,9 @@ impl Config {
                 file_watcher_enabled: env_or("FILE_WATCHER_ENABLED", "true")
                     .parse()
                     .unwrap_or(true),
+                chunk_summary_concurrency: env_or("CHUNK_SUMMARY_CONCURRENCY", "4")
+                    .parse()
+                    .unwrap_or(4),
             },
         }
     }

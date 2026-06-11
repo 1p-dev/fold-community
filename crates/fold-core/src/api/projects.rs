@@ -2698,7 +2698,7 @@ async fn reindex_project(
     body: Option<Json<ReindexRequest>>,
 ) -> Result<Json<ReindexResponse>> {
     // Verify project exists
-    let project = crate::db::get_project(&state.db, &id).await?;
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
 
     // `force` bypasses content-hash change detection: every file is
     // re-summarised and re-embedded. Use after chunker/summariser changes.
@@ -2762,7 +2762,7 @@ async fn sync_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<SyncResponse>> {
-    let project = crate::db::get_project(&state.db, &id).await?;
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
     let project_uuid = Uuid::parse_str(&project.id).unwrap_or_else(|_| Uuid::new_v4());
 
     match project.provider.as_str() {
@@ -2935,7 +2935,7 @@ async fn notify_changes(
     Path(id): Path<String>,
     Json(body): Json<NotifyChangesRequest>,
 ) -> Result<Json<NotifyChangesResponse>> {
-    let project = crate::db::get_project(&state.db, &id).await?;
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
 
     if !project.is_local() {
         return Err(Error::Validation(
