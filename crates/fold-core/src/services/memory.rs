@@ -948,6 +948,26 @@ Return JSON:
         crate::db::list_distinct_indexed_file_paths(&self.db, project_id).await
     }
 
+    /// Get the stored content hash and index-format version for a memory.
+    ///
+    /// Returns `None` when the memory doesn't exist. Memories indexed before
+    /// versioning report version 0, so they re-index on the next full pass.
+    pub async fn get_index_state(
+        &self,
+        project_id: &str,
+        memory_id: &str,
+    ) -> Result<Option<(Option<String>, u32)>> {
+        let row: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
+            "SELECT json_extract(metadata, '$.content_hash'), json_extract(metadata, '$.index_version') FROM memories WHERE id = ? AND project_id = ?",
+        )
+        .bind(memory_id)
+        .bind(project_id)
+        .fetch_optional(&self.db)
+        .await?;
+
+        Ok(row.map(|(hash, version)| (hash, version.unwrap_or(0).max(0) as u32)))
+    }
+
     /// Get a memory without updating access tracking (for internal use).
     async fn get_without_tracking(
         &self,

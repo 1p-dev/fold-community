@@ -89,6 +89,13 @@ use super::{ChunkerService, FoldStorageService, LinkerService, LlmService, Memor
 /// Maximum file size to index (2MB)
 const MAX_FILE_SIZE: usize = 2_000_000;
 
+/// Version of the indexing format (chunking strategy + summary style).
+/// Stamped into every file-source memory's metadata. Bump this whenever the
+/// chunker or summarisation output changes shape: files indexed under an
+/// older version are re-indexed on their project's next full pass even when
+/// their content hash is unchanged. Memories without the stamp count as 0.
+pub const INDEX_FORMAT_VERSION: u32 = 1;
+
 /// Language detection by extension
 const LANGUAGE_MAP: &[(&str, &str)] = &[
     // Systems languages
@@ -749,23 +756,34 @@ impl IndexerService {
                 }
             }
 
-            // Check if memory already exists in database with the same content hash.
-            // This survives server restarts (unlike the in-memory cache above).
+            // Check if memory already exists in database with the same content
+            // hash AND the current index format. This survives server restarts
+            // (unlike the in-memory cache above). A version mismatch means the
+            // chunking or summary format changed since the file was indexed,
+            // so it re-indexes even though its content is unchanged.
             match self
                 .memory_service
-                .get_content_hash(&project.id, &memory_id)
+                .get_index_state(&project.id, &memory_id)
                 .await
             {
-                Ok(Some(existing_hash)) => {
-                    if existing_hash == content_hash_value {
-                        debug!(file = %rel_path, "Skipping unchanged file (db hit)");
-                        // Populate the in-memory cache so subsequent checks are faster
-                        let mut hashes = self.file_hashes.write().await;
-                        let project_hashes = hashes
-                            .entry(project.slug.clone())
-                            .or_insert_with(HashMap::new);
-                        project_hashes.insert(rel_path, content_hash_value);
-                        return Ok(false);
+                Ok(Some((existing_hash, stored_version))) => {
+                    if existing_hash.as_deref() == Some(content_hash_value.as_str()) {
+                        if stored_version == INDEX_FORMAT_VERSION {
+                            debug!(file = %rel_path, "Skipping unchanged file (db hit)");
+                            // Populate the in-memory cache so subsequent checks are faster
+                            let mut hashes = self.file_hashes.write().await;
+                            let project_hashes = hashes
+                                .entry(project.slug.clone())
+                                .or_insert_with(HashMap::new);
+                            project_hashes.insert(rel_path, content_hash_value);
+                            return Ok(false);
+                        }
+                        info!(
+                            file = %rel_path,
+                            stored_version,
+                            current_version = INDEX_FORMAT_VERSION,
+                            "Index format outdated, re-indexing unchanged file"
+                        );
                     } else {
                         debug!(file = %rel_path, "Content hash changed, re-indexing file");
                     }
@@ -902,6 +920,10 @@ impl IndexerService {
                 serde_json::Value::String(content_hash_value.to_string()),
             );
             skip_metadata.insert("no_chunks".to_string(), serde_json::Value::Bool(true));
+            skip_metadata.insert(
+                "index_version".to_string(),
+                serde_json::Value::Number(INDEX_FORMAT_VERSION.into()),
+            );
             let skip_create = MemoryCreate {
                 id: Some(memory_id.to_string()),
                 memory_type: MemoryType::Codebase,
@@ -1109,6 +1131,10 @@ impl IndexerService {
                 "chunk_count".to_string(),
                 serde_json::Value::Number(total_chunks.into()),
             );
+            metadata.insert(
+                "index_version".to_string(),
+                serde_json::Value::Number(INDEX_FORMAT_VERSION.into()),
+            );
             if let Some(ref date) = created_date {
                 metadata.insert(
                     "original_date".to_string(),
@@ -1216,6 +1242,10 @@ impl IndexerService {
             chunk_metadata.insert(
                 "chunk_index".to_string(),
                 serde_json::Value::Number(i.into()),
+            );
+            chunk_metadata.insert(
+                "index_version".to_string(),
+                serde_json::Value::Number(INDEX_FORMAT_VERSION.into()),
             );
             chunk_metadata.insert(
                 "node_type".to_string(),

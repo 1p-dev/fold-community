@@ -1446,11 +1446,24 @@ async fn execute_memory_add(state: &AppState, args: Value) -> Result<String> {
     Ok(serde_json::to_string_pretty(&serde_json::json!({
         "id": memory.id,
         "title": memory.title,
-        "content": memory.content.as_deref().unwrap_or("").chars().take(200).collect::<String>(),
+        "content": truncate_words(memory.content.as_deref().unwrap_or(""), 200),
         "author": memory.author,
         "source": memory.source,
         "created_at": memory.created_at.to_rfc3339()
     }))?)
+}
+
+/// Truncate to at most `max` chars, cutting at a word boundary.
+fn truncate_words(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max).collect();
+    match cut.rfind(char::is_whitespace) {
+        // Only back up to the boundary when it doesn't cost too much text
+        Some(i) if i > max * 3 / 4 => format!("{}…", cut[..i].trim_end()),
+        _ => format!("{}…", cut.trim_end()),
+    }
 }
 
 async fn execute_memory_search(state: &AppState, args: Value) -> Result<String> {
@@ -1542,33 +1555,68 @@ async fn execute_memory_search(state: &AppState, args: Value) -> Result<String> 
             }
             true
         })
-        .take(params.limit)
         .collect();
 
-    let results_json: Vec<_> = filtered_results
-        .iter()
-        .map(|r| {
-            let mut obj = serde_json::json!({
-                "id": r.memory.id,
-                "title": r.memory.title,
-                "content": r.memory.content.as_deref().unwrap_or("").chars().take(300).collect::<String>(),
-                "author": r.memory.author,
-                "source": r.memory.source,
-                "score": r.score,
-                "file_path": r.memory.file_path,
-                "created_at": r.memory.created_at.to_rfc3339(),
-                "updated_at": r.memory.updated_at.to_rfc3339()
-            });
-            // Include line range for chunk memories
-            if let Some(line_start) = r.memory.line_start {
-                obj["line_start"] = serde_json::json!(line_start);
+    let render = |r: &crate::models::MemorySearchResult| {
+        let mut obj = serde_json::json!({
+            "id": r.memory.id,
+            "title": r.memory.title,
+            "content": truncate_words(r.memory.content.as_deref().unwrap_or(""), 300),
+            "author": r.memory.author,
+            "source": r.memory.source,
+            "score": r.score,
+            "file_path": r.memory.file_path,
+            "created_at": r.memory.created_at.to_rfc3339(),
+            "updated_at": r.memory.updated_at.to_rfc3339()
+        });
+        // Include line range for chunk memories
+        if let Some(line_start) = r.memory.line_start {
+            obj["line_start"] = serde_json::json!(line_start);
+        }
+        if let Some(line_end) = r.memory.line_end {
+            obj["line_end"] = serde_json::json!(line_end);
+        }
+        obj
+    };
+
+    // Group same-file hits: the best hit per file stays top-level, up to
+    // five more nest under it as related_sections, and the freed slots let
+    // hits from other files surface within the limit.
+    const MAX_RELATED_SECTIONS: usize = 5;
+    let mut results_json: Vec<serde_json::Value> = Vec::new();
+    let mut by_file: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for r in &filtered_results {
+        match r.memory.file_path.as_deref() {
+            Some(path) => {
+                if let Some(&idx) = by_file.get(path) {
+                    if let Some(related) = results_json[idx]["related_sections"].as_array_mut() {
+                        if related.len() < MAX_RELATED_SECTIONS {
+                            related.push(render(r));
+                        }
+                    }
+                } else if results_json.len() < params.limit {
+                    by_file.insert(path.to_string(), results_json.len());
+                    let mut obj = render(r);
+                    obj["related_sections"] = serde_json::json!([]);
+                    results_json.push(obj);
+                }
             }
-            if let Some(line_end) = r.memory.line_end {
-                obj["line_end"] = serde_json::json!(line_end);
+            None => {
+                if results_json.len() < params.limit {
+                    results_json.push(render(r));
+                }
             }
-            obj
-        })
-        .collect();
+        }
+    }
+    // Drop empty related_sections arrays for cleaner output
+    for obj in results_json.iter_mut() {
+        let empty = obj["related_sections"]
+            .as_array()
+            .is_some_and(|a| a.is_empty());
+        if empty {
+            obj.as_object_mut().map(|m| m.remove("related_sections"));
+        }
+    }
 
     Ok(serde_json::to_string_pretty(&serde_json::json!({
         "project": project.slug,
@@ -1832,7 +1880,7 @@ async fn execute_memory_update(state: &AppState, args: Value) -> Result<String> 
     Ok(serde_json::to_string_pretty(&serde_json::json!({
         "id": updated.id,
         "title": updated.title,
-        "content": updated.content.as_deref().unwrap_or("").chars().take(200).collect::<String>(),
+        "content": truncate_words(updated.content.as_deref().unwrap_or(""), 200),
         "author": updated.author,
         "source": updated.source,
         "tags": updated.tags_vec(),
