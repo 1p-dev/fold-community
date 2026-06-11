@@ -31,10 +31,121 @@
 //! ```
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeZone, Utc};
 use git2::{Cred, FetchOptions, RemoteCallbacks, Repository as GitRepo, Sort};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
+
+/// Absolute ceiling for a clone operation. On a true hang the blocking
+/// thread may outlive this, but the job is unstuck and the stall detector
+/// aborts dead transfers long before.
+const CLONE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Absolute ceiling for a pull/sync operation.
+const PULL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Abort a transfer when no bytes or objects arrive for this long.
+const TRANSFER_STALL: Duration = Duration::from_secs(120);
+
+/// A .git lock file older than this is treated as abandoned (left behind by
+/// a process killed mid-operation, e.g. a deploy restart) and removed.
+const STALE_LOCK_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Build remote callbacks with token auth and a stall detector.
+///
+/// libgit2 has no socket timeouts: a dead connection otherwise blocks the
+/// worker thread indefinitely. The transfer-progress callback aborts the
+/// transfer when no progress arrives within [`TRANSFER_STALL`].
+fn auth_callbacks(token: String) -> RemoteCallbacks<'static> {
+    let mut callbacks = RemoteCallbacks::new();
+    callbacks.credentials(move |_url, _username_from_url, _allowed_types| {
+        // Use token as password with x-access-token as username (works for GitHub)
+        Cred::userpass_plaintext("x-access-token", &token)
+    });
+    let mut last = (0usize, 0usize, Instant::now());
+    callbacks.transfer_progress(move |p| {
+        let cur = (p.received_objects(), p.received_bytes());
+        if cur != (last.0, last.1) {
+            last = (cur.0, cur.1, Instant::now());
+        } else if last.2.elapsed() > TRANSFER_STALL {
+            warn!(
+                stall_secs = TRANSFER_STALL.as_secs(),
+                "Git transfer stalled, aborting"
+            );
+            return false;
+        }
+        true
+    });
+    callbacks
+}
+
+/// Remove abandoned .git lock files.
+///
+/// A process killed mid-operation (deploy restart, OOM kill) leaves lock
+/// files that make every subsequent git operation fail. Locks older than
+/// [`STALE_LOCK_AGE`] cannot belong to a live operation.
+fn clear_stale_locks(repo_path: &Path) {
+    for name in [
+        "index.lock",
+        "HEAD.lock",
+        "FETCH_HEAD.lock",
+        "shallow.lock",
+        "config.lock",
+    ] {
+        let lock = repo_path.join(".git").join(name);
+        let Ok(meta) = std::fs::metadata(&lock) else {
+            continue;
+        };
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .map(|age| age > STALE_LOCK_AGE)
+            .unwrap_or(false);
+        if stale {
+            match std::fs::remove_file(&lock) {
+                Ok(()) => warn!(lock = %lock.display(), "Removed stale git lock file"),
+                Err(e) => warn!(lock = %lock.display(), error = %e, "Failed to remove stale git lock"),
+            }
+        }
+    }
+}
+
+/// Remove untracked files left behind by rebases, aborted merges, or crashes.
+///
+/// Indexing clones are read-only mirrors — local changes are never wanted.
+/// Fold's own metadata directories (fold/, .fold/) are preserved.
+fn clean_untracked(repo: &GitRepo, repo_path: &Path) -> usize {
+    let mut opts = git2::StatusOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .include_ignored(false);
+    let statuses = match repo.statuses(Some(&mut opts)) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!(error = %e, "Failed to read git status for untracked cleanup");
+            return 0;
+        }
+    };
+    let mut removed = 0usize;
+    for entry in statuses.iter() {
+        if !entry.status().contains(git2::Status::WT_NEW) {
+            continue;
+        }
+        let Some(path) = entry.path() else { continue };
+        if path.starts_with("fold/") || path.starts_with(".fold/") {
+            continue;
+        }
+        if std::fs::remove_file(repo_path.join(path)).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        info!(removed, "Cleaned untracked files from indexing clone");
+    }
+    removed
+}
 
 // ============================================================================
 // Error Types
@@ -115,8 +226,10 @@ impl GitLocalService {
 
     /// Clone a repository to a local path.
     ///
-    /// Returns the path to the cloned repository. If the repository already exists
-    /// and is valid, it will pull the latest changes instead.
+    /// Returns the path to the cloned repository. If the repository already
+    /// exists and is valid, it is synced to the remote instead. A sync that
+    /// fails with repository damage (corruption, broken refs) falls back to
+    /// removing the clone and starting fresh.
     pub async fn clone_repo(
         &self,
         project_slug: &str,
@@ -128,15 +241,37 @@ impl GitLocalService {
     ) -> Result<PathBuf> {
         let local_path = self.get_repo_path(project_slug, owner, repo);
 
-        // If directory exists and is a valid git repo, just pull instead
         if local_path.exists() {
             if Self::is_valid_repo(&local_path) {
                 info!(
                     path = %local_path.display(),
-                    "Repository already exists, pulling instead"
+                    "Repository already exists, syncing instead"
                 );
-                self.pull_repo(&local_path, branch, token, provider).await?;
-                return Ok(local_path);
+                match self.pull_repo(&local_path, branch, token, provider).await {
+                    Ok(()) => return Ok(local_path),
+                    Err(e) => {
+                        // Sticky failures (corruption, broken refs/index) are
+                        // cheaper to fix with a fresh clone than to diagnose.
+                        // Auth/network/timeout errors propagate — recloning
+                        // would not fix those.
+                        let msg = e.to_string().to_lowercase();
+                        let recloneable = msg.contains("corrupt")
+                            || msg.contains("invalid object")
+                            || msg.contains("odb")
+                            || msg.contains("object not found")
+                            || msg.contains("reference")
+                            || msg.contains("index");
+                        if !recloneable {
+                            return Err(e);
+                        }
+                        warn!(
+                            path = %local_path.display(),
+                            error = %e,
+                            "Sync failed with repository damage, re-cloning fresh"
+                        );
+                        tokio::fs::remove_dir_all(&local_path).await?;
+                    }
+                }
             } else {
                 // Directory exists but is not a valid git repo, remove it
                 warn!(
@@ -171,15 +306,9 @@ impl GitLocalService {
         let token = token.to_string();
         let branch = branch.to_string();
 
-        tokio::task::spawn_blocking(move || {
-            let mut callbacks = RemoteCallbacks::new();
-            callbacks.credentials(move |_url, _username_from_url, _allowed_types| {
-                // Use token as password with x-access-token as username (works for GitHub)
-                Cred::userpass_plaintext("x-access-token", &token)
-            });
-
+        let handle = tokio::task::spawn_blocking(move || {
             let mut fetch_opts = FetchOptions::new();
-            fetch_opts.remote_callbacks(callbacks);
+            fetch_opts.remote_callbacks(auth_callbacks(token));
 
             let mut builder = git2::build::RepoBuilder::new();
             builder.fetch_options(fetch_opts);
@@ -188,11 +317,22 @@ impl GitLocalService {
             builder.clone(&url, &local_path_clone)?;
 
             Ok::<PathBuf, Error>(local_path_clone)
-        })
-        .await?
+        });
+
+        match tokio::time::timeout(CLONE_TIMEOUT, handle).await {
+            Ok(join) => join?,
+            Err(_) => Err(Error::Internal(format!(
+                "Clone timed out after {}s",
+                CLONE_TIMEOUT.as_secs()
+            ))),
+        }
     }
 
-    /// Pull the latest changes for a repository.
+    /// Sync the clone to exactly match the remote branch.
+    ///
+    /// Indexing clones are read-only mirrors: fetch, hard-reset to the
+    /// fetched commit (handles force-pushes and rebases uniformly), then
+    /// remove untracked leftovers. Local changes are never preserved.
     pub async fn pull_repo(
         &self,
         local_path: &Path,
@@ -207,66 +347,52 @@ impl GitLocalService {
         info!(
             path = %repo_path.display(),
             branch,
-            "Pulling repository"
+            "Syncing repository to remote"
         );
 
-        tokio::task::spawn_blocking(move || {
+        let handle = tokio::task::spawn_blocking(move || {
+            // A process killed mid-operation leaves locks that fail every
+            // future sync — clear abandoned ones first.
+            clear_stale_locks(&repo_path);
+
             let repo = GitRepo::open(&repo_path)?;
 
-            // Set up callbacks for authentication
-            let mut callbacks = RemoteCallbacks::new();
-            callbacks.credentials(move |_url, _username_from_url, _allowed_types| {
-                Cred::userpass_plaintext("x-access-token", &token)
-            });
-
             let mut fetch_opts = FetchOptions::new();
-            fetch_opts.remote_callbacks(callbacks);
+            fetch_opts.remote_callbacks(auth_callbacks(token));
+            // Drop remote-tracking refs that were deleted upstream
+            fetch_opts.prune(git2::FetchPrune::On);
 
-            // Find origin remote
             let mut remote = repo.find_remote("origin")?;
-
-            // Fetch the branch
             remote.fetch(&[&branch], Some(&mut fetch_opts), None)?;
 
-            // Get the fetch head
             let fetch_head = repo.find_reference("FETCH_HEAD")?;
-
             let fetch_commit = repo.reference_to_annotated_commit(&fetch_head)?;
+            let target = fetch_commit.id();
+            let commit = repo.find_commit(target)?;
 
-            // Do a fast-forward merge
-            let (analysis, _) = repo.merge_analysis(&[&fetch_commit])?;
+            // Point the local branch at the fetched commit unconditionally —
+            // fast-forward, force-push and rebase all end up identical.
+            let refname = format!("refs/heads/{}", branch);
+            repo.reference(&refname, target, true, "fold: sync to remote")?;
+            repo.set_head(&refname)?;
 
-            if analysis.is_up_to_date() {
-                debug!("Repository is up to date");
-                return Ok(());
-            }
+            // Hard reset: index and worktree exactly match the commit
+            repo.reset(commit.as_object(), git2::ResetType::Hard, None)?;
 
-            if analysis.is_fast_forward() {
-                // Get the reference for the branch
-                let refname = format!("refs/heads/{}", branch);
-                let mut reference = repo.find_reference(&refname)?;
+            // Remove untracked leftovers (aborted merges, rebase debris)
+            clean_untracked(&repo, &repo_path);
 
-                // Fast-forward
-                reference.set_target(fetch_commit.id(), "Fast-forward")?;
+            info!(commit = %target, "Synced clone to remote branch");
+            Ok::<(), Error>(())
+        });
 
-                // Checkout the updated tree
-                repo.checkout_head(Some(git2::build::CheckoutBuilder::default().force()))?;
-
-                info!("Fast-forwarded to latest commit");
-            } else {
-                // For non-fast-forward cases, just reset to the remote branch
-                // This discards local changes, which is fine for an indexing clone
-                let obj = fetch_commit.id();
-                let commit = repo.find_commit(obj)?;
-
-                repo.reset(commit.as_object(), git2::ResetType::Hard, None)?;
-
-                info!("Reset to latest commit (non-fast-forward)");
-            }
-
-            Ok(())
-        })
-        .await?
+        match tokio::time::timeout(PULL_TIMEOUT, handle).await {
+            Ok(join) => join?,
+            Err(_) => Err(Error::Internal(format!(
+                "Pull timed out after {}s",
+                PULL_TIMEOUT.as_secs()
+            ))),
+        }
     }
 
     /// Get the current HEAD commit SHA.

@@ -993,6 +993,33 @@ impl JobWorker {
             project.root_path.clone()
         };
 
+        // Self-heal root_path: a repo owner/name change moves the clone
+        // directory (the old clone becomes a fossil), but the stored
+        // root_path keeps pointing at it — and everything that reads
+        // root_path (status file counts, health checks) then lies.
+        if project.root_path != local_path {
+            match db::update_project_root_path(&self.inner.db, &project.id, &local_path).await {
+                Ok(_) => {
+                    info!(
+                        job_id,
+                        project = %project.full_name(),
+                        old = %project.root_path,
+                        new = %local_path,
+                        "Updated stale project root_path"
+                    );
+                    self.log_job(
+                        job_id,
+                        LogLevel::Info,
+                        &format!("Updated stale root_path to {}", local_path),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    warn!(job_id, error = %e, "Failed to update project root_path");
+                }
+            }
+        }
+
         self.reindex_from_local(job_id, &project, &local_path, retry_count, force)
             .await
     }
@@ -1165,8 +1192,11 @@ impl JobWorker {
                     job_id,
                     LogLevel::Info,
                     &format!(
-                        "Reindex complete: {} files indexed, {} skipped, {} errors",
-                        result.indexed_files, result.skipped_files, result.errors
+                        "Reindex complete: {} files indexed, {} skipped, {} errors, {} orphaned paths removed",
+                        result.indexed_files,
+                        result.skipped_files,
+                        result.errors,
+                        result.orphans_removed
                     ),
                 )
                 .await?;

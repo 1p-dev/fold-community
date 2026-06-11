@@ -854,6 +854,25 @@ pub async fn count_distinct_indexed_files(pool: &DbPool, project_id: &str) -> Re
     Ok(count)
 }
 
+/// List all distinct file paths that have file-source memories for a project.
+///
+/// Used by orphan cleanup after a full reindex: paths present here but
+/// absent from the walk belong to deleted, renamed, or newly-excluded
+/// files. Only `source = 'file'` rows — agent, git, and session memories
+/// are never cleanup candidates.
+pub async fn list_distinct_indexed_file_paths(
+    pool: &DbPool,
+    project_id: &str,
+) -> Result<Vec<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT file_path FROM memories WHERE project_id = ? AND file_path IS NOT NULL AND source = 'file'",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(p,)| p).collect())
+}
+
 /// Get the most recently created memory for a project.
 pub async fn get_latest_project_memory(pool: &DbPool, project_id: &str) -> Result<Memory> {
     sqlx::query_as::<_, Memory>(

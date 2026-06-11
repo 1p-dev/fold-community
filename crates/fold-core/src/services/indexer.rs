@@ -223,6 +223,9 @@ pub struct IndexResult {
     pub indexed_files: usize,
     pub skipped_files: usize,
     pub errors: usize,
+    /// File paths whose memories were removed because the file no longer
+    /// exists in the walk (deleted, renamed, or newly excluded).
+    pub orphans_removed: usize,
     pub duration_seconds: f64,
 }
 
@@ -374,6 +377,7 @@ impl IndexerService {
             indexed_files: 0,
             skipped_files: 0,
             errors: 0,
+            orphans_removed: 0,
             duration_seconds: 0.0,
         };
 
@@ -392,6 +396,18 @@ impl IndexerService {
         let files = self
             .find_files(&root, &index_patterns, &ignore_patterns)
             .await?;
+
+        // Normalised relative paths of every file in this walk — kept for
+        // orphan cleanup after a complete pass.
+        let walked_paths: std::collections::HashSet<String> = files
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
 
         stats.total_files = files.len();
         info!(
@@ -476,6 +492,52 @@ impl IndexerService {
         stats.indexed_files = indexed_count.load(Ordering::Relaxed);
         stats.skipped_files = skipped_count.load(Ordering::Relaxed);
         stats.errors = error_count.load(Ordering::Relaxed);
+
+        // Orphan cleanup: remove memories for files no longer in the walk
+        // (deleted, renamed, or newly excluded). Strictly guarded:
+        // - only after a COMPLETE pass — a cancelled run must never treat
+        //   unvisited files as orphans;
+        // - only when the walk saw at least one file — an empty walk usually
+        //   means a missing mount or broken clone, not an empty project.
+        if !cancel.load(Ordering::Relaxed) && !walked_paths.is_empty() {
+            match self.memory_service.list_indexed_file_paths(&project.id).await {
+                Ok(db_paths) => {
+                    let orphans: Vec<String> = db_paths
+                        .into_iter()
+                        .filter(|p| !walked_paths.contains(p))
+                        .collect();
+                    for path in &orphans {
+                        match self
+                            .memory_service
+                            .delete_by_file_path(&project.id, &project.slug, path)
+                            .await
+                        {
+                            Ok(deleted) => {
+                                debug!(file = %path, deleted, "Removed orphaned file memories");
+                                stats.orphans_removed += 1;
+                            }
+                            Err(e) => {
+                                warn!(file = %path, error = %e, "Failed to remove orphaned file memories");
+                            }
+                        }
+                    }
+                    if stats.orphans_removed > 0 {
+                        info!(
+                            project = %project.slug,
+                            orphans = stats.orphans_removed,
+                            "Orphan cleanup removed memories for files no longer in the tree"
+                        );
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        project = %project.slug,
+                        error = %e,
+                        "Orphan cleanup skipped: failed to list indexed paths"
+                    );
+                }
+            }
+        }
 
         let duration = (Utc::now() - start_time).num_milliseconds() as f64 / 1000.0;
         stats.duration_seconds = duration;

@@ -941,6 +941,13 @@ Return JSON:
         Ok(row.and_then(|(hash,)| hash))
     }
 
+    /// List all distinct file paths that have file-source memories.
+    ///
+    /// Used by orphan cleanup after a full reindex.
+    pub async fn list_indexed_file_paths(&self, project_id: &str) -> Result<Vec<String>> {
+        crate::db::list_distinct_indexed_file_paths(&self.db, project_id).await
+    }
+
     /// Get a memory without updating access tracking (for internal use).
     async fn get_without_tracking(
         &self,

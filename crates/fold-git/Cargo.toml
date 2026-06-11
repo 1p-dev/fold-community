@@ -8,7 +8,7 @@ license = "MIT"
 [dependencies]
 git2 = "0.18"
 chrono = { version = "0.4", features = ["serde"] }
-tokio = { version = "1", features = ["fs", "process", "rt-multi-thread"] }
+tokio = { version = "1", features = ["fs", "process", "rt-multi-thread", "time"] }
 tracing = "0.1"
 thiserror = "1"
 

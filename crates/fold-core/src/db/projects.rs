@@ -827,6 +827,33 @@ pub async fn update_project_indexed(
     .ok_or_else(|| Error::NotFound(format!("Project not found: {}", project_id)))
 }
 
+/// Update a project's root path.
+///
+/// Used to self-heal after a repo owner/name change moves the clone
+/// directory: the stored root_path otherwise keeps pointing at the old
+/// (fossil) clone, and everything that reads it — status file counts,
+/// health checks — lies.
+pub async fn update_project_root_path(
+    pool: &DbPool,
+    project_id: &str,
+    root_path: &str,
+) -> Result<Project> {
+    sqlx::query_as::<_, Project>(
+        r#"
+        UPDATE projects SET
+            root_path = ?,
+            updated_at = datetime('now')
+        WHERE id = ?
+        RETURNING *
+        "#,
+    )
+    .bind(root_path)
+    .bind(project_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("Project not found: {}", project_id)))
+}
+
 /// Update project after sync.
 pub async fn update_project_sync(
     pool: &DbPool,
