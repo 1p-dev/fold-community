@@ -239,6 +239,8 @@ impl LlmService {
     pub async fn new(db: DbPool, config: &LlmConfig) -> Result<Self> {
         let client = Client::builder()
             .timeout(Duration::from_secs(60))
+            // Identify Fold traffic to proxies and upstream providers
+            .user_agent(concat!("fold/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("Failed to create HTTP client");
 
@@ -324,6 +326,8 @@ impl LlmService {
     pub fn from_config(config: &LlmConfig) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(60))
+            // Identify Fold traffic to proxies and upstream providers
+            .user_agent(concat!("fold/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("Failed to create HTTP client");
 
