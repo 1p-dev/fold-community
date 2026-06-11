@@ -193,6 +193,9 @@ pub async fn create_link(pool: &DbPool, input: CreateLink) -> Result<MemoryLink>
             confidence, context, change_type, additions, deletions
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(source_id, target_id, link_type) DO UPDATE SET
+            confidence = COALESCE(excluded.confidence, memory_links.confidence),
+            context = COALESCE(excluded.context, memory_links.context)
         RETURNING *
         "#,
     )

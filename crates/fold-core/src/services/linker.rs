@@ -528,6 +528,7 @@ impl LinkerService {
                 id, project_id, source_id, target_id, link_type,
                 created_by, confidence, context, created_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_id, target_id, link_type) DO NOTHING
             "#,
         )
         .bind(&link.id)
