@@ -21,7 +21,8 @@ repository = "https://github.com/1p-dev/fold-community"
 # Will be populated as we extract crates
 
 [profile.release]
-lto = true
+# Thin LTO: close to fat LTO at runtime, much faster final link
+lto = "thin"
 codegen-units = 1
 opt-level = 3
 strip = true

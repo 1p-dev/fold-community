@@ -6,8 +6,9 @@
 #
 # Build with: docker buildx build ...  or  DOCKER_BUILDKIT=1 docker build ...
 
-FROM rust:1.85-bookworm AS chef
-RUN cargo install cargo-chef --locked
+# Prebuilt cargo-chef binary: no install step, and immune to cargo-chef
+# releases raising their MSRV past the pinned toolchain
+FROM lukemathwalker/cargo-chef:latest-rust-1.88-bookworm AS chef
 WORKDIR /app
 
 # ============================================================================
@@ -39,7 +40,6 @@ COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/app/target \
-    cargo build --release --lib -p fold-core && \
     cargo build --release --bin fold-core && \
     # Copy binary out of cache mount before it's unmounted
     cp /app/target/release/fold-core /tmp/fold-core

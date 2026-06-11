@@ -4,8 +4,9 @@
 # 2. Build dependencies (cached until Cargo.* changes)
 # 3. Build the application (only rebuilds when source changes)
 
-FROM rust:1.88-bookworm AS chef
-RUN cargo install cargo-chef --locked
+# Prebuilt cargo-chef binary: no install step, and immune to cargo-chef
+# releases raising their MSRV past the pinned toolchain
+FROM lukemathwalker/cargo-chef:latest-rust-1.88-bookworm AS chef
 WORKDIR /app
 
 # ============================================================================
@@ -31,8 +32,7 @@ RUN cargo chef cook --release --recipe-path recipe.json -p fold-core
 # Copy source and build (dependencies already compiled)
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --release --lib -p fold-core && \
-    cargo build --release --bin fold-core
+RUN cargo build --release --bin fold-core
 
 # ============================================================================
 # Runtime stage (minimal final image)
