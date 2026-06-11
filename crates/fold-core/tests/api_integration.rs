@@ -131,6 +131,7 @@ async fn build_test_state(pool: DbPool) -> AppState {
     let auth_config = AuthConfig {
         providers: std::collections::HashMap::new(),
         bootstrap_token: None,
+        admin_api_key: None,
     };
 
     // Initialize services (some will be mocked/stubbed)

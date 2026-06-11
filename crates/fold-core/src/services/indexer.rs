@@ -344,12 +344,16 @@ impl IndexerService {
     }
 
     /// Index a project's codebase.
+    ///
+    /// `force` bypasses content-hash change detection so every file is
+    /// re-summarised and re-embedded (e.g. after a chunker change).
     pub async fn index_project(
         &self,
         project: &Project,
         author: Option<&str>,
         progress: Option<ProgressCallback>,
         cancel: Option<CancellationFlag>,
+        force: bool,
     ) -> Result<IndexResult> {
         let root_path = project
             .root_path
@@ -394,6 +398,7 @@ impl IndexerService {
             project = %project.slug,
             files = files.len(),
             concurrency = self.concurrency_limit,
+            force,
             rss = %rss_label(),
             "MEMORY_PROFILE: index_project start"
         );
@@ -428,7 +433,7 @@ impl IndexerService {
                     }
 
                     match self
-                        .index_file(&file_path, &project, &root, author.as_deref())
+                        .index_file(&file_path, &project, &root, author.as_deref(), force)
                         .await
                     {
                         Ok(indexed) => {
@@ -618,15 +623,19 @@ impl IndexerService {
     /// Index a single file.
     ///
     /// Uses content hash for:
-    /// 1. Change detection - skip unchanged files
+    /// 1. Change detection - skip unchanged files (bypassed when `force` is set)
     /// 2. Memory ID - derive from first 16 chars of hash
     /// 3. Fold storage path - fold/a/b/hash.md
+    ///
+    /// `force` re-summarises and re-embeds the file even when its content
+    /// hash is unchanged — used for full re-chunks after chunker changes.
     pub async fn index_file(
         &self,
         file_path: &Path,
         project: &Project,
         root: &Path,
         author: Option<&str>,
+        force: bool,
     ) -> Result<bool> {
         let content = fs::read_to_string(file_path).await.map_err(|e| {
             Error::Internal(format!("Failed to read {}: {}", file_path.display(), e))
@@ -664,47 +673,51 @@ impl IndexerService {
         // Generate stable memory ID from path (consistent across machines, survives content changes)
         let memory_id = Self::path_hash(&project.slug, &rel_path);
 
-        // Check if file has changed using in-memory cache
-        {
-            let hashes = self.file_hashes.read().await;
-            if let Some(project_hashes) = hashes.get(&project.slug) {
-                if project_hashes.get(&rel_path) == Some(&content_hash_value) {
-                    debug!(file = %rel_path, "Skipping unchanged file (cache hit)");
-                    return Ok(false);
+        if force {
+            debug!(file = %rel_path, "Force mode: bypassing content-hash change detection");
+        } else {
+            // Check if file has changed using in-memory cache
+            {
+                let hashes = self.file_hashes.read().await;
+                if let Some(project_hashes) = hashes.get(&project.slug) {
+                    if project_hashes.get(&rel_path) == Some(&content_hash_value) {
+                        debug!(file = %rel_path, "Skipping unchanged file (cache hit)");
+                        return Ok(false);
+                    }
                 }
             }
-        }
 
-        // Check if memory already exists in database with the same content hash.
-        // This survives server restarts (unlike the in-memory cache above).
-        match self
-            .memory_service
-            .get_content_hash(&project.id, &memory_id)
-            .await
-        {
-            Ok(Some(existing_hash)) => {
-                if existing_hash == content_hash_value {
-                    debug!(file = %rel_path, "Skipping unchanged file (db hit)");
-                    // Populate the in-memory cache so subsequent checks are faster
-                    let mut hashes = self.file_hashes.write().await;
-                    let project_hashes = hashes
-                        .entry(project.slug.clone())
-                        .or_insert_with(HashMap::new);
-                    project_hashes.insert(rel_path, content_hash_value);
-                    return Ok(false);
-                } else {
-                    debug!(file = %rel_path, "Content hash changed, re-indexing file");
+            // Check if memory already exists in database with the same content hash.
+            // This survives server restarts (unlike the in-memory cache above).
+            match self
+                .memory_service
+                .get_content_hash(&project.id, &memory_id)
+                .await
+            {
+                Ok(Some(existing_hash)) => {
+                    if existing_hash == content_hash_value {
+                        debug!(file = %rel_path, "Skipping unchanged file (db hit)");
+                        // Populate the in-memory cache so subsequent checks are faster
+                        let mut hashes = self.file_hashes.write().await;
+                        let project_hashes = hashes
+                            .entry(project.slug.clone())
+                            .or_insert_with(HashMap::new);
+                        project_hashes.insert(rel_path, content_hash_value);
+                        return Ok(false);
+                    } else {
+                        debug!(file = %rel_path, "Content hash changed, re-indexing file");
+                    }
                 }
-            }
-            Ok(None) => {
-                debug!(file = %rel_path, "New file, no existing memory in DB");
-            }
-            Err(e) => {
-                warn!(
-                    file = %rel_path,
-                    error = %e,
-                    "Error checking content hash, proceeding with indexing"
-                );
+                Ok(None) => {
+                    debug!(file = %rel_path, "New file, no existing memory in DB");
+                }
+                Err(e) => {
+                    warn!(
+                        file = %rel_path,
+                        error = %e,
+                        "Error checking content hash, proceeding with indexing"
+                    );
+                }
             }
         }
 
@@ -752,6 +765,7 @@ impl IndexerService {
         author: Option<&str>,
     ) -> Result<bool> {
         let file_rss_start = process_memory_mb().unwrap_or(0.0);
+        let file_start = std::time::Instant::now();
         info!(
             file = %rel_path,
             size = content.len(),
@@ -783,7 +797,9 @@ impl IndexerService {
             rss = %rss_label(),
             "MEMORY_PROFILE: before chunking"
         );
+        let chunk_start = std::time::Instant::now();
         let mut code_chunks = self.chunker.chunk(content, language);
+        let chunk_ms = chunk_start.elapsed().as_millis() as u64;
         if code_chunks.is_empty() {
             warn!(file = %rel_path, "File produced no chunks");
 
@@ -830,11 +846,13 @@ impl IndexerService {
             file = %rel_path,
             chunks = total_chunks,
             chunks_bytes = chunks_content_bytes,
+            chunk_ms,
             rss = %rss_label(),
             "MEMORY_PROFILE: after chunking"
         );
 
         // Step 2: LLM summarises each chunk
+        let summarise_start = std::time::Instant::now();
         let mut chunk_summaries: Vec<(String, String)> = Vec::with_capacity(total_chunks);
         for (i, chunk) in code_chunks.iter().enumerate() {
             match self
@@ -863,11 +881,14 @@ impl IndexerService {
             }
         }
 
+        let summarise_ms = summarise_start.elapsed().as_millis() as u64;
         let summaries_bytes: usize = chunk_summaries.iter().map(|(t, s)| t.len() + s.len()).sum();
         info!(
             file = %rel_path,
             chunks = total_chunks,
             summaries_bytes,
+            summarise_ms,
+            avg_ms_per_chunk = if total_chunks > 0 { summarise_ms / total_chunks as u64 } else { 0 },
             rss = %rss_label(),
             "MEMORY_PROFILE: after chunk summarisation"
         );
@@ -882,6 +903,7 @@ impl IndexerService {
         }
 
         // Step 4: LLM produces overall file summary from chunk summaries
+        let file_summary_start = std::time::Instant::now();
         let code_summary = self
             .llm
             .summarize_large_file(
@@ -892,6 +914,8 @@ impl IndexerService {
                 total_chunks,
             )
             .await?;
+        let file_summary_ms = file_summary_start.elapsed().as_millis() as u64;
+        let store_start = std::time::Instant::now();
 
         let title = code_summary.title;
         let summary_content = code_summary.summary;
@@ -1094,6 +1118,11 @@ impl IndexerService {
             file = %rel_path,
             sentinel = has_sentinel,
             chunk_count = total_chunks,
+            chunk_ms,
+            summarise_ms,
+            file_summary_ms,
+            store_ms = store_start.elapsed().as_millis() as u64,
+            total_ms = file_start.elapsed().as_millis() as u64,
             rss = %rss_label(),
             rss_delta_mb = format!("{:+.1}", file_rss_delta),
             "MEMORY_PROFILE: file complete ({} + {} chunks)",

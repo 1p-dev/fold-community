@@ -26,6 +26,7 @@ use axum::{
 };
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::middleware::AuthUser;
@@ -256,6 +257,8 @@ pub enum JobStatus {
 pub struct ListJobsQuery {
     pub status: Option<String>,
     pub job_type: Option<String>,
+    /// Filter to a single project (accepts project id or slug).
+    pub project: Option<String>,
     #[serde(default)]
     pub offset: u32,
     #[serde(default = "default_limit")]
@@ -444,12 +447,40 @@ fn parse_status_filter(status: &Option<String>) -> Vec<crate::db::JobStatus> {
 
 /// List background jobs.
 ///
-/// GET /status/jobs
+/// GET /status/jobs (optionally ?project=<id-or-slug>)
 #[axum::debug_handler]
 async fn list_jobs(
     State(state): State<AppState>,
     axum::extract::Extension(auth): axum::extract::Extension<AuthUser>,
     Query(query): Query<ListJobsQuery>,
+) -> Result<Json<ListJobsResponse>> {
+    // Resolve the optional project filter (id or slug) to a project id
+    let project_id = match query.project.as_deref() {
+        Some(p) => Some(crate::db::get_project_by_id_or_slug(&state.db, p).await?.id),
+        None => None,
+    };
+    list_jobs_impl(state, auth, query, project_id).await
+}
+
+/// List background jobs for one project.
+///
+/// GET /projects/:id/jobs — convenience alias for /status/jobs?project=:id
+#[axum::debug_handler]
+pub(crate) async fn list_project_jobs(
+    State(state): State<AppState>,
+    axum::extract::Extension(auth): axum::extract::Extension<AuthUser>,
+    Path(id): Path<String>,
+    Query(query): Query<ListJobsQuery>,
+) -> Result<Json<ListJobsResponse>> {
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
+    list_jobs_impl(state, auth, query, Some(project.id)).await
+}
+
+async fn list_jobs_impl(
+    state: AppState,
+    auth: AuthUser,
+    query: ListJobsQuery,
+    project_id: Option<String>,
 ) -> Result<Json<ListJobsResponse>> {
     let limit = query.limit.min(100) as i64;
     let offset = query.offset as i64;
@@ -464,8 +495,15 @@ async fn list_jobs(
         .and_then(|t| crate::db::JobType::from_str(t));
 
     // Fetch jobs and counts in parallel
-    let jobs_fut = crate::db::list_jobs(&state.db, &db_statuses, db_job_type, limit, offset);
-    let total_fut = crate::db::count_jobs(&state.db, &db_statuses, db_job_type);
+    let jobs_fut = crate::db::list_jobs(
+        &state.db,
+        &db_statuses,
+        db_job_type,
+        project_id.as_deref(),
+        limit,
+        offset,
+    );
+    let total_fut = crate::db::count_jobs(&state.db, &db_statuses, db_job_type, project_id.as_deref());
     let counts_fut = crate::db::get_job_status_counts(&state.db);
 
     let (jobs, total, counts) = tokio::try_join!(jobs_fut, total_fut, counts_fut)?;

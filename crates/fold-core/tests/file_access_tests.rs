@@ -199,6 +199,7 @@ async fn build_test_state(pool: DbPool) -> AppState {
         AuthConfig {
             providers: std::collections::HashMap::new(),
             bootstrap_token: None,
+            admin_api_key: None,
         },
     );
     let providers = Arc::new(ProviderRegistry::with_defaults());

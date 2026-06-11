@@ -64,6 +64,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/:id", get(get_project))
         .route("/:id/stats", get(get_project_stats))
         .route("/:id/status", get(get_project_status))
+        .route("/:id/jobs", get(crate::api::status::list_project_jobs))
         .route("/:id/branches", get(list_project_branches))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -190,6 +191,14 @@ pub struct UpdateProjectRequest {
     pub include: Option<Vec<String>>,
     /// Glob patterns for files to exclude (replaces existing; additive on top of safety ignores)
     pub exclude: Option<Vec<String>>,
+}
+
+/// Optional body for POST /projects/:id/reindex.
+#[derive(Debug, Default, Deserialize)]
+pub struct ReindexRequest {
+    /// Bypass content-hash change detection and re-summarise every file.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// Project response.
@@ -2686,16 +2695,22 @@ pub struct SyncResponse {
 async fn reindex_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    body: Option<Json<ReindexRequest>>,
 ) -> Result<Json<ReindexResponse>> {
     // Verify project exists
     let project = crate::db::get_project(&state.db, &id).await?;
+
+    // `force` bypasses content-hash change detection: every file is
+    // re-summarised and re-embedded. Use after chunker/summariser changes.
+    let force = body.map(|Json(b)| b.force).unwrap_or(false);
 
     // Create background job for reindexing (deduplicated per project)
     let job_id = crate::models::new_id();
     let result = crate::db::create_project_job_deduplicated(
         &state.db,
         crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::ReindexRepo)
-            .with_project(&project.id),
+            .with_project(&project.id)
+            .with_payload(serde_json::json!({ "force": force })),
     )
     .await?;
 
@@ -2705,9 +2720,17 @@ async fn reindex_project(
             project_id = %project.id,
             project_slug = %project.slug,
             job_id = %job.id,
+            force,
             "Queued reindex job for project"
         );
-        format!("Reindex job queued for project {}", project.slug)
+        if force {
+            format!(
+                "Force reindex job queued for project {} (every file will be re-summarised)",
+                project.slug
+            )
+        } else {
+            format!("Reindex job queued for project {}", project.slug)
+        }
     } else {
         info!(
             project_id = %project.id,

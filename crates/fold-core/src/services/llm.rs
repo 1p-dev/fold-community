@@ -177,12 +177,16 @@ struct LlmResponse {
     candidates: Option<Vec<Candidate>>,     // Gemini format
     content: Option<Vec<AnthropicContent>>, // Anthropic format
     error: Option<LlmError>,
+    /// Anthropic: "max_tokens" when the output hit the token ceiling
+    stop_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Choice {
     message: Option<Message>,
     text: Option<String>,
+    /// OpenAI: "length" when the output hit the token ceiling
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,6 +197,9 @@ struct Message {
 #[derive(Debug, Deserialize)]
 struct Candidate {
     content: CandidateContent,
+    /// Gemini: "MAX_TOKENS" when the output hit the token ceiling
+    #[serde(rename = "finishReason")]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -468,8 +475,18 @@ impl LlmService {
                 continue;
             }
 
+            let call_start = Instant::now();
             match self.try_provider(provider, prompt, max_tokens).await {
                 Ok(response) => {
+                    debug!(
+                        provider = %provider.name,
+                        model = %provider.model,
+                        latency_ms = call_start.elapsed().as_millis() as u64,
+                        prompt_chars = prompt.len(),
+                        response_chars = response.len(),
+                        max_tokens,
+                        "LLM completion succeeded"
+                    );
                     // Update last used timestamp
                     if !provider.id.is_empty() {
                         if let Some(ref db) = self.inner.db {
@@ -765,9 +782,23 @@ impl LlmService {
             return Err(Error::Llm(error.message));
         }
 
+        // Truncation is silent otherwise: a JSON-returning prompt cut off by
+        // max_tokens produces unparseable output and an empty-summary fallback
+        // downstream, with no signal as to why. Surface it loudly here.
+        let warn_truncated = |reason: &str| {
+            warn!(
+                provider,
+                finish_reason = reason,
+                "LLM output truncated by max_tokens; downstream JSON parsing may fail"
+            );
+        };
+
         // Try Anthropic format first
         if let Some(content) = response.content {
             if let Some(content_block) = content.first() {
+                if response.stop_reason.as_deref() == Some("max_tokens") {
+                    warn_truncated("max_tokens");
+                }
                 return Ok(content_block.text.clone());
             }
         }
@@ -776,6 +807,9 @@ impl LlmService {
         if let Some(candidates) = response.candidates {
             if let Some(candidate) = candidates.first() {
                 if let Some(part) = candidate.content.parts.first() {
+                    if candidate.finish_reason.as_deref() == Some("MAX_TOKENS") {
+                        warn_truncated("MAX_TOKENS");
+                    }
                     return Ok(part.text.clone());
                 }
             }
@@ -784,6 +818,9 @@ impl LlmService {
         // Try OpenAI format
         if let Some(choices) = response.choices {
             if let Some(choice) = choices.first() {
+                if choice.finish_reason.as_deref() == Some("length") {
+                    warn_truncated("length");
+                }
                 if let Some(message) = &choice.message {
                     return Ok(message.content.clone());
                 }

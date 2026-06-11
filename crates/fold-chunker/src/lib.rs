@@ -210,9 +210,11 @@ impl ChunkerService {
         let source = content.as_bytes();
 
         self.extract_nodes(&tree.root_node(), source, &interesting_types, &mut chunks);
+        let nodes_extracted = chunks.len();
 
         // Filter out tiny chunks
         chunks.retain(|c| c.end_line - c.start_line + 1 >= self.config.min_chunk_lines);
+        let after_filter = chunks.len();
 
         // Coalesce consecutive chunks up toward the target size. Without this
         // each small AST node (a 20-line function, a one-line export) becomes
@@ -220,6 +222,14 @@ impl ChunkerService {
         // ~max_chunk_lines sections cuts the per-file LLM round-trips and gives
         // the summariser more context per call.
         let chunks = self.coalesce_chunks(chunks, content);
+        debug!(
+            language = %language,
+            nodes_extracted,
+            after_filter,
+            after_coalesce = chunks.len(),
+            target_lines = self.config.max_chunk_lines,
+            "Chunk pipeline stage counts"
+        );
 
         // Split very large chunks
         let mut final_chunks = Vec::new();
@@ -239,7 +249,22 @@ impl ChunkerService {
             return self.chunk_lines(content);
         }
 
-        debug!(language = %language, chunks = final_chunks.len(), "AST chunking complete");
+        let max_span = final_chunks
+            .iter()
+            .map(|c| c.end_line - c.start_line + 1)
+            .max()
+            .unwrap_or(0);
+        let total_span: usize = final_chunks
+            .iter()
+            .map(|c| c.end_line - c.start_line + 1)
+            .sum();
+        debug!(
+            language = %language,
+            chunks = final_chunks.len(),
+            max_span,
+            avg_span = if final_chunks.is_empty() { 0 } else { total_span / final_chunks.len() },
+            "AST chunking complete"
+        );
         final_chunks
     }
 

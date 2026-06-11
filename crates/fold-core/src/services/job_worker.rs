@@ -873,7 +873,7 @@ impl JobWorker {
             match self
                 .inner
                 .indexer
-                .index_file(&full_path, &indexed_project, &local_path, Some("system"))
+                .index_file(&full_path, &indexed_project, &local_path, Some("system"), false)
                 .await
             {
                 Ok(_) => {
@@ -934,6 +934,15 @@ impl JobWorker {
         let job = db::get_job(&self.inner.db, job_id).await?;
         let retry_count = job.retry_count.unwrap_or(0);
 
+        // `force` in the job payload bypasses content-hash change detection,
+        // re-summarising every file (e.g. after a chunker change).
+        let force = job
+            .payload
+            .as_deref()
+            .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
+            .and_then(|v| v.get("force").and_then(|f| f.as_bool()))
+            .unwrap_or(false);
+
         let project_id = job
             .project_id
             .as_ref()
@@ -947,6 +956,7 @@ impl JobWorker {
             project = %project.full_name(),
             root_path = %project.root_path,
             retry_count,
+            force,
             "Full project reindex"
         );
 
@@ -983,7 +993,7 @@ impl JobWorker {
             project.root_path.clone()
         };
 
-        self.reindex_from_local(job_id, &project, &local_path, retry_count)
+        self.reindex_from_local(job_id, &project, &local_path, retry_count, force)
             .await
     }
 
@@ -994,6 +1004,7 @@ impl JobWorker {
         project: &db::Project,
         local_path: &str,
         retry_count: i32,
+        force: bool,
     ) -> Result<()> {
         use std::path::PathBuf;
 
@@ -1094,6 +1105,15 @@ impl JobWorker {
             .await?;
         }
 
+        if force {
+            self.log_job(
+                job_id,
+                LogLevel::Info,
+                "Force mode: bypassing change detection, re-summarising every file",
+            )
+            .await?;
+        }
+
         self.log_job(
             job_id,
             LogLevel::Info,
@@ -1126,6 +1146,7 @@ impl JobWorker {
                 Some("system"),
                 None,
                 Some(cancel_flag.clone()),
+                force,
             )
             .await;
 

@@ -39,10 +39,25 @@ Indexing jobs are **serialised per server** — only one project indexes at a ti
 ### Job list
 
 ```bash
+# All jobs (admins see everything; users see their accessible projects)
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/status/jobs
+
+# One project's jobs (v0.5.12+; accepts id or slug)
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/projects/$SLUG/jobs
+# Equivalent filter form (v0.5.12+)
+curl -H "Authorization: Bearer $TOKEN" "http://localhost:8765/status/jobs?project=$SLUG"
 ```
 
-Fields to watch: `status` (`queued`/`running`/`completed`/`failed`/`cancelled`), `progress` (files done / total), `error`, `started_at`, `finished_at`.
+Fields to watch: `status` (`pending`/`running`/`completed`/`failed`/`retry`/`cancelled`/`paused`), `progress` (percent), `processed_items`/`total_items`, `error`, `started_at`, `completed_at`.
+
+### Job details and logs
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/status/jobs/$JOB_ID
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/status/jobs/$JOB_ID/logs
+```
+
+The logs endpoint returns the worker's per-job log lines (start, pull, scan, force mode, errors) — the first place to look for a stuck or failed job.
 
 ### SSE event stream (real-time)
 
@@ -65,7 +80,7 @@ Returns `healthy` / `degraded` / `unhealthy` plus an `issues` list. Issues inclu
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" \
-  http://localhost:8765/projects/$SLUG/jobs/$JOB_ID/cancel
+  http://localhost:8765/status/jobs/$JOB_ID/cancel
 ```
 
 Cancellation is cooperative — the worker notices within ~2 s and stops between files.
@@ -101,7 +116,15 @@ Defence in depth (in case you see odd failures):
 
 ## Forcing a full reindex (ignoring cache)
 
-Pattern changes auto-trigger a fresh walk, but the content-hash cache still skips unchanged files. To force re-summarisation of every file, the supported path is to delete and recreate the project — there's no "ignore cache" flag. Confirm with the user before doing this.
+Pattern changes auto-trigger a fresh walk, but the content-hash cache still skips unchanged files. From v0.5.12 the reindex endpoint accepts a `force` flag that bypasses change detection and re-summarises every file (use after chunker or summariser changes):
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"force": true}' \
+  http://localhost:8765/projects/$SLUG/reindex
+```
+
+This re-runs the full LLM summarisation for the whole project — expensive on big repos, so confirm with the user before triggering it. On older versions the only path is to delete and recreate the project.
 
 ## Common stuck-job patterns
 

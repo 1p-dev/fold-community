@@ -1031,6 +1031,7 @@ pub async fn list_jobs(
     pool: &DbPool,
     statuses: &[JobStatus],
     job_type: Option<JobType>,
+    project_id: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Job>> {
@@ -1048,6 +1049,11 @@ pub async fn list_jobs(
     if let Some(t) = job_type {
         conditions.push("type = ?".to_string());
         bindings.push(t.as_str().to_string());
+    }
+
+    if let Some(pid) = project_id {
+        conditions.push("project_id = ?".to_string());
+        bindings.push(pid.to_string());
     }
 
     let where_clause = if conditions.is_empty() {
@@ -1301,6 +1307,7 @@ pub async fn count_jobs(
     pool: &DbPool,
     statuses: &[JobStatus],
     job_type: Option<JobType>,
+    project_id: Option<&str>,
 ) -> Result<i64> {
     let mut conditions = Vec::new();
     let mut bindings: Vec<String> = Vec::new();
@@ -1316,6 +1323,11 @@ pub async fn count_jobs(
     if let Some(t) = job_type {
         conditions.push("type = ?".to_string());
         bindings.push(t.as_str().to_string());
+    }
+
+    if let Some(pid) = project_id {
+        conditions.push("project_id = ?".to_string());
+        bindings.push(pid.to_string());
     }
 
     let where_clause = if conditions.is_empty() {
