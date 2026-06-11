@@ -1184,9 +1184,38 @@ impl JobWorker {
             }
         });
 
+        // Seed progress with the durable position so a restarted pass shows
+        // where the project actually is, instead of resetting to zero while
+        // the walk re-skips completed files. Force passes redo everything,
+        // so they genuinely start from zero.
+        let baseline: usize = if force {
+            0
+        } else {
+            self.inner
+                .memory
+                .list_indexed_file_paths(&project.id)
+                .await
+                .map(|paths| paths.len())
+                .unwrap_or(0)
+        };
+        if baseline > 0 {
+            let _ = db::update_job_progress(&self.inner.db, job_id, baseline as i32, 0).await;
+            self.log_job(
+                job_id,
+                LogLevel::Info,
+                &format!(
+                    "Resuming: ~{} files already indexed; fast skip-scan first",
+                    baseline
+                ),
+            )
+            .await?;
+        }
+
         // Report progress as the walk proceeds — reindex jobs previously
         // wrote nothing until completion and read as stalled in the UI.
-        // Throttled to every 10 files; DB write + SSE event off-thread.
+        // Reported position never drops below the seeded baseline (clamped
+        // to the walk total). Throttled to every 10 files; DB write + SSE
+        // event off-thread.
         let progress_db = self.inner.db.clone();
         let progress_events = self.inner.events.clone();
         let progress_job_id = job_id.to_string();
@@ -1197,6 +1226,7 @@ impl JobWorker {
                 if completed % 10 != 0 && completed != total {
                     return;
                 }
+                let reported = completed.max(baseline).min(total);
                 let db = progress_db.clone();
                 let events = progress_events.clone();
                 let jid = progress_job_id.clone();
@@ -1206,7 +1236,7 @@ impl JobWorker {
                     let _ = db::update_job_progress_with_total(
                         &db,
                         &jid,
-                        completed as i32,
+                        reported as i32,
                         0,
                         total as i32,
                     )
@@ -1216,7 +1246,7 @@ impl JobWorker {
                         "reindex_repo",
                         Some(&pid),
                         Some(&pname),
-                        completed as i32,
+                        reported as i32,
                         0,
                         Some(total as i32),
                     );
@@ -1310,7 +1340,7 @@ impl JobWorker {
         let commits = self
             .inner
             .github
-            .get_commits(owner, repo, Some(branch), None, 100, &access_token)
+            .get_commits(owner, repo, Some(branch), 100, 1, &access_token)
             .await
             .map_err(|e| Error::Internal(format!("Failed to get commits: {}", e)))?;
 
@@ -1393,81 +1423,192 @@ impl JobWorker {
         let branch = project.remote_branch.as_deref().unwrap_or("main");
         let access_token = self.resolve_project_token(&project).await?;
 
-        // Read limit from payload (default 100)
         let payload: serde_json::Value = job
             .payload
             .as_ref()
             .and_then(|p| serde_json::from_str(p).ok())
             .unwrap_or_default();
 
-        let limit = payload.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as u32;
+        // Optional cap on commits fetched. None = the full history.
+        let limit = payload
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
 
-        let since = payload
-            .get("since")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        // Force ignores the stored cursor (full history walk) and rewrites
+        // commit memories even when they already exist.
+        let force = payload
+            .get("force")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        // Cursor: SHA of the newest commit a previous sync indexed. Everything
+        // from that commit onwards is already in the index, so the walk stops
+        // there. A force sync starts from scratch.
+        let cursor = if force {
+            None
+        } else {
+            project.sync_cursor.clone()
+        };
 
         info!(
             job_id,
             project = %project.full_name(),
-            limit,
+            ?limit,
+            force,
+            cursor = cursor.as_deref().unwrap_or("none"),
             "Syncing commits as memories"
         );
 
         self.log_job(
             job_id,
             LogLevel::Info,
-            &format!(
-                "Fetching up to {} commits from {}",
-                limit,
-                project.full_name()
-            ),
+            &match &cursor {
+                Some(sha) => format!(
+                    "Syncing commits from {} since {}",
+                    project.full_name(),
+                    &sha[..7.min(sha.len())]
+                ),
+                None => format!("Syncing full commit history from {}", project.full_name()),
+            },
         )
         .await?;
 
-        // Fetch commits from GitHub
-        let commits = self
-            .inner
-            .github
-            .get_commits(
-                owner,
-                repo,
-                Some(branch),
-                since.as_deref(),
-                limit,
-                &access_token,
-            )
-            .await
-            .map_err(|e| Error::Internal(format!("Failed to fetch commits: {}", e)))?;
+        const PER_PAGE: u32 = 100;
+        // Backstop against runaway walks (100k commits). Logged when hit;
+        // the cursor is not advanced so the next run resumes the walk.
+        const MAX_PAGES: u32 = 1000;
 
-        if commits.is_empty() {
+        let mut page: u32 = 1;
+        let mut newest_sha: Option<String> = None;
+        let mut fetched: usize = 0;
+        let mut cursor_hit = false;
+        let mut reached_end = false;
+        let mut totals = crate::services::CommitIndexResult::default();
+
+        loop {
+            if db::is_job_cancelled(&self.inner.db, job_id)
+                .await
+                .unwrap_or(false)
+            {
+                self.log_job(job_id, LogLevel::Info, "Job cancelled by user")
+                    .await?;
+                return Err(Error::Internal("CANCELLED".to_string()));
+            }
+
+            let batch = self
+                .inner
+                .github
+                .get_commits(owner, repo, Some(branch), PER_PAGE, page, &access_token)
+                .await
+                .map_err(|e| Error::Internal(format!("Failed to fetch commits: {}", e)))?;
+
+            if batch.is_empty() {
+                reached_end = true;
+                break;
+            }
+
+            let batch_len = batch.len();
+            if newest_sha.is_none() {
+                newest_sha = batch.first().map(|c| c.sha.clone());
+            }
+
+            // Truncate at the cursor: the cursor commit and everything older
+            // was covered by a previous sync.
+            let mut commits = Vec::with_capacity(batch_len);
+            for commit in batch {
+                if Some(commit.sha.as_str()) == cursor.as_deref() {
+                    cursor_hit = true;
+                    break;
+                }
+                commits.push(commit);
+            }
+
+            if let Some(cap) = limit {
+                if fetched + commits.len() > cap {
+                    commits.truncate(cap - fetched);
+                }
+            }
+            fetched += commits.len();
+
+            if !commits.is_empty() {
+                let result = self
+                    .inner
+                    .commit_indexer
+                    .index_commits(&project, &commits, force)
+                    .await?;
+                totals.total += result.total;
+                totals.indexed += result.indexed;
+                totals.skipped += result.skipped;
+                totals.filtered += result.filtered;
+                db::update_job_progress(&self.inner.db, job_id, totals.indexed as i32, 0).await?;
+            }
+
+            if cursor_hit {
+                break;
+            }
+            if (batch_len as u32) < PER_PAGE {
+                reached_end = true;
+                break;
+            }
+            if limit.is_some_and(|cap| fetched >= cap) {
+                self.log_job(
+                    job_id,
+                    LogLevel::Warn,
+                    &format!(
+                        "Stopped at limit of {} commits; cursor not advanced, next sync resumes",
+                        fetched
+                    ),
+                )
+                .await?;
+                break;
+            }
+            page += 1;
+            if page > MAX_PAGES {
+                self.log_job(
+                    job_id,
+                    LogLevel::Warn,
+                    &format!(
+                        "Stopped after {} pages ({} commits); cursor not advanced, next sync resumes",
+                        MAX_PAGES, fetched
+                    ),
+                )
+                .await?;
+                break;
+            }
+        }
+
+        if newest_sha.is_none() {
             self.log_job(job_id, LogLevel::Info, "No commits found")
                 .await?;
             return Ok(());
         }
 
-        db::update_job_progress(&self.inner.db, job_id, 0, 0).await?;
-
-        // Index commits as memories
-        let result = self
-            .inner
-            .commit_indexer
-            .index_commits(&project, &commits)
-            .await?;
-
-        // Update last_commit_sha to the newest commit
-        if let Some(newest) = commits.first() {
-            db::update_project_sync(&self.inner.db, &project.id, Some(&newest.sha), None).await?;
+        // Advance the cursor only after a complete walk (cursor reached or
+        // history exhausted) so a capped or aborted run never skips commits.
+        let walk_complete = cursor_hit || reached_end;
+        if walk_complete {
+            if let Some(newest) = &newest_sha {
+                db::update_project_sync(&self.inner.db, &project.id, None, Some(newest)).await?;
+            }
         }
-
-        db::update_job_progress(&self.inner.db, job_id, result.indexed as i32, 0).await?;
 
         self.log_job(
             job_id,
             LogLevel::Info,
             &format!(
-                "Commit sync complete: {} indexed, {} skipped (existing), {} filtered (bots/merges) out of {} total",
-                result.indexed, result.skipped, result.filtered, result.total
+                "Commit sync complete: {} indexed, {} skipped (existing), {} filtered (bots/merges) out of {} fetched{}",
+                totals.indexed,
+                totals.skipped,
+                totals.filtered,
+                totals.total,
+                if cursor_hit {
+                    " (stopped at last synced commit)"
+                } else if reached_end {
+                    " (full history)"
+                } else {
+                    ""
+                }
             ),
         )
         .await?;

@@ -350,27 +350,30 @@ impl GitHubService {
         Ok(file_content)
     }
 
-    /// Get commits from repository.
+    /// Get one page of commits from a repository, newest first.
+    ///
+    /// GitHub caps `per_page` at 100; walk `page` upwards to cover the
+    /// full history. A page shorter than `per_page` is the last one.
     pub async fn get_commits(
         &self,
         owner: &str,
         repo: &str,
         branch: Option<&str>,
-        since: Option<&str>,
         per_page: u32,
+        page: u32,
         token: &str,
     ) -> Result<Vec<GitHubCommit>> {
         let mut url = format!(
-            "{}/repos/{}/{}/commits?per_page={}",
-            GITHUB_API_URL, owner, repo, per_page
+            "{}/repos/{}/{}/commits?per_page={}&page={}",
+            GITHUB_API_URL,
+            owner,
+            repo,
+            per_page.min(100),
+            page.max(1)
         );
 
         if let Some(branch) = branch {
             url.push_str(&format!("&sha={}", branch));
-        }
-
-        if let Some(since) = since {
-            url.push_str(&format!("&since={}", since));
         }
 
         let response = self
