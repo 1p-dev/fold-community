@@ -106,6 +106,25 @@ The watcher attaches automatically when the project loads. If it's not running:
 
 Webhooks from GitHub/GitLab trigger indexing of just the changed files in a push. The job filters the changed-file list against include/exclude patterns. If a webhook fires but nothing indexes, it usually means the patterns excluded everything — check `fold-projects` for pattern config.
 
+## Commit sync (git-history memories)
+
+Remote projects can index their commit history as searchable memories (`source: git`, type `commit`):
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  http://localhost:8765/projects/$SLUG/sync-commits
+```
+
+Queues a `sync_commits` job. How it works:
+
+- The server keeps a **cursor** (the SHA of the newest commit indexed by the last sync) per project. The job pages through the remote's history from the head down until it reaches the cursor, so every commit is captured regardless of count — no 100-commit ceiling.
+- The **first sync backfills the entire history** (paginated, 100 per request). Project creation queues this automatically.
+- Each commit memory's content starts with a pointer block (full SHA, author, date, web link) followed by the complete commit message; embeddings use the message only. The title is `[shortsha] first line`.
+- **Idempotent by construction**: memory IDs are deterministic from the SHA, and the `git_commits` row upserts on `(project, sha)`. Re-syncing never duplicates.
+- Bot commits (dependabot, renovate, fold-meta-bot), merge commits, and empty messages are filtered out.
+- The cursor only advances after a complete walk. `?limit=N` caps a run without advancing the cursor (the next sync resumes), and `?force=true` ignores the cursor and rewrites existing commit memories.
+- `POST /projects/$SLUG/sync` queues both a file index job and a commit sync job.
+
 ## Retry behaviour
 
 Failed jobs retry with **halved concurrency** (min 1) and exponential backoff. After repeated failures the job is marked `failed` and the worker moves on. Indexing OOMs trigger the same backoff path — the worker doesn't crash-loop.
@@ -140,7 +159,7 @@ This re-runs the full LLM summarisation for the whole project — expensive on b
 
 **The web UI's Reindex button sends `force: true`** (fold-ui ≥ 0.5.9) — a click there is a deliberate full rebuild, warned about in its confirm dialog. Programmatic `POST /reindex` without a body stays incremental; never assume the two are equivalent.
 
-Force also bypasses index-format version stamps, so it doubles as the "reset this project's index completely" action: every file re-chunked and re-summarised under the current format, with orphan cleanup at the end of the pass.
+Force also bypasses index-format version stamps, so it doubles as the "reset this project's index completely" action: every file re-chunked and re-summarised under the current format, with orphan cleanup at the end of the pass. On remote projects a force reindex additionally resets the commit-sync cursor and queues a full commit history re-sync, so git-history memories are rebuilt alongside files.
 
 ## Common stuck-job patterns
 

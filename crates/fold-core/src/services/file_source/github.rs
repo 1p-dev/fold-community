@@ -246,13 +246,17 @@ impl FileSourceProvider for GitHubFileSource {
         let (owner, repo) = self.owner_repo(source);
         let branch = source.default_version.as_deref();
 
-        // Use commits API with since parameter
-        let since = cursor;
-
-        let commits = self
+        // Fetch the latest page of commits (newest first) and stop at the
+        // cursor (SHA of the newest commit from the previous poll).
+        let fetched = self
             .github
-            .get_commits(owner, repo, branch, since, 100, token)
+            .get_commits(owner, repo, branch, 100, 1, token)
             .await?;
+
+        let commits: Vec<_> = fetched
+            .into_iter()
+            .take_while(|c| Some(c.sha.as_str()) != cursor)
+            .collect();
 
         let events: Vec<ChangeEvent> = commits
             .into_iter()
@@ -289,14 +293,17 @@ impl FileSourceProvider for GitHubFileSource {
             })
             .collect();
 
-        // Use the latest commit timestamp as next cursor
-        let next_cursor = events.first().and_then(|e| {
-            if let ChangeEvent::Commit { timestamp, .. } = e {
-                Some(timestamp.to_rfc3339())
-            } else {
-                None
-            }
-        });
+        // Use the newest commit SHA as next cursor
+        let next_cursor = events
+            .first()
+            .and_then(|e| {
+                if let ChangeEvent::Commit { sha, .. } = e {
+                    Some(sha.clone())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| cursor.map(|c| c.to_string()));
 
         Ok(ChangeDetectionResult {
             events,

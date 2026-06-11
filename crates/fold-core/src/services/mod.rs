@@ -52,7 +52,7 @@ mod sse_tracing_layer;
 
 pub use auth::AuthService;
 pub use claudecode::{ClaudeCodeInfo, ClaudeCodeService};
-pub use commit_indexer::CommitIndexerService;
+pub use commit_indexer::{CommitIndexResult, CommitIndexerService};
 pub use content_resolver::ContentResolverService;
 pub use embeddings_bridge::EmbeddingService;
 pub use event_broadcaster::{EventBroadcaster, SharedEventBroadcaster};

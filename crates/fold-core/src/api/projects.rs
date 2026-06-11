@@ -294,15 +294,14 @@ pub(crate) async fn setup_project_post_creation(
 
     let mut reindex_job = None;
 
-    // Auto-sync commits and reindex for remote projects (non-blocking, deduplicated)
+    // Auto-sync commits and reindex for remote projects (non-blocking, deduplicated).
+    // No limit: the first sync backfills the entire commit history.
     if project.is_remote() {
         let job_id = crate::models::new_id();
-        let payload = serde_json::json!({ "limit": 100 });
         match crate::db::create_project_job_deduplicated(
             &state.db,
             crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::SyncCommits)
-                .with_project(&project.id)
-                .with_payload(payload),
+                .with_project(&project.id),
         )
         .await
         {
@@ -2714,6 +2713,40 @@ async fn reindex_project(
     )
     .await?;
 
+    // A force reindex also resets the commit-sync cursor and queues a full
+    // commit history re-sync, so commit memories are rebuilt alongside files.
+    if force && project.is_remote() {
+        crate::db::reset_project_sync_cursor(&state.db, &project.id).await?;
+
+        let sync_job_id = crate::models::new_id();
+        match crate::db::create_project_job_deduplicated(
+            &state.db,
+            crate::db::CreateJob::new(sync_job_id, crate::db::JobType::SyncCommits)
+                .with_project(&project.id)
+                .with_payload(serde_json::json!({ "force": true })),
+        )
+        .await
+        {
+            Ok(r) if r.is_created() => {
+                info!(
+                    project_slug = %project.slug,
+                    job_id = %r.job().id,
+                    "Queued full commit re-sync alongside force reindex"
+                )
+            }
+            Ok(r) => {
+                info!(
+                    project_slug = %project.slug,
+                    existing_job_id = %r.job().id,
+                    "Commit sync already queued; cursor reset so it will walk the full history"
+                )
+            }
+            Err(e) => {
+                warn!(error = %e, project_slug = %project.slug, "Failed to queue commit re-sync for force reindex")
+            }
+        }
+    }
+
     let job = result.job();
     let message = if result.is_created() {
         info!(
@@ -2806,44 +2839,9 @@ async fn sync_project(
             }))
         }
         "github" | "gitlab" => {
-            // For remote providers, sync with the remote
-            let owner = project
-                .remote_owner
-                .as_deref()
-                .ok_or_else(|| Error::Validation("Remote owner not configured".to_string()))?;
-            let repo = project
-                .remote_repo
-                .as_deref()
-                .ok_or_else(|| Error::Validation("Remote repo not configured".to_string()))?;
-            let branch = project.remote_branch.as_deref().unwrap_or("main");
-            let token = resolve_project_access_token(&state, &project).await?;
-
-            // Fetch commits since last sync
-            let since_sha = project.last_commit_sha.clone();
-            let commits = state
-                .github
-                .get_commits(owner, repo, Some(branch), since_sha.as_deref(), 100, &token)
-                .await
-                .map_err(|e| Error::Internal(format!("Failed to fetch commits: {}", e)))?;
-
-            let new_commit_count = commits.len();
-
-            if new_commit_count == 0 {
-                return Ok(Json(SyncResponse {
-                    project_id: project_uuid,
-                    new_commits: 0,
-                    job_id: None,
-                    message: format!("No new commits in {}", project.slug),
-                }));
-            }
-
-            // Update last_commit_sha
-            if let Some(newest) = commits.first() {
-                crate::db::update_project_sync(&state.db, &project.id, Some(&newest.sha), None)
-                    .await?;
-            }
-
-            // Queue index job (deduplicated)
+            // Queue a file index job; the worker pulls the repo and indexes
+            // changed files. Commit memories are handled by the SyncCommits
+            // job, which tracks its own cursor (projects.sync_cursor).
             let job_id = crate::models::new_id();
             let result = crate::db::create_project_job_deduplicated(
                 &state.db,
@@ -2852,36 +2850,55 @@ async fn sync_project(
             )
             .await?;
 
+            // Queue a commit sync (deduplicated): picks up everything newer
+            // than the cursor, paginating as far back as needed.
+            let sync_job_id = crate::models::new_id();
+            match crate::db::create_project_job_deduplicated(
+                &state.db,
+                crate::db::CreateJob::new(sync_job_id, crate::db::JobType::SyncCommits)
+                    .with_project(&project.id),
+            )
+            .await
+            {
+                Ok(r) if r.is_created() => {
+                    info!(project_slug = %project.slug, job_id = %r.job().id, "Queued commit sync for remote project")
+                }
+                Ok(r) => {
+                    info!(project_slug = %project.slug, existing_job_id = %r.job().id, "Commit sync already queued for remote project")
+                }
+                Err(e) => {
+                    warn!(error = %e, project_slug = %project.slug, "Failed to queue commit sync job")
+                }
+            }
+
             let job = result.job();
             let message = if result.is_created() {
                 info!(
                     project_id = %project.id,
                     project_slug = %project.slug,
                     job_id = %job.id,
-                    new_commits = new_commit_count,
                     "Queued index job for remote project"
                 );
                 format!(
-                    "Found {} new commits, index job queued for {}",
-                    new_commit_count, project.slug
+                    "Sync queued for {}: file index and commit sync jobs running in background",
+                    project.slug
                 )
             } else {
                 info!(
                     project_id = %project.id,
                     project_slug = %project.slug,
                     existing_job_id = %job.id,
-                    new_commits = new_commit_count,
                     "Index already queued for remote project"
                 );
                 format!(
-                    "Found {} new commits, index already in progress for {} (job {})",
-                    new_commit_count, project.slug, job.id
+                    "Sync already in progress for {} (job {})",
+                    project.slug, job.id
                 )
             };
 
             Ok(Json(SyncResponse {
                 project_id: project_uuid,
-                new_commits: new_commit_count,
+                new_commits: 0,
                 job_id: Some(Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4())),
                 message,
             }))
@@ -3022,16 +3039,22 @@ async fn notify_changes(
 /// Query parameters for sync-commits.
 #[derive(Debug, Deserialize, Default)]
 pub struct SyncCommitsQuery {
-    /// Maximum number of commits to sync (default 100).
+    /// Optional cap on commits fetched. Default: the full history since the
+    /// last synced commit (or all of it on first sync). When the cap stops
+    /// the walk early the cursor is not advanced, so nothing is ever skipped.
     pub limit: Option<usize>,
+    /// Ignore the stored cursor and rewrite existing commit memories.
+    pub force: Option<bool>,
 }
 
 /// Sync commit history as memories for a remote project.
 ///
-/// POST /projects/:id/sync-commits?limit=100
+/// POST /projects/:id/sync-commits
 ///
-/// Queues a background job that fetches commits from the remote
-/// and indexes each as a searchable memory. Deduplicates automatically.
+/// Queues a background job that walks the remote's commit history
+/// (paginated) from the head down to the last synced commit and indexes
+/// each commit as a searchable memory. Memory IDs are deterministic from
+/// the SHA, so re-syncs are idempotent.
 #[axum::debug_handler]
 async fn sync_commits(
     State(state): State<AppState>,
@@ -3046,10 +3069,13 @@ async fn sync_commits(
         ));
     }
 
-    let limit = query.limit.unwrap_or(100);
+    let force = query.force.unwrap_or(false);
 
     let job_id = crate::models::new_id();
-    let payload = serde_json::json!({ "limit": limit });
+    let mut payload = serde_json::json!({ "force": force });
+    if let Some(limit) = query.limit {
+        payload["limit"] = serde_json::json!(limit);
+    }
     let result = crate::db::create_project_job_deduplicated(
         &state.db,
         crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::SyncCommits)
@@ -3064,13 +3090,24 @@ async fn sync_commits(
             project_id = %project.id,
             project_slug = %project.slug,
             job_id = %job.id,
-            limit,
+            limit = ?query.limit,
+            force,
             "Queued commit sync job for project"
         );
-        format!(
-            "Commit sync job queued for {} (limit: {})",
-            project.slug, limit
-        )
+        match (query.limit, force) {
+            (Some(limit), _) => format!(
+                "Commit sync job queued for {} (capped at {} commits)",
+                project.slug, limit
+            ),
+            (None, true) => format!(
+                "Full commit re-sync queued for {} (existing commit memories will be rewritten)",
+                project.slug
+            ),
+            (None, false) => format!(
+                "Commit sync job queued for {} (all commits since last sync)",
+                project.slug
+            ),
+        }
     } else {
         info!(
             project_id = %project.id,

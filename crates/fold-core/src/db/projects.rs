@@ -880,6 +880,26 @@ pub async fn update_project_sync(
     .ok_or_else(|| Error::NotFound(format!("Project not found: {}", project_id)))
 }
 
+/// Clear the commit-sync cursor so the next commit sync walks the full
+/// history. `update_project_sync` cannot do this because it COALESCEs
+/// NULL away.
+pub async fn reset_project_sync_cursor(pool: &DbPool, project_id: &str) -> Result<()> {
+    let result = sqlx::query(
+        "UPDATE projects SET sync_cursor = NULL, updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(project_id)
+    .execute(pool)
+    .await?;
+
+    if result.rows_affected() == 0 {
+        return Err(Error::NotFound(format!(
+            "Project not found: {}",
+            project_id
+        )));
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Project Members
 // ============================================================================

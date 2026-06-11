@@ -58,12 +58,16 @@ impl CommitIndexerService {
 
     /// Index a batch of commits for a project.
     ///
-    /// Filters bots/merges, deduplicates via content hash, and creates
-    /// memories with embeddings for each qualifying commit.
+    /// Filters bots/merges, deduplicates via deterministic memory IDs, and
+    /// creates memories with embeddings for each qualifying commit. With
+    /// `force` the dedup skip is bypassed: existing commit memories are
+    /// rewritten in place (memory IDs are deterministic, so this is an
+    /// upsert, never a duplicate).
     pub async fn index_commits(
         &self,
         project: &Project,
         commits: &[GitHubCommit],
+        force: bool,
     ) -> Result<CommitIndexResult> {
         let mut result = CommitIndexResult {
             total: commits.len(),
@@ -102,15 +106,17 @@ impl CommitIndexerService {
 
             // Dedup check: if we already have this commit as a memory, skip it.
             // The SHA itself is unique so if the memory exists, it's the same commit.
-            match self.memory.get_content_hash(&project.id, &memory_id).await {
-                Ok(Some(_)) => {
-                    debug!(sha = %&sha[..7.min(sha.len())], "Skipping already-indexed commit");
-                    result.skipped += 1;
-                    continue;
-                }
-                Ok(None) => {} // New commit, proceed
-                Err(e) => {
-                    warn!(sha = %&sha[..7.min(sha.len())], error = %e, "Error checking commit dedup");
+            if !force {
+                match self.memory.get_content_hash(&project.id, &memory_id).await {
+                    Ok(Some(_)) => {
+                        debug!(sha = %&sha[..7.min(sha.len())], "Skipping already-indexed commit");
+                        result.skipped += 1;
+                        continue;
+                    }
+                    Ok(None) => {} // New commit, proceed
+                    Err(e) => {
+                        warn!(sha = %&sha[..7.min(sha.len())], error = %e, "Error checking commit dedup");
+                    }
                 }
             }
 
@@ -119,22 +125,41 @@ impl CommitIndexerService {
                 .map(|d| d.with_timezone(&Utc))
                 .ok();
 
+            let commit_url = Self::commit_url(project, sha);
+
             // Build metadata
             let mut metadata = HashMap::new();
             metadata.insert("sha".to_string(), serde_json::json!(sha));
             metadata.insert("author_email".to_string(), serde_json::json!(author_email));
             // Use SHA as content_hash so the dedup system works
             metadata.insert("content_hash".to_string(), serde_json::json!(sha));
+            if let Some(url) = &commit_url {
+                metadata.insert("url".to_string(), serde_json::json!(url));
+            }
             if let Some(stats) = &commit.stats {
                 metadata.insert("insertions".to_string(), serde_json::json!(stats.additions));
                 metadata.insert("deletions".to_string(), serde_json::json!(stats.deletions));
             }
 
+            // Content carries a pointer to the commit followed by the full
+            // message, so a search hit is self-contained. Embeddings use the
+            // raw message only (via embedding_content) to keep them clean.
+            let mut content = format!(
+                "Commit: {}\nAuthor: {} <{}>\nDate: {}\n",
+                sha, author_name, author_email, commit.commit.author.date
+            );
+            if let Some(url) = &commit_url {
+                content.push_str(&format!("Link: {}\n", url));
+            }
+            content.push('\n');
+            content.push_str(message);
+
             // Create the memory
             let memory_data = MemoryCreate {
                 id: Some(memory_id.clone()),
                 memory_type: MemoryType::Commit,
-                content: message.clone(),
+                content,
+                embedding_content: Some(message.clone()),
                 author: Some(author_name.clone()),
                 source: Some(MemorySource::Git),
                 title: Some(format!("[{}] {}", &sha[..7.min(sha.len())], first_line)),
@@ -208,6 +233,23 @@ impl CommitIndexerService {
         );
 
         Ok(result)
+    }
+
+    /// Build a web URL pointing at the commit, when the remote is known.
+    fn commit_url(project: &Project, sha: &str) -> Option<String> {
+        let owner = project.remote_owner.as_deref()?;
+        let repo = project.remote_repo.as_deref()?;
+        match project.provider.as_str() {
+            "github" => Some(format!(
+                "https://github.com/{}/{}/commit/{}",
+                owner, repo, sha
+            )),
+            "gitlab" => Some(format!(
+                "https://gitlab.com/{}/{}/-/commit/{}",
+                owner, repo, sha
+            )),
+            _ => None,
+        }
     }
 
     /// Check if a commit author is a known bot.
