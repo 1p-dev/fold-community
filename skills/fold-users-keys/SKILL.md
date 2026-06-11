@@ -1,0 +1,213 @@
+---
+name: fold-users-keys
+description: "Manage Fold users, API tokens, admin bootstrap, ADMIN_API_KEY injection, OIDC providers, and groups. Use when the user wants to add or remove a user, create or revoke an API key, rotate the admin token, set up OAuth login, or manage group-based project access. Trigger on 'add fold user', 'create fold api key', 'rotate fold token', 'fold admin bootstrap', 'fold oidc', 'fold groups', 'give user access to project'."
+---
+
+# Fold: Users, Keys, and Auth
+
+Fold has three roles (`Admin`, `Member`, `Viewer`), API tokens for programmatic access, OIDC for browser login, and groups for project access at scale.
+
+## Token format
+
+Every API token looks like `fold_<8-char-prefix>_<secret>`. The prefix is shown in token lists (so you can identify them); the secret is shown **once** at creation and stored hashed (SHA256). If lost, revoke and re-create.
+
+Header: `Authorization: Bearer fold_<prefix>_<secret>`
+
+## Three ways to mint the first admin
+
+### 1. ADMIN_API_KEY env var (recommended)
+
+Set before server boot:
+
+```env
+ADMIN_API_KEY=fold_abcd1234_mysecretkey1234567890abcdef
+```
+
+On startup, Fold:
+- Validates the format.
+- Hashes it.
+- Creates an injected admin user (if not present) and attaches the token.
+- Adds that user to the system admin group.
+
+Idempotent. Safe to redeploy with the same key. To rotate, change the value — the new key replaces the old token on the same admin user.
+
+### 2. Bootstrap endpoint
+
+If `ADMIN_BOOTSTRAP_TOKEN` is set and no admin users exist yet:
+
+```bash
+curl -X POST -H "Content-Type: application/json" \
+  -d "{\"bootstrap_token\": \"$ADMIN_BOOTSTRAP_TOKEN\", \"name\": \"first admin\"}" \
+  http://localhost:8765/auth/bootstrap
+```
+
+Returns a full token. One-time only — fails once any admin exists.
+
+### 3. The create-admin.sh helper
+
+`srv/tools/create-admin.sh` inserts an admin user + token directly into the SQLite DB. Useful offline. Reads `.env` for paths.
+
+## Add a regular user
+
+Two paths:
+
+### Manual user (no OIDC)
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "email": "alice@example.com",
+    "name": "Alice",
+    "role": "member"
+  }' \
+  http://localhost:8765/users
+```
+
+Then create a token for them (see below).
+
+### OIDC sign-in
+
+If OIDC is configured (Zitadel/Google/GitHub/GitLab), users sign in via the UI and a user record is created automatically on first login. Their role defaults to `viewer` unless OIDC config maps groups to roles.
+
+## Create an API token
+
+For yourself:
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "ci-pipeline",
+    "expires_at": "2027-01-01T00:00:00Z",
+    "scopes": ["read"]
+  }' \
+  http://localhost:8765/auth/tokens
+```
+
+Response includes the token **once** — capture it immediately.
+
+Admins can mint tokens for other users with `user_id`:
+
+```json
+{ "name": "alice-cli", "user_id": "<alice-uuid>" }
+```
+
+Scopes are optional; if omitted, the token inherits the user's role. Common scopes: `read`, `write`, `admin`.
+
+## List and revoke tokens
+
+```bash
+# List own tokens
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/auth/tokens
+
+# Revoke
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  http://localhost:8765/auth/tokens/$TOKEN_ID
+```
+
+Revocation is immediate.
+
+## List, update, delete users
+
+```bash
+# List
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/users
+
+# Get
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/users/$USER_ID
+
+# Update role
+curl -X PATCH -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"role": "admin"}' \
+  http://localhost:8765/users/$USER_ID
+
+# Delete (destructive — confirm first)
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  http://localhost:8765/users/$USER_ID
+```
+
+Deleting a user revokes their tokens and removes their project memberships.
+
+## Groups (for project access at scale)
+
+Groups are named collections of users. Projects can grant access to a group rather than naming every member.
+
+```bash
+# Create group
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "backend-team", "description": "Backend engineers"}' \
+  http://localhost:8765/groups
+
+# Add member
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"user_id\": \"$USER_ID\"}" \
+  http://localhost:8765/groups/$GROUP_ID/members
+
+# Grant group access to a project
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"group_id\": \"$GROUP_ID\", \"role\": \"member\"}" \
+  http://localhost:8765/projects/$SLUG/access
+```
+
+Access roles per project: `viewer` (read), `member` (read+write). Admins bypass all checks.
+
+## OIDC configuration
+
+OIDC providers are configured via env vars at server start. Supported: Zitadel, Google, GitHub, GitLab. Each needs:
+
+```env
+OIDC_<PROVIDER>_CLIENT_ID=...
+OIDC_<PROVIDER>_CLIENT_SECRET=...
+OIDC_<PROVIDER>_ISSUER=...     # for discovery-based providers
+OIDC_<PROVIDER>_REDIRECT_URL=https://fold.example.com/auth/<provider>/callback
+```
+
+After setting, restart the server. Login flow:
+
+1. UI hits `/auth/<provider>/login`
+2. User redirected to provider
+3. Callback to `/auth/<provider>/callback` exchanges code for token
+4. User record created or fetched, session cookie set
+5. UI shows logged-in state
+
+For agents — OIDC is for browser users; agents should always use API tokens.
+
+## Connected accounts (for remote repo OAuth, not login)
+
+This is a separate concept: a user can connect their GitHub/GitLab account so Fold can clone private repos and register webhooks on their behalf.
+
+```bash
+# List
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/connections
+
+# Start OAuth (via MCP tool)
+# call connect_account from MCP — returns a URL to open
+```
+
+MCP exposes `list_connections` and `connect_account` for this flow.
+
+## Rotation playbook
+
+To rotate `ADMIN_API_KEY`:
+
+1. Generate a new key in the right format.
+2. Update the env var.
+3. Restart the server.
+4. Old key is **revoked**; new key is active. Update any CI/agents that used the old key.
+
+To rotate a regular token: create new → update consumers → revoke old.
+
+## Permissions cheat sheet
+
+| Action | Required role |
+|---|---|
+| Read project memories | `viewer` on the project (or admin) |
+| Create memories, trigger reindex | `member` on the project (or admin) |
+| Create projects | any authenticated user |
+| Create users, groups, manage roles | `admin` |
+| Bootstrap | only when no admin exists |

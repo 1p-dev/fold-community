@@ -1,0 +1,113 @@
+---
+name: fold-indexing
+description: "Trigger and monitor indexing jobs in Fold. Use when the user wants to reindex a project, watch indexing progress, diagnose stuck/failed jobs, configure the file watcher, or understand the indexing pipeline. Trigger on 'reindex fold', 'fold indexing stuck', 'fold not picking up changes', 'fold job failed', 'fold file watcher', 'check indexing status'."
+---
+
+# Fold: Indexing
+
+The indexer turns files into memories: it walks the project root, filters by include/exclude patterns, hashes each file, skips unchanged ones (DB-backed cache), calls the LLM to summarise, generates an embedding, and upserts into Qdrant + SQLite.
+
+## Indexing pipeline at a glance
+
+1. **Discovery** — walk `root_path`, apply include/exclude patterns, skip `.fold/` and safety-ignored paths.
+2. **Change detection** — content hash compared against DB. Unchanged files skip the LLM and embedding calls.
+3. **Chunking** — AST-based for known languages (functions/classes); fallback to whole-file for the rest.
+4. **Summarisation** — LLM provider generates a short summary per chunk.
+5. **Embedding** — embedding provider produces a 768-dim vector.
+6. **Storage** — memory row in SQLite, vector upserted into the project's Qdrant collection.
+7. **Cancellation polling** — the worker checks the DB every 2 s for cancel requests, and every 10 files for cooperative stop.
+
+Files larger than 2 MB are skipped. Empty files are skipped.
+
+## Trigger a reindex
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  http://localhost:8765/projects/$SLUG/reindex
+```
+
+Queues an `index_repo` job. Use this when:
+
+- You've changed include/exclude patterns (though this auto-reindexes too).
+- You suspect the index is stale or the cache is wrong.
+- A previous job crashed and you want a clean retry.
+
+Indexing jobs are **serialised per server** — only one project indexes at a time. This is an OOM-prevention measure. If another project is mid-index, the new job queues.
+
+## Monitor progress
+
+### Job list
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/projects/$SLUG/jobs
+```
+
+Fields to watch: `status` (`queued`/`running`/`completed`/`failed`/`cancelled`), `progress` (files done / total), `error`, `started_at`, `finished_at`.
+
+### SSE event stream (real-time)
+
+```bash
+curl -N -H "Authorization: Bearer $TOKEN" \
+  http://localhost:8765/projects/$SLUG/events
+```
+
+Emits progress events as the worker processes batches. Good for UIs and for confirming the job is actually moving.
+
+### Project health (rolls indexing state in)
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/projects/$SLUG/health
+```
+
+Returns `healthy` / `degraded` / `unhealthy` plus an `issues` list. Issues include: missing root path, missing Qdrant collection, recent failed jobs, no successful index yet.
+
+## Cancel a job
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  http://localhost:8765/projects/$SLUG/jobs/$JOB_ID/cancel
+```
+
+Cancellation is cooperative — the worker notices within ~2 s and stops between files.
+
+## File watcher (local projects)
+
+Local projects get an automatic `notify`-based file watcher. It debounces changes over 5 s and queues incremental `index_repo` jobs for the changed paths.
+
+To check whether the watcher is active:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/projects/$SLUG/watcher
+```
+
+The watcher attaches automatically when the project loads. If it's not running:
+- Confirm the project is local (`provider: local`).
+- Confirm `root_path` exists and is readable.
+- Restart the server to re-attach watchers — they only mount at startup or on project create.
+
+## Webhook indexing (remote projects)
+
+Webhooks from GitHub/GitLab trigger indexing of just the changed files in a push. The job filters the changed-file list against include/exclude patterns. If a webhook fires but nothing indexes, it usually means the patterns excluded everything — check `fold-projects` for pattern config.
+
+## Retry behaviour
+
+Failed jobs retry with **halved concurrency** (min 1) and exponential backoff. After repeated failures the job is marked `failed` and the worker moves on. Indexing OOMs trigger the same backoff path — the worker doesn't crash-loop.
+
+Defence in depth (in case you see odd failures):
+- tree-sitter chunker has size and time limits per file
+- LLM/embedding responses are capped
+- RSS memory is profiled per file; high-watermark files are flagged in logs
+- A single project never blocks another forever — jobs are serialised, not stuck
+
+## Forcing a full reindex (ignoring cache)
+
+Pattern changes auto-trigger a fresh walk, but the content-hash cache still skips unchanged files. To force re-summarisation of every file, the supported path is to delete and recreate the project — there's no "ignore cache" flag. Confirm with the user before doing this.
+
+## Common stuck-job patterns
+
+- **Job stays `queued`** — another project is mid-index, or the worker is offline. Check `/health`.
+- **Job runs but `progress` doesn't advance** — provider is failing (rate limit, bad key, network). Check `fold-providers` and `fold-troubleshooting`.
+- **Job completes but search returns nothing** — Qdrant collection missing or dimension mismatch. Check `fold-troubleshooting`.
+- **Job completes but webhook never fires** — webhook not registered. Check `fold-projects` webhook section.
+
+For deeper diagnosis load `fold-troubleshooting`.
