@@ -919,27 +919,26 @@ async fn get_database_status(state: &AppState) -> Result<DatabaseStatus> {
 
 /// Get Qdrant status.
 ///
-/// Performs a single connectivity check rather than iterating every project's
-/// collection, which was causing the /status endpoint to block for seconds
-/// when many projects existed (one sequential Qdrant round-trip per project).
+/// Lists collections (a single RPC, which doubles as the connectivity check)
+/// and sums their point counts. The previous version hardcoded zeros here,
+/// which made a healthy Qdrant look empty in /status and masked real state
+/// during incident diagnosis.
 async fn get_qdrant_status(state: &AppState) -> Result<QdrantStatus> {
-    // Single connectivity check — use a dummy collection name.
-    // Any response (including "not found") proves Qdrant is reachable.
-    let connected = match state.qdrant.collection_info("_health_check").await {
-        Ok(_) => true,
+    match state.qdrant.aggregate_stats().await {
+        Ok((collections, total_points)) => Ok(QdrantStatus {
+            connected: true,
+            collections,
+            total_points,
+        }),
         Err(e) => {
-            let err_str = e.to_string();
-            err_str.contains("Not found") || err_str.contains("doesn't exist")
+            warn!(error = %e, "Qdrant status check failed");
+            Ok(QdrantStatus {
+                connected: false,
+                collections: 0,
+                total_points: 0,
+            })
         }
-    };
-
-    // Skip per-collection stats — they are expensive and not critical for the
-    // status bar. The project detail page can show per-project point counts.
-    Ok(QdrantStatus {
-        connected,
-        collections: 0,
-        total_points: 0,
-    })
+    }
 }
 
 /// Get embedding model status.

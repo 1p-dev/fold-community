@@ -2,7 +2,14 @@
 
 Fold is a semantic memory system for development teams and AI agents. It indexes codebases, stores decisions, and retrieves full context via natural language search. Built with Rust/Axum, Qdrant vectors, and SQLite metadata.
 
-ALWAYS USE FOLD TO SEARCH BEFORE STARTING, DO NOT GREP!
+## IMPORTANT: Search With Fold, Not Grep
+
+This codebase is indexed in Fold (backend slug `my-project`, UI slug `my-ui`). ALWAYS use Fold's semantic search (`memory_search`) to explore, locate, or understand code BEFORE reaching for grep or file scans:
+
+- Fold returns ranked, summarised context across the whole codebase, plus session memories and commit history that grep cannot see.
+- Descriptive queries work best ("how the indexer persists progress per file"), not keywords.
+- Grep is acceptable only for exact-string lookups in a file you have already identified via Fold.
+- If you catch yourself running several greps in a row, stop and ask Fold instead.
 
 ### Related Projects
 

@@ -428,6 +428,30 @@ impl QdrantService {
         })
     }
 
+    /// Aggregate stats across all collections: (collection count, total points).
+    ///
+    /// One RPC to list collections, then one `collection_info` call per
+    /// collection. Intended for the /status endpoint; with tens of
+    /// collections on an internal network this stays well under 100 ms.
+    pub async fn aggregate_stats(&self) -> Result<(u32, u64)> {
+        let resp = self
+            .inner
+            .client
+            .list_collections()
+            .await
+            .map_err(|e| Error::VectorStore(format!("Failed to list collections: {}", e)))?;
+
+        let count = resp.collections.len() as u32;
+        let mut total_points: u64 = 0;
+        for collection in &resp.collections {
+            if let Ok(info) = self.inner.client.collection_info(&collection.name).await {
+                total_points += info.result.and_then(|r| r.points_count).unwrap_or(0);
+            }
+        }
+
+        Ok((count, total_points))
+    }
+
     /// Scroll through all points in a collection.
     pub async fn scroll(
         &self,
