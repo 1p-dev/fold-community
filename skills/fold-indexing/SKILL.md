@@ -50,6 +50,8 @@ curl -H "Authorization: Bearer $TOKEN" "http://localhost:8765/status/jobs?projec
 
 Fields to watch: `status` (`pending`/`running`/`completed`/`failed`/`retry`/`cancelled`/`paused`), `progress` (percent), `processed_items`/`total_items`, `error`, `started_at`, `completed_at`.
 
+Reindex jobs report live progress every ~10 files from v0.5.23 (older servers show `processed: 0` until completion — check job logs for movement, not the counter). Server restarts are safe: re-queued jobs resume by skipping already-indexed files (content hash + index-format version). A restart-resumed job may carry `retry_count > 0`, which halves indexing concurrency — for long passes, cancel it and queue a fresh reindex. Note the reindex endpoint deduplicates against the existing active job, so cancel first.
+
 ### Job details and logs
 
 ```bash

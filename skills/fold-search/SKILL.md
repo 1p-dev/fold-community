@@ -35,7 +35,7 @@ Parameters:
 - `source` — `file` | `agent` | `git`. Filter by where the memory came from.
 - `created_after` / `created_before` / `updated_after` / `updated_before` — ISO 8601.
 
-Results include: `id`, `title`, `content` (the **summary**, not the file), `file_path`, `line_start`/`line_end`, `score`, `source`, `created_at`.
+Results include: `id`, `title`, `content` (the **summary**, not the file), `file_path`, `line_start`/`line_end`, `score`, `source`, `created_at`, and (servers >= 0.5.20) `related_sections` — when several sections of one file match, the best hit stays top-level and up to five more nest under it. Don't dedupe results by `file_path` yourself; recurse into `related_sections`, each entry has its own line range.
 
 ## REST — memories/search
 
