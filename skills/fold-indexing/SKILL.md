@@ -110,6 +110,16 @@ Webhooks from GitHub/GitLab trigger indexing of just the changed files in a push
 
 Failed jobs retry with **halved concurrency** (min 1) and exponential backoff. After repeated failures the job is marked `failed` and the worker moves on. Indexing OOMs trigger the same backoff path — the worker doesn't crash-loop.
 
+## Provider protection (v0.5.25+)
+
+Three layers keep a struggling LLM provider from wrecking a pass:
+
+1. **Per-call retries** — provider 5xx/429/timeouts retry up to 6 times with doubling backoff (~15s of patience per call).
+2. **Slowdown mode** — five final LLM failures within 60s trip a throttle: indexing pauses 60s, then runs at 50% speed for 10 minutes (re-trips if errors continue). Shared across all concurrent jobs. Log markers: `SLOWDOWN: high LLM error rate` on entry, `SLOWDOWN ended` on exit — `docker logs fold | grep SLOWDOWN`.
+3. **Wait-for-recovery** — if the provider goes fully unavailable mid-pass, files wait (5s polls, 5 min patience) instead of fail-fasting the rest of the walk.
+
+Individual file failures are tagged `CHUNK_FAIL` in the logs and are retried on the project's next pass.
+
 Defence in depth (in case you see odd failures):
 - tree-sitter chunker has size and time limits per file
 - LLM/embedding responses are capped
@@ -127,6 +137,10 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 ```
 
 This re-runs the full LLM summarisation for the whole project — expensive on big repos, so confirm with the user before triggering it. On older versions the only path is to delete and recreate the project.
+
+**The web UI's Reindex button sends `force: true`** (fold-ui ≥ 0.5.9) — a click there is a deliberate full rebuild, warned about in its confirm dialog. Programmatic `POST /reindex` without a body stays incremental; never assume the two are equivalent.
+
+Force also bypasses index-format version stamps, so it doubles as the "reset this project's index completely" action: every file re-chunked and re-summarised under the current format, with orphan cleanup at the end of the pass.
 
 ## Common stuck-job patterns
 
