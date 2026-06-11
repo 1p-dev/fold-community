@@ -926,12 +926,36 @@ impl IndexerService {
         // fails higher-ranked lifetime inference ("FnOnce is not general
         // enough") once this future passes through the job worker's
         // tokio::spawn. Boxing is noise next to multi-second LLM calls.
-        let summary_futures: Vec<_> = code_chunks
-            .chunks(batch_size)
-            .enumerate()
-            .map(|(batch_no, group)| {
-                let first_index = batch_no * batch_size;
-                let contents: Vec<&str> = group.iter().map(|c| c.content.as_str()).collect();
+        // Group chunks into batches capped by BOTH section count and total
+        // content size, so one prompt never approaches a provider's context
+        // limit even when every section is maximal. The per-section char cap
+        // mirrors the truncation summarize_chunk applies.
+        const SECTION_CHAR_CAP: usize = 16_000;
+        const BATCH_CHAR_BUDGET: usize = 48_000; // ≈12k input tokens of sections
+        let mut batches: Vec<(usize, Vec<&str>)> = Vec::new();
+        {
+            let mut start = 0usize;
+            let mut current: Vec<&str> = Vec::new();
+            let mut current_chars = 0usize;
+            for (i, chunk) in code_chunks.iter().enumerate() {
+                let len = chunk.content.len().min(SECTION_CHAR_CAP);
+                let full = !current.is_empty()
+                    && (current.len() >= batch_size || current_chars + len > BATCH_CHAR_BUDGET);
+                if full {
+                    batches.push((start, std::mem::take(&mut current)));
+                    start = i;
+                    current_chars = 0;
+                }
+                current.push(chunk.content.as_str());
+                current_chars += len;
+            }
+            if !current.is_empty() {
+                batches.push((start, current));
+            }
+        }
+        let summary_futures: Vec<_> = batches
+            .into_iter()
+            .map(|(first_index, contents)| {
                 let fut: futures::future::BoxFuture<'_, Result<Vec<(String, String)>>> =
                     Box::pin(async move {
                         let last = first_index + contents.len();
