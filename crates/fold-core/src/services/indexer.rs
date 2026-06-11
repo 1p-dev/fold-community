@@ -783,11 +783,31 @@ impl IndexerService {
             }
         }
 
-        // Generate summary using LLM - fail if LLM is unavailable (no dumb fallbacks)
+        // Generate summary using LLM. When the provider trips the error-count
+        // circuit breaker mid-pass, WAIT for recovery instead of failing the
+        // file: a transient 30s outage otherwise cascades — every remaining
+        // file in the walk fails instantly and the whole pass is wasted
+        // (observed live: 7,456 files failed in under a minute).
         if !self.llm.is_available().await {
-            return Err(Error::Llm(
-                "LLM service is unavailable - cannot index without summarization".to_string(),
-            ));
+            const AVAILABILITY_PATIENCE_SECS: u64 = 300;
+            const POLL_SECS: u64 = 5;
+            warn!(
+                file = %rel_path,
+                "LLM unavailable, waiting for recovery before indexing file"
+            );
+            let wait_start = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(POLL_SECS)).await;
+                if self.llm.is_available().await {
+                    break;
+                }
+                if wait_start.elapsed().as_secs() > AVAILABILITY_PATIENCE_SECS {
+                    return Err(Error::Llm(
+                        "LLM service is unavailable - cannot index without summarization"
+                            .to_string(),
+                    ));
+                }
+            }
         }
 
         // Unified chunk-first indexing: chunk → summarise each chunk → synthesise overall summary.
