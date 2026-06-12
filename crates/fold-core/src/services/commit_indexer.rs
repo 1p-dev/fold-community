@@ -2,20 +2,33 @@
 //!
 //! Indexes git commits as searchable memories. Each commit gets a deterministic
 //! memory ID derived from its SHA, preventing duplicates across re-syncs.
-//! Content is the raw commit message (no LLM). Bot and merge commits are filtered.
+//! Content is the raw commit message plus the list of changed files, read from
+//! the local clone (no LLM, no diffs). Each commit memory is linked to the file
+//! memories it touched. Bot and merge commits are filtered.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use tracing::{debug, info, warn};
 
-use crate::db::{self, DbPool, Project};
+use crate::db::{self, ChangeType, CreateLink, DbPool, LinkCreator, LinkType, Project};
 use crate::error::Result;
 use crate::models::{MemoryCreate, MemorySource, MemoryType};
 use crate::services::github::GitHubCommit;
 use crate::services::IndexerService;
 
 use super::MemoryService;
+
+/// Most file paths listed in a commit memory's content and embedding. The
+/// full list still goes to metadata and the git_commits table.
+const MAX_EMBED_FILES: usize = 30;
+
+/// Commits touching more files than this are treated as mechanical
+/// (vendoring, mass formatting, generated code): the file list is stored
+/// but no links are created, since such commits are rarely what a search
+/// is after and would spam every touched file with a link.
+const MAX_LINKED_FILES: usize = 100;
 
 /// Known bot authors to filter out.
 const BOT_AUTHORS: &[&str] = &[
@@ -63,11 +76,17 @@ impl CommitIndexerService {
     /// `force` the dedup skip is bypassed: existing commit memories are
     /// rewritten in place (memory IDs are deterministic, so this is an
     /// upsert, never a duplicate).
+    ///
+    /// `clone_root` points at the local clone; it is used to read each
+    /// commit's changed files (one parent diff, no network). When absent,
+    /// or when a SHA is not present locally, the commit is indexed without
+    /// a file list.
     pub async fn index_commits(
         &self,
         project: &Project,
         commits: &[GitHubCommit],
         force: bool,
+        clone_root: Option<&Path>,
     ) -> Result<CommitIndexResult> {
         let mut result = CommitIndexResult {
             total: commits.len(),
@@ -127,6 +146,26 @@ impl CommitIndexerService {
 
             let commit_url = Self::commit_url(project, sha);
 
+            // Changed files from the local clone. None when no clone is
+            // available or the SHA is not present locally (stale clone).
+            let changed_files = match clone_root {
+                Some(root) => {
+                    let files = fold_git::get_commit_changed_files_async(
+                        root.to_path_buf(),
+                        sha.clone(),
+                    )
+                    .await;
+                    if files.is_none() {
+                        debug!(
+                            sha = %&sha[..7.min(sha.len())],
+                            "Commit not in local clone; indexing without file list"
+                        );
+                    }
+                    files
+                }
+                None => None,
+            };
+
             // Build metadata
             let mut metadata = HashMap::new();
             metadata.insert("sha".to_string(), serde_json::json!(sha));
@@ -140,10 +179,18 @@ impl CommitIndexerService {
                 metadata.insert("insertions".to_string(), serde_json::json!(stats.additions));
                 metadata.insert("deletions".to_string(), serde_json::json!(stats.deletions));
             }
+            if let Some(files) = &changed_files {
+                metadata.insert("files_count".to_string(), serde_json::json!(files.len()));
+                let paths: Vec<&str> = files
+                    .iter()
+                    .take(MAX_LINKED_FILES)
+                    .map(|f| f.path.as_str())
+                    .collect();
+                metadata.insert("files".to_string(), serde_json::json!(paths));
+            }
 
-            // Content carries a pointer to the commit followed by the full
-            // message, so a search hit is self-contained. Embeddings use the
-            // raw message only (via embedding_content) to keep them clean.
+            // Content carries a pointer to the commit, the full message,
+            // then the changed files, so a search hit is self-contained.
             let mut content = format!(
                 "Commit: {}\nAuthor: {} <{}>\nDate: {}\n",
                 sha, author_name, author_email, commit.commit.author.date
@@ -153,13 +200,41 @@ impl CommitIndexerService {
             }
             content.push('\n');
             content.push_str(message);
+            if let Some(files) = &changed_files {
+                if !files.is_empty() {
+                    content.push_str(&format!("\n\nFiles changed ({}):\n", files.len()));
+                    for f in files.iter().take(MAX_EMBED_FILES) {
+                        content.push_str(&format!("- {} ({})\n", f.path, f.change));
+                    }
+                    if files.len() > MAX_EMBED_FILES {
+                        content.push_str(&format!(
+                            "... and {} more\n",
+                            files.len() - MAX_EMBED_FILES
+                        ));
+                    }
+                }
+            }
+
+            // Embeddings get the message plus changed paths: the paths make
+            // "commits that touched X" searchable even when the message
+            // never mentions X.
+            let mut embedding_content = message.clone();
+            if let Some(files) = &changed_files {
+                if !files.is_empty() {
+                    embedding_content.push_str("\n\nFiles changed:\n");
+                    for f in files.iter().take(MAX_EMBED_FILES) {
+                        embedding_content.push_str(&f.path);
+                        embedding_content.push('\n');
+                    }
+                }
+            }
 
             // Create the memory
             let memory_data = MemoryCreate {
                 id: Some(memory_id.clone()),
                 memory_type: MemoryType::Commit,
                 content,
-                embedding_content: Some(message.clone()),
+                embedding_content: Some(embedding_content),
                 author: Some(author_name.clone()),
                 source: Some(MemorySource::Git),
                 title: Some(format!("[{}] {}", &sha[..7.min(sha.len())], first_line)),
@@ -192,7 +267,13 @@ impl CommitIndexerService {
                             message: message.clone(),
                             author_name: Some(author_name.clone()),
                             author_email: Some(author_email.clone()),
-                            files_changed: None,
+                            files_changed: changed_files.as_ref().map(|files| {
+                                serde_json::json!(files
+                                    .iter()
+                                    .map(|f| f.path.as_str())
+                                    .collect::<Vec<_>>())
+                                .to_string()
+                            }),
                             insertions: commit.stats.as_ref().map(|s| s.additions),
                             deletions: commit.stats.as_ref().map(|s| s.deletions),
                             committed_at: commit.commit.author.date.clone(),
@@ -209,6 +290,20 @@ impl CommitIndexerService {
                         .bind(&gc.id)
                         .execute(&self.db)
                         .await;
+                    }
+
+                    // Link the commit memory to the file memories it touched.
+                    if let Some(files) = &changed_files {
+                        if files.len() > MAX_LINKED_FILES {
+                            debug!(
+                                sha = %&sha[..7.min(sha.len())],
+                                files = files.len(),
+                                "Mechanical commit; skipping file links"
+                            );
+                        } else if !files.is_empty() {
+                            self.link_changed_files(project, &memory.id, sha, files)
+                                .await;
+                        }
                     }
 
                     result.indexed += 1;
@@ -233,6 +328,86 @@ impl CommitIndexerService {
         );
 
         Ok(result)
+    }
+
+    /// Link a commit memory to the file memories it touched.
+    ///
+    /// File memory IDs are deterministic (path hash of slug + relative
+    /// path), so no search is needed: compute each candidate ID and keep
+    /// the ones that exist in the index. Deleted or unindexed files have
+    /// no memory and are skipped naturally.
+    async fn link_changed_files(
+        &self,
+        project: &Project,
+        memory_id: &str,
+        sha: &str,
+        files: &[fold_git::CommitFileChange],
+    ) -> usize {
+        let mut candidates: HashMap<String, &fold_git::CommitFileChange> = HashMap::new();
+        for change in files {
+            candidates.insert(
+                IndexerService::path_hash(&project.slug, &change.path),
+                change,
+            );
+        }
+
+        let ids: Vec<&String> = candidates.keys().collect();
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let sql = format!(
+            "SELECT id FROM memories WHERE project_id = ? AND id IN ({})",
+            placeholders
+        );
+        let mut query = sqlx::query_scalar::<_, String>(&sql).bind(&project.id);
+        for id in &ids {
+            query = query.bind(id.as_str());
+        }
+        let existing = match query.fetch_all(&self.db).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn!(
+                    sha = %&sha[..7.min(sha.len())],
+                    error = %e,
+                    "Failed to resolve file memories for commit links"
+                );
+                return 0;
+            }
+        };
+
+        let short_sha = &sha[..7.min(sha.len())];
+        let links: Vec<CreateLink> = existing
+            .iter()
+            .filter_map(|target_id| {
+                let change = candidates.get(target_id)?;
+                Some(CreateLink {
+                    id: crate::models::new_id(),
+                    project_id: project.id.clone(),
+                    source_id: memory_id.to_string(),
+                    target_id: target_id.clone(),
+                    link_type: LinkType::Modifies,
+                    created_by: LinkCreator::System,
+                    confidence: None,
+                    context: Some(format!("commit {} {} {}", short_sha, change.change, change.path)),
+                    change_type: ChangeType::from_str(change.change),
+                    additions: None,
+                    deletions: None,
+                })
+            })
+            .collect();
+
+        match db::create_links_batch(&self.db, links).await {
+            Ok(created) => {
+                debug!(
+                    sha = %short_sha,
+                    links = created.len(),
+                    "Linked commit to file memories"
+                );
+                created.len()
+            }
+            Err(e) => {
+                warn!(sha = %short_sha, error = %e, "Failed to create commit file links");
+                0
+            }
+        }
     }
 
     /// Build a web URL pointing at the commit, when the remote is known.

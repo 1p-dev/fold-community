@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeZone, Utc};
-use git2::{Cred, FetchOptions, RemoteCallbacks, Repository as GitRepo, Sort};
+use git2::{Cred, Delta, FetchOptions, Oid, RemoteCallbacks, Repository as GitRepo, Sort};
 use tracing::{info, warn};
 
 /// Absolute ceiling for a clone operation. On a true hang the blocking
@@ -646,6 +646,67 @@ pub fn get_file_dates(repo_root: &Path, file_path: &Path) -> Option<GitFileDates
 /// Async wrapper for `get_file_dates` that runs in a blocking task.
 pub async fn get_file_dates_async(repo_root: PathBuf, file_path: PathBuf) -> Option<GitFileDates> {
     tokio::task::spawn_blocking(move || get_file_dates(&repo_root, &file_path))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// A file changed by a commit.
+#[derive(Debug, Clone)]
+pub struct CommitFileChange {
+    /// Repo-relative path with forward slashes.
+    pub path: String,
+    /// One of "added", "modified", "deleted", "renamed".
+    pub change: &'static str,
+}
+
+/// List the files a commit changed, read from the local clone.
+///
+/// Diffs the commit against its first parent, or against the empty tree
+/// for a root commit. Returns `None` when the repo cannot be opened or
+/// the SHA is not present locally (for example a clone that has not been
+/// fetched since the commit was pushed).
+pub fn get_commit_changed_files(repo_root: &Path, sha: &str) -> Option<Vec<CommitFileChange>> {
+    let repo = GitRepo::open(repo_root).ok()?;
+    let oid = Oid::from_str(sha).ok()?;
+    let commit = repo.find_commit(oid).ok()?;
+    let tree = commit.tree().ok()?;
+
+    let parent_tree = if commit.parent_count() > 0 {
+        Some(commit.parent(0).ok()?.tree().ok()?)
+    } else {
+        None
+    };
+
+    let diff = repo
+        .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)
+        .ok()?;
+
+    let mut files = Vec::with_capacity(diff.deltas().len());
+    for delta in diff.deltas() {
+        let change = match delta.status() {
+            Delta::Added | Delta::Copied => "added",
+            Delta::Deleted => "deleted",
+            Delta::Renamed => "renamed",
+            _ => "modified",
+        };
+        let Some(path) = delta.new_file().path().or_else(|| delta.old_file().path()) else {
+            continue;
+        };
+        files.push(CommitFileChange {
+            path: path.to_string_lossy().replace('\\', "/"),
+            change,
+        });
+    }
+    Some(files)
+}
+
+/// Async wrapper for `get_commit_changed_files` that runs in a blocking task.
+pub async fn get_commit_changed_files_async(
+    repo_root: PathBuf,
+    sha: String,
+) -> Option<Vec<CommitFileChange>> {
+    tokio::task::spawn_blocking(move || get_commit_changed_files(&repo_root, &sha))
         .await
         .ok()
         .flatten()

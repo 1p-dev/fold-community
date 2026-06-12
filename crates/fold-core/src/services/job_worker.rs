@@ -1474,6 +1474,37 @@ impl JobWorker {
         )
         .await?;
 
+        // Best-effort local clone, used to read each commit's changed files.
+        // clone_repo pulls when the clone already exists, so file lists stay
+        // fresh; without a clone, commits are indexed without file lists.
+        let clone_root = match self
+            .inner
+            .git_local
+            .clone_repo(
+                &project.slug,
+                owner,
+                repo,
+                branch,
+                &access_token,
+                &project.provider,
+            )
+            .await
+        {
+            Ok(path) => Some(path),
+            Err(e) => {
+                self.log_job(
+                    job_id,
+                    LogLevel::Warn,
+                    &format!(
+                        "No local clone available ({}); commits will be indexed without file lists",
+                        e
+                    ),
+                )
+                .await?;
+                None
+            }
+        };
+
         const PER_PAGE: u32 = 100;
         // Backstop against runaway walks (100k commits). Logged when hit;
         // the cursor is not advanced so the next run resumes the walk.
@@ -1535,7 +1566,7 @@ impl JobWorker {
                 let result = self
                     .inner
                     .commit_indexer
-                    .index_commits(&project, &commits, force)
+                    .index_commits(&project, &commits, force, clone_root.as_deref())
                     .await?;
                 totals.total += result.total;
                 totals.indexed += result.indexed;
