@@ -1058,7 +1058,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "fold-chunker"
-version = "0.5.30"
+version = "0.5.31"
 dependencies = [
  "regex",
  "serde",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "fold-core"
-version = "0.5.30"
+version = "0.5.31"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1162,7 +1162,7 @@ dependencies = [
 
 [[package]]
 name = "fold-embeddings"
-version = "0.5.30"
+version = "0.5.31"
 dependencies = [
  "async-trait",
  "reqwest 0.12.28",
@@ -1187,7 +1187,7 @@ dependencies = [
 
 [[package]]
 name = "fold-llm"
-version = "0.5.30"
+version = "0.5.31"
 dependencies = [
  "async-trait",
  "reqwest 0.12.28",
@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "fold-models"
-version = "0.5.30"
+version = "0.5.31"
 dependencies = [
  "chrono",
  "fold-storage",
@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "fold-qdrant"
-version = "0.5.30"
+version = "0.5.31"
 dependencies = [
  "qdrant-client",
  "serde",
@@ -1226,7 +1226,7 @@ dependencies = [
 
 [[package]]
 name = "fold-storage"
-version = "0.5.30"
+version = "0.5.31"
 dependencies = [
  "chrono",
  "hex",

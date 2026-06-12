@@ -83,22 +83,34 @@ pub async fn require_project_read(
         return Err(Error::Unauthenticated);
     };
 
+    // Membership rows key on the project UUID, but these routes accept the
+    // UUID or the slug. Resolve before checking: the raw path value never
+    // matches a membership row when it is a slug, which denied every
+    // non-admin on slug-addressed requests regardless of their memberships.
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &params.project_id).await?;
+
     let perm_service = PermissionService::new(state.db.clone());
 
     if !perm_service
-        .can_read_project(&auth_user.user_id, &params.project_id, &auth_user.role)
+        .can_read_project(&auth_user.user_id, &project.id, &auth_user.role)
         .await?
     {
         warn!(
             user_id = %auth_user.user_id,
-            project_id = %params.project_id,
+            project_id = %project.id,
+            project_slug = %project.slug,
             "Access denied: user lacks read permission"
         );
-        return Err(Error::Forbidden);
+        // Same error as a nonexistent project: a caller without read access
+        // must not be able to confirm the project exists.
+        return Err(Error::NotFound(format!(
+            "Project not found: {}",
+            params.project_id
+        )));
     }
 
     let ctx = ProjectAccessContext {
-        project_id: params.project_id,
+        project_id: project.id,
         user_id: auth_user.user_id,
         user_role: auth_user.role,
     };
@@ -162,22 +174,36 @@ pub async fn require_project_write(
         return Err(Error::Unauthenticated);
     };
 
+    // Same UUID-or-slug resolution as require_project_read; see the note there.
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &params.project_id).await?;
+
     let perm_service = PermissionService::new(state.db.clone());
 
-    if !perm_service
-        .can_write_project(&auth_user.user_id, &params.project_id, &auth_user.role)
-        .await?
-    {
-        warn!(
-            user_id = %auth_user.user_id,
-            project_id = %params.project_id,
-            "Access denied: user lacks write permission"
-        );
-        return Err(Error::Forbidden);
+    if auth_user.role != "admin" {
+        let access = perm_service
+            .check_project_access(&auth_user.user_id, &project.id)
+            .await?;
+
+        if !matches!(access, crate::services::ProjectAccess::Member) {
+            warn!(
+                user_id = %auth_user.user_id,
+                project_id = %project.id,
+                project_slug = %project.slug,
+                access = ?access,
+                "Access denied: user lacks write permission"
+            );
+            // A viewer already knows the project exists, so a plain 403 is
+            // fine; without read access, mask as not-found like the read
+            // middleware so existence is not confirmed.
+            return Err(match access {
+                crate::services::ProjectAccess::Viewer => Error::Forbidden,
+                _ => Error::NotFound(format!("Project not found: {}", params.project_id)),
+            });
+        }
     }
 
     let ctx = ProjectAccessContext {
-        project_id: params.project_id,
+        project_id: project.id,
         user_id: auth_user.user_id,
         user_role: auth_user.role,
     };

@@ -242,3 +242,245 @@ impl PermissionService {
         user_role == "admin"
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{
+        add_group_member, add_project_group_member, add_project_member, create_group,
+        create_project, create_user, init_pool, migrate, CreateProject, CreateUser, UserRole,
+    };
+
+    const PROJECT_A: &str = "11111111-aaaa-4bbb-8ccc-000000000001";
+    const PROJECT_B: &str = "11111111-aaaa-4bbb-8ccc-000000000002";
+    const SLUG_A: &str = "project-a";
+    const USER: &str = "user-1";
+    const GROUP: &str = "group-1";
+
+    async fn setup() -> (DbPool, PermissionService) {
+        let pool = init_pool(":memory:").await.unwrap();
+        migrate(&pool).await.unwrap();
+
+        for (id, slug) in [(PROJECT_A, SLUG_A), (PROJECT_B, "project-b")] {
+            create_project(
+                &pool,
+                CreateProject {
+                    id: id.to_string(),
+                    slug: slug.to_string(),
+                    name: slug.to_string(),
+                    description: None,
+                    provider: "local".to_string(),
+                    root_path: "/tmp/perm-test".to_string(),
+                    remote_owner: None,
+                    remote_repo: None,
+                    remote_branch: None,
+                    access_token: None,
+                    connected_account_id: None,
+                    project_group: None,
+                    index_patterns: None,
+                    ignore_patterns: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        create_user(
+            &pool,
+            CreateUser {
+                id: USER.to_string(),
+                provider: "test".to_string(),
+                subject: USER.to_string(),
+                email: None,
+                display_name: None,
+                avatar_url: None,
+                role: UserRole::Member,
+            },
+        )
+        .await
+        .unwrap();
+
+        let service = PermissionService::new(pool.clone());
+        (pool, service)
+    }
+
+    async fn put_user_in_group_on_project(pool: &DbPool, project_id: &str, role: &str) {
+        create_group(pool, GROUP, "Test Group", None, None)
+            .await
+            .unwrap();
+        add_group_member(pool, GROUP, USER, None).await.unwrap();
+        add_project_group_member(pool, project_id, GROUP, role, None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_membership_means_no_access() {
+        let (_pool, svc) = setup().await;
+        let access = svc.check_project_access(USER, PROJECT_A).await.unwrap();
+        assert_eq!(access, ProjectAccess::NoAccess);
+        assert!(!svc.can_read_project(USER, PROJECT_A, "member").await.unwrap());
+        assert!(!svc.can_write_project(USER, PROJECT_A, "member").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn direct_member_can_read_and_write() {
+        let (pool, svc) = setup().await;
+        add_project_member(&pool, PROJECT_A, USER, "member", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.check_project_access(USER, PROJECT_A).await.unwrap(),
+            ProjectAccess::Member
+        );
+        assert!(svc.can_read_project(USER, PROJECT_A, "member").await.unwrap());
+        assert!(svc.can_write_project(USER, PROJECT_A, "member").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn direct_viewer_reads_but_cannot_write() {
+        let (pool, svc) = setup().await;
+        add_project_member(&pool, PROJECT_A, USER, "viewer", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.check_project_access(USER, PROJECT_A).await.unwrap(),
+            ProjectAccess::Viewer
+        );
+        assert!(svc.can_read_project(USER, PROJECT_A, "member").await.unwrap());
+        assert!(!svc.can_write_project(USER, PROJECT_A, "member").await.unwrap());
+    }
+
+    // Regression: access granted through a group must behave exactly like
+    // direct membership. The MCP tool path once checked project_members
+    // only, denying every group-granted user.
+    #[tokio::test]
+    async fn group_member_can_read_and_write() {
+        let (pool, svc) = setup().await;
+        put_user_in_group_on_project(&pool, PROJECT_A, "member").await;
+        assert_eq!(
+            svc.check_project_access(USER, PROJECT_A).await.unwrap(),
+            ProjectAccess::Member
+        );
+        assert!(svc.can_read_project(USER, PROJECT_A, "member").await.unwrap());
+        assert!(svc.can_write_project(USER, PROJECT_A, "member").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn group_viewer_reads_but_cannot_write() {
+        let (pool, svc) = setup().await;
+        put_user_in_group_on_project(&pool, PROJECT_A, "viewer").await;
+        assert_eq!(
+            svc.check_project_access(USER, PROJECT_A).await.unwrap(),
+            ProjectAccess::Viewer
+        );
+        assert!(svc.can_read_project(USER, PROJECT_A, "member").await.unwrap());
+        assert!(!svc.can_write_project(USER, PROJECT_A, "member").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn highest_role_wins_across_direct_and_group() {
+        let (pool, svc) = setup().await;
+        add_project_member(&pool, PROJECT_A, USER, "viewer", None)
+            .await
+            .unwrap();
+        put_user_in_group_on_project(&pool, PROJECT_A, "member").await;
+        assert_eq!(
+            svc.check_project_access(USER, PROJECT_A).await.unwrap(),
+            ProjectAccess::Member
+        );
+    }
+
+    #[tokio::test]
+    async fn membership_does_not_cross_projects() {
+        let (pool, svc) = setup().await;
+        add_project_member(&pool, PROJECT_A, USER, "member", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.check_project_access(USER, PROJECT_B).await.unwrap(),
+            ProjectAccess::NoAccess
+        );
+    }
+
+    // Regression: membership rows key on the project UUID. A slug must
+    // never match them -- callers are required to resolve id-or-slug to
+    // the UUID before checking. The project_auth middleware once passed
+    // raw slugs through, denying every non-admin on slug-addressed routes.
+    #[tokio::test]
+    async fn slug_never_matches_membership_rows() {
+        let (pool, svc) = setup().await;
+        add_project_member(&pool, PROJECT_A, USER, "member", None)
+            .await
+            .unwrap();
+        put_user_in_group_on_project(&pool, PROJECT_A, "member").await;
+        assert_eq!(
+            svc.check_project_access(USER, SLUG_A).await.unwrap(),
+            ProjectAccess::NoAccess
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_role_bypasses_membership() {
+        let (_pool, svc) = setup().await;
+        assert!(svc.can_read_project(USER, PROJECT_A, "admin").await.unwrap());
+        assert!(svc.can_write_project(USER, PROJECT_A, "admin").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn accessible_projects_unions_direct_and_group() {
+        let (pool, svc) = setup().await;
+        add_project_member(&pool, PROJECT_A, USER, "member", None)
+            .await
+            .unwrap();
+        put_user_in_group_on_project(&pool, PROJECT_B, "viewer").await;
+
+        let mut projects = svc.get_accessible_projects(USER, "member").await.unwrap();
+        projects.sort();
+        assert_eq!(projects, vec![PROJECT_A.to_string(), PROJECT_B.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn accessible_projects_empty_without_membership() {
+        let (_pool, svc) = setup().await;
+        let projects = svc.get_accessible_projects(USER, "member").await.unwrap();
+        assert!(projects.is_empty());
+    }
+
+    #[tokio::test]
+    async fn token_scope_empty_does_not_restrict() {
+        let (pool, svc) = setup().await;
+        add_project_member(&pool, PROJECT_A, USER, "member", None)
+            .await
+            .unwrap();
+        let access = svc
+            .check_project_access_with_token(USER, PROJECT_A, &[])
+            .await
+            .unwrap();
+        assert_eq!(access, ProjectAccess::Member);
+    }
+
+    #[tokio::test]
+    async fn token_scope_blocks_out_of_scope_project() {
+        let (pool, svc) = setup().await;
+        add_project_member(&pool, PROJECT_A, USER, "member", None)
+            .await
+            .unwrap();
+        let access = svc
+            .check_project_access_with_token(USER, PROJECT_A, &[PROJECT_B.to_string()])
+            .await
+            .unwrap();
+        assert_eq!(access, ProjectAccess::NoAccess);
+    }
+
+    #[tokio::test]
+    async fn token_scope_in_scope_still_requires_membership() {
+        let (_pool, svc) = setup().await;
+        // Project is in token scope but the user has no membership.
+        let access = svc
+            .check_project_access_with_token(USER, PROJECT_A, &[PROJECT_A.to_string()])
+            .await
+            .unwrap();
+        assert_eq!(access, ProjectAccess::NoAccess);
+    }
+}

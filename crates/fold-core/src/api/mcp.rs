@@ -766,7 +766,52 @@ async fn handle_tools_call(
                 }
             };
 
-            // Git-sourced projects do not allow agent memory writes
+            // Admin has access to everything
+            if !auth.is_admin {
+                // Access flows from direct membership or group membership;
+                // the permission service checks the union of both. Checking
+                // project_members directly here denied group-granted users.
+                // This check runs before any project-specific validation so
+                // error differences cannot confirm a project's existence.
+                let perm = crate::services::PermissionService::new(state.db.clone());
+                let access = match perm.check_project_access(&auth.user_id, &project.id).await
+                {
+                    Ok(a) => a,
+                    Err(e) => {
+                        return JsonRpcResponse::error(
+                            id,
+                            INTERNAL_ERROR,
+                            format!("Permission check failed: {}", e),
+                            None,
+                        );
+                    }
+                };
+
+                // No access at all masks as not-found (identical message to
+                // an unresolvable project) so existence is not disclosed.
+                if matches!(access, crate::services::ProjectAccess::NoAccess) {
+                    return JsonRpcResponse::error(
+                        id,
+                        INVALID_PARAMS,
+                        format!("Project not found: {}", project_ref),
+                        None,
+                    );
+                }
+
+                if write_tools.contains(&call_params.name.as_str())
+                    && !matches!(access, crate::services::ProjectAccess::Member)
+                {
+                    return JsonRpcResponse::error(
+                        id,
+                        INVALID_PARAMS,
+                        "Permission denied: write access required".into(),
+                        None,
+                    );
+                }
+            }
+
+            // Git-sourced projects do not allow agent memory writes. Checked
+            // after access so this error never reaches non-members.
             if write_tools.contains(&call_params.name.as_str()) && project.is_remote() {
                 return JsonRpcResponse::error(
                     id,
@@ -774,38 +819,6 @@ async fn handle_tools_call(
                     "Cannot add, update, or delete memories on git-sourced projects. Memories are managed by the indexer.".into(),
                     None,
                 );
-            }
-
-            // Admin has access to everything
-            if !auth.is_admin {
-                // Check project membership
-                let membership =
-                    db::get_project_member(&state.db, &project.id, &auth.user_id).await;
-
-                match membership {
-                    Ok(Some(member)) => {
-                        // For write tools, require member role (not just viewer)
-                        if write_tools.contains(&call_params.name.as_str())
-                            && member.role != "member"
-                        {
-                            return JsonRpcResponse::error(
-                                id,
-                                INVALID_PARAMS,
-                                "Permission denied: write access required".into(),
-                                None,
-                            );
-                        }
-                        // For read tools, viewer or member is fine
-                    }
-                    _ => {
-                        return JsonRpcResponse::error(
-                            id,
-                            INVALID_PARAMS,
-                            "Permission denied: project access required".into(),
-                            None,
-                        );
-                    }
-                }
             }
         }
     }
