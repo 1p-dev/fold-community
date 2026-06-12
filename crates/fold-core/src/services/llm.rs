@@ -144,7 +144,9 @@ fn default_model(name: &str) -> String {
         "anthropic" | "claudecode" => "claude-3-5-haiku-20241022".to_string(),
         "openrouter" => "meta-llama/llama-3-8b-instruct:free".to_string(),
         "openai" => "gpt-4o-mini".to_string(),
-        "openai_compat" => "default".to_string(),
+        // Empty means the model field is omitted from requests entirely:
+        // gateways (e.g. an agent router) decide the model themselves.
+        "openai_compat" => String::new(),
         _ => "gpt-4o-mini".to_string(),
     }
 }
@@ -748,13 +750,18 @@ impl LlmService {
         let url = format!("{}/chat/completions", provider.base_url);
 
         let mut body = json!({
-            "model": provider.model,
             "messages": [
                 {"role": "user", "content": prompt}
             ],
             "max_tokens": max_tokens,
             "temperature": 0.3
         });
+
+        // A blank model means the gateway decides: the field is omitted so
+        // nothing downstream mistakes a placeholder for a model choice.
+        if !provider.model.is_empty() {
+            body["model"] = json!(provider.model);
+        }
 
         // Add OpenRouter-specific headers
         if provider.name == "openrouter" {
