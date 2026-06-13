@@ -215,19 +215,14 @@ impl CommitIndexerService {
                 }
             }
 
-            // Embeddings get the message plus changed paths: the paths make
-            // "commits that touched X" searchable even when the message
-            // never mentions X.
-            let mut embedding_content = message.clone();
-            if let Some(files) = &changed_files {
-                if !files.is_empty() {
-                    embedding_content.push_str("\n\nFiles changed:\n");
-                    for f in files.iter().take(MAX_EMBED_FILES) {
-                        embedding_content.push_str(&f.path);
-                        embedding_content.push('\n');
-                    }
-                }
-            }
+            // Embeddings use the commit message only. Folding changed file
+            // paths into the vector pulled sibling commits that touch the same
+            // files together in embedding space, drowning out the distinctive
+            // message wording (an exact-subject query could land the target at
+            // rank 2 behind a near-identical sibling). File-scoped retrieval is
+            // served by the `files` metadata filter instead; the displayed
+            // content still lists the files, so hits stay self-contained.
+            let embedding_content = message.clone();
 
             // Create the memory
             let memory_data = MemoryCreate {
