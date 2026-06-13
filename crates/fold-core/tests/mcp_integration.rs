@@ -1158,7 +1158,7 @@ async fn test_decay_fresh_memory_strength() {
     use fold_core::services::decay::{calculate_strength, MAX_STRENGTH, MIN_STRENGTH};
 
     let now = Utc::now();
-    let strength = calculate_strength(now, None, 0, 30.0);
+    let strength = calculate_strength(now, None, 0, 30.0, 0.5);
 
     // Fresh memory should have strength close to 1.0
     assert!(
@@ -1179,7 +1179,8 @@ async fn test_decay_old_memory_strength() {
     let now = Utc::now();
     let thirty_days_ago = now - Duration::days(30);
 
-    let strength = calculate_strength(thirty_days_ago, None, 0, 30.0);
+    // floor 0.0 = legacy unbounded curve, so one half-life lands at ~0.5.
+    let strength = calculate_strength(thirty_days_ago, None, 0, 30.0, 0.0);
 
     // After one half-life (30 days), strength should be approximately 0.5
     assert!(
@@ -1198,8 +1199,8 @@ async fn test_decay_access_boost() {
     let now = Utc::now();
     let thirty_days_ago = now - Duration::days(30);
 
-    let strength_no_access = calculate_strength(thirty_days_ago, None, 0, 30.0);
-    let strength_with_access = calculate_strength(thirty_days_ago, None, 10, 30.0);
+    let strength_no_access = calculate_strength(thirty_days_ago, None, 0, 30.0, 0.5);
+    let strength_with_access = calculate_strength(thirty_days_ago, None, 10, 30.0, 0.5);
 
     assert!(
         strength_with_access > strength_no_access,
@@ -1219,8 +1220,8 @@ async fn test_decay_recent_access_reset() {
     let thirty_days_ago = now - Duration::days(30);
     let yesterday = now - Duration::days(1);
 
-    let strength_no_recent = calculate_strength(thirty_days_ago, None, 0, 30.0);
-    let strength_recent_access = calculate_strength(thirty_days_ago, Some(yesterday), 0, 30.0);
+    let strength_no_recent = calculate_strength(thirty_days_ago, None, 0, 30.0, 0.5);
+    let strength_recent_access = calculate_strength(thirty_days_ago, Some(yesterday), 0, 30.0, 0.5);
 
     assert!(
         strength_recent_access > strength_no_recent,
@@ -1396,7 +1397,7 @@ async fn test_decay_minimum_strength_floor() {
     let now = Utc::now();
     let one_year_ago = now - Duration::days(365);
 
-    let strength = calculate_strength(one_year_ago, None, 0, 30.0);
+    let strength = calculate_strength(one_year_ago, None, 0, 30.0, 0.0);
 
     // Even very old memories should not go below minimum
     assert!(
@@ -1415,7 +1416,7 @@ async fn test_decay_maximum_strength_cap() {
     let now = Utc::now();
 
     // Fresh memory with many accesses
-    let strength = calculate_strength(now, Some(now), 1000, 30.0);
+    let strength = calculate_strength(now, Some(now), 1000, 30.0, 0.5);
 
     // Should not exceed maximum
     assert!(

@@ -27,12 +27,20 @@ use crate::models::{
 };
 
 use super::decay::{
-    blend_scores, calculate_strength, DEFAULT_HALF_LIFE_DAYS, DEFAULT_STRENGTH_WEIGHT,
+    blend_scores, calculate_strength, DEFAULT_HALF_LIFE_DAYS, DEFAULT_STRENGTH_FLOOR,
+    DEFAULT_STRENGTH_WEIGHT,
 };
 use super::fold_storage::FoldStorageService;
 use super::EmbeddingService;
 use super::LlmService;
 use fold_qdrant::{QdrantService, SearchFilter};
+
+/// Gentle recency decay for git/commit search. Commits are time-ordered, so a
+/// small recency bias is desirable, but the default 30-day half-life buries
+/// older commits across a repo's multi-month history. A long half-life and a
+/// small weight make recency a near-tie breaker rather than a dominant factor.
+const COMMIT_HALF_LIFE_DAYS: f64 = 180.0;
+const COMMIT_STRENGTH_WEIGHT: f64 = 0.08;
 
 /// Safe floor char boundary (stable alternative to str::floor_char_boundary)
 fn floor_char_boundary(s: &str, index: usize) -> usize {
@@ -1431,11 +1439,64 @@ Return JSON:
         memory_type: Option<MemoryType>,
         limit: usize,
     ) -> Result<Vec<MemorySearchResult>> {
+        let filter = memory_type.map(|mt| SearchFilter::new().with_type(mt.as_str()));
+        self.search_inner(project_id, project_slug, query, limit, filter, None)
+            .await
+    }
+
+    /// Search memories restricted to a memory source (file/git/agent).
+    ///
+    /// The source is pushed down into the vector search as a `type` filter so
+    /// the top-K candidates are drawn from the requested source, rather than
+    /// being selected globally and filtered afterwards (which starves minority
+    /// sources - e.g. git commits in a file-heavy project - out of the
+    /// candidate set before the filter ever runs).
+    ///
+    /// Git/commit search also uses a gentle recency decay: commits are
+    /// intrinsically time-ordered, but the default 30-day half-life buries
+    /// older commits across a repo's multi-month history, so a long half-life
+    /// plus a small weight keeps recency as a near-tie breaker only.
+    pub async fn search_by_source(
+        &self,
+        project_id: &str,
+        project_slug: &str,
+        query: &str,
+        limit: usize,
+        source: Option<MemorySource>,
+    ) -> Result<Vec<MemorySearchResult>> {
+        // Map source -> the memory `type` stored in the vector payload. Git
+        // memories are commits (PRs are not synced yet); file memories are
+        // codebase chunks. Agent memories span many types, so they keep the
+        // unfiltered path and rely on the caller's post-filter.
+        let (filter, decay_override) = match source {
+            Some(MemorySource::Git) => (
+                Some(SearchFilter::new().with_type("commit")),
+                Some((COMMIT_HALF_LIFE_DAYS, COMMIT_STRENGTH_WEIGHT)),
+            ),
+            Some(MemorySource::File) => {
+                (Some(SearchFilter::new().with_type("codebase")), None)
+            }
+            _ => (None, None),
+        };
+        self.search_inner(project_id, project_slug, query, limit, filter, decay_override)
+            .await
+    }
+
+    /// Core semantic search: embed the query, run a (optionally payload-filtered)
+    /// vector search, blend each hit's similarity with ACT-R decay strength,
+    /// re-rank, and truncate. `decay_override` supplies `(half_life_days,
+    /// strength_weight)`; when `None` the project's configured decay is used.
+    async fn search_inner(
+        &self,
+        project_id: &str,
+        project_slug: &str,
+        query: &str,
+        limit: usize,
+        filter: Option<SearchFilter>,
+        decay_override: Option<(f64, f64)>,
+    ) -> Result<Vec<MemorySearchResult>> {
         // Generate query embedding using search-priority providers
         let embedding = self.embeddings.embed_single_for_search(query).await?;
-
-        // Build filter
-        let filter = memory_type.map(|mt| SearchFilter::new().with_type(mt.as_str()));
 
         // Search in Qdrant - fetch more results to allow for re-ranking
         let fetch_limit = (limit * 2).min(100);
@@ -1447,13 +1508,23 @@ Return JSON:
         let project = crate::db::get_project(&self.db, project_id).await?;
         let project_root = std::path::PathBuf::from(&project.root_path);
 
-        // Get decay config from project settings (or use defaults)
-        let half_life = project
-            .decay_half_life_days
-            .unwrap_or(DEFAULT_HALF_LIFE_DAYS);
-        let strength_weight = project
-            .decay_strength_weight
-            .unwrap_or(DEFAULT_STRENGTH_WEIGHT);
+        // Decay config: explicit override (e.g. gentle decay for commits) or
+        // the project's configured settings (or defaults). The recency floor
+        // (how far strength decays before it plateaus) always comes from the
+        // project config so the bounded-curve shape is consistent.
+        let (half_life, strength_weight) = decay_override.unwrap_or_else(|| {
+            (
+                project
+                    .decay_half_life_days
+                    .unwrap_or(DEFAULT_HALF_LIFE_DAYS),
+                project
+                    .decay_strength_weight
+                    .unwrap_or(DEFAULT_STRENGTH_WEIGHT),
+            )
+        });
+        let strength_floor = project
+            .decay_strength_floor
+            .unwrap_or(DEFAULT_STRENGTH_FLOOR);
 
         let mut results = Vec::with_capacity(vector_results.len());
         for vr in vector_results {
@@ -1472,6 +1543,7 @@ Return JSON:
                 memory.last_accessed,
                 memory.retrieval_count,
                 half_life,
+                strength_floor,
             );
 
             // Blend semantic relevance with retrieval strength

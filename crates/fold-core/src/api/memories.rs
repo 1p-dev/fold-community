@@ -745,15 +745,18 @@ async fn search_memories(
         return Err(Error::Validation("Query cannot be empty".into()));
     }
 
-    // Use MemoryService for search (pure similarity, no decay)
-    // Fetch more to account for post-filtering
+    // Search the requested source. The source is pushed into the vector
+    // query (as a type filter) so the candidate top-K is drawn from that
+    // source instead of being filtered afterwards; over-fetch still helps the
+    // same-file grouping below.
     let search_results = state
         .memory
-        .search(
+        .search_by_source(
             &project.id,
             &project.slug,
             &request.query,
             (request.limit * 3) as usize,
+            request.source,
         )
         .await?;
 

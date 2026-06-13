@@ -219,14 +219,17 @@ async fn search(
         return Err(Error::Validation("Query cannot be empty".into()));
     }
 
-    // Search memories (chunks are now memories, so they appear naturally)
+    // Search memories (chunks are now memories, so they appear naturally).
+    // A source filter is pushed into the vector query so minority sources are
+    // not starved out of the candidate set before post-filtering.
     let search_results = state
         .memory
-        .search(
+        .search_by_source(
             &project.id,
             &project.slug,
             &request.query,
             request.limit as usize * 3,
+            request.source,
         )
         .await?;
 

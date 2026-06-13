@@ -154,6 +154,8 @@ async fn run_migrations(pool: &DbPool) {
         "CREATE INDEX IF NOT EXISTS idx_projects_group ON projects(project_group)",
         // Index on name for search/sort
         "CREATE INDEX IF NOT EXISTS idx_projects_name ON projects(name)",
+        // Per-project recency decay floor (bounded-curve plateau)
+        "ALTER TABLE projects ADD COLUMN decay_strength_floor REAL",
     ];
 
     for sql in &migrations {

@@ -17,6 +17,13 @@ pub const MIN_STRENGTH: f64 = 0.01;
 /// Maximum strength cap.
 pub const MAX_STRENGTH: f64 = 1.0;
 
+/// Default asymptotic floor for pure-recency strength. Recency decays from 1.0
+/// toward this value (not toward 0), so ageing costs a bounded amount of
+/// strength and then plateaus - an item a year old is barely weaker than one a
+/// few months old. Configurable per project via the algorithm config API.
+/// `0.0` reproduces unbounded decay; `1.0` disables recency entirely.
+pub const DEFAULT_STRENGTH_FLOOR: f64 = 0.5;
+
 /// Configuration for decay calculations.
 #[derive(Debug, Clone)]
 pub struct DecayConfig {
@@ -54,11 +61,17 @@ impl DecayConfig {
 }
 
 /// Calculate the retrieval strength of a memory.
+///
+/// `strength_floor` is the asymptote of the recency curve: strength decays
+/// from 1.0 toward the floor rather than toward 0, so age costs a bounded
+/// amount and then plateaus. `0.0` = unbounded decay (legacy), `1.0` = recency
+/// ignored.
 pub fn calculate_strength(
     updated_at: DateTime<Utc>,
     last_accessed: Option<DateTime<Utc>>,
     retrieval_count: i32,
     half_life_days: f64,
+    strength_floor: f64,
 ) -> f64 {
     let now = Utc::now();
 
@@ -73,13 +86,17 @@ pub fn calculate_strength(
 
     let decay_factor = 0.5_f64.powf(days_elapsed / half_life_days);
 
+    // Bounded recency: lerp from the floor (very old) up to 1.0 (brand new).
+    let floor = strength_floor.clamp(0.0, 1.0);
+    let recency = floor + (1.0 - floor) * decay_factor;
+
     let access_boost = if retrieval_count > 0 {
         (1.0 + retrieval_count as f64).log2() * 0.1
     } else {
         0.0
     };
 
-    let strength = decay_factor + access_boost;
+    let strength = recency + access_boost;
     strength.clamp(MIN_STRENGTH, MAX_STRENGTH)
 }
 
@@ -130,15 +147,36 @@ mod tests {
     #[test]
     fn test_fresh_memory_has_high_strength() {
         let now = Utc::now();
-        let strength = calculate_strength(now, None, 0, 30.0);
+        let strength = calculate_strength(now, None, 0, 30.0, DEFAULT_STRENGTH_FLOOR);
         assert!(strength > 0.95);
     }
 
     #[test]
-    fn test_old_memory_decays() {
+    fn test_old_memory_decays_toward_floor() {
         let now = Utc::now();
         let thirty_days_ago = now - Duration::days(30);
-        let strength = calculate_strength(thirty_days_ago, None, 0, 30.0);
+        // One half-life with floor 0.5: 0.5 + 0.5 * 0.5 = 0.75.
+        let strength = calculate_strength(thirty_days_ago, None, 0, 30.0, DEFAULT_STRENGTH_FLOOR);
+        assert!(strength > 0.70 && strength < 0.80);
+    }
+
+    #[test]
+    fn test_decay_plateaus_at_floor() {
+        let now = Utc::now();
+        let three_months = calculate_strength(now - Duration::days(90), None, 0, 30.0, 0.5);
+        let one_year = calculate_strength(now - Duration::days(365), None, 0, 30.0, 0.5);
+        // Both sit near the floor and barely differ: ageing has plateaued.
+        assert!(three_months >= 0.5 && three_months < 0.6);
+        assert!(one_year >= 0.5 && one_year <= three_months);
+        assert!((three_months - one_year) < 0.07);
+    }
+
+    #[test]
+    fn test_floor_zero_is_unbounded_decay() {
+        let now = Utc::now();
+        let thirty_days_ago = now - Duration::days(30);
+        // floor 0.0 reproduces the legacy 0.5^(t/hl) curve.
+        let strength = calculate_strength(thirty_days_ago, None, 0, 30.0, 0.0);
         assert!(strength > 0.45 && strength < 0.55);
     }
 
@@ -146,8 +184,8 @@ mod tests {
     fn test_access_boosts_strength() {
         let now = Utc::now();
         let thirty_days_ago = now - Duration::days(30);
-        let strength_no_access = calculate_strength(thirty_days_ago, None, 0, 30.0);
-        let strength_with_access = calculate_strength(thirty_days_ago, None, 10, 30.0);
+        let strength_no_access = calculate_strength(thirty_days_ago, None, 0, 30.0, 0.5);
+        let strength_with_access = calculate_strength(thirty_days_ago, None, 10, 30.0, 0.5);
         assert!(strength_with_access > strength_no_access);
     }
 
@@ -156,8 +194,8 @@ mod tests {
         let now = Utc::now();
         let thirty_days_ago = now - Duration::days(30);
         let yesterday = now - Duration::days(1);
-        let strength_no_recent = calculate_strength(thirty_days_ago, None, 0, 30.0);
-        let strength_recent = calculate_strength(thirty_days_ago, Some(yesterday), 0, 30.0);
+        let strength_no_recent = calculate_strength(thirty_days_ago, None, 0, 30.0, 0.5);
+        let strength_recent = calculate_strength(thirty_days_ago, Some(yesterday), 0, 30.0, 0.5);
         assert!(strength_recent > strength_no_recent);
     }
 
@@ -183,10 +221,10 @@ mod tests {
     fn test_strength_clamped() {
         let now = Utc::now();
         let old = now - Duration::days(365);
-        let strength = calculate_strength(old, None, 0, 30.0);
+        let strength = calculate_strength(old, None, 0, 30.0, 0.0);
         assert!(strength >= MIN_STRENGTH);
 
-        let strength = calculate_strength(now, Some(now), 1000, 30.0);
+        let strength = calculate_strength(now, Some(now), 1000, 30.0, 0.5);
         assert!(strength <= MAX_STRENGTH);
     }
 }

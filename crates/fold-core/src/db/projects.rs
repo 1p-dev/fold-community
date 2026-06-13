@@ -118,6 +118,7 @@ pub struct Project {
     // Decay algorithm configuration
     pub decay_strength_weight: Option<f64>,
     pub decay_half_life_days: Option<f64>,
+    pub decay_strength_floor: Option<f64>,
 
     // Grouping
     pub project_group: Option<String>,
@@ -424,6 +425,7 @@ pub async fn update_project(pool: &DbPool, id: &str, input: UpdateProject) -> Re
 pub struct UpdateAlgorithmConfig {
     pub decay_strength_weight: Option<f64>,
     pub decay_half_life_days: Option<f64>,
+    pub decay_strength_floor: Option<f64>,
     pub ignored_commit_authors: Option<String>,
 }
 
@@ -442,6 +444,9 @@ pub async fn update_algorithm_config(
     }
     if let Some(half_life) = input.decay_half_life_days {
         updates.push(("decay_half_life_days = ?", true, half_life, String::new()));
+    }
+    if let Some(floor) = input.decay_strength_floor {
+        updates.push(("decay_strength_floor = ?", true, floor, String::new()));
     }
     if let Some(authors) = input.ignored_commit_authors {
         updates.push(("ignored_commit_authors = ?", false, 0.0, authors));

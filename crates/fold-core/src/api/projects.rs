@@ -2564,6 +2564,10 @@ pub struct AlgorithmConfigResponse {
     /// Half-life in days for memory decay
     /// Shorter values favour very recent memories
     pub decay_half_life_days: f64,
+    /// Recency-curve floor (0.0-1.0). Strength decays toward this value instead
+    /// of 0, so age costs a bounded amount and then plateaus. 0.0 = unbounded
+    /// decay, 1.0 = recency ignored.
+    pub decay_strength_floor: f64,
     /// Author patterns to ignore during webhook processing
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ignored_commit_authors: Vec<String>,
@@ -2576,6 +2580,8 @@ pub struct UpdateAlgorithmConfigRequest {
     pub strength_weight: Option<f64>,
     /// Half-life in days for memory decay
     pub decay_half_life_days: Option<f64>,
+    /// Recency-curve floor (0.0-1.0); see AlgorithmConfigResponse.
+    pub decay_strength_floor: Option<f64>,
     /// Author patterns to ignore during webhook processing
     pub ignored_commit_authors: Option<Vec<String>>,
 }
@@ -2605,6 +2611,9 @@ async fn get_algorithm_config(
     Ok(Json(AlgorithmConfigResponse {
         strength_weight: project.decay_strength_weight.unwrap_or(0.3),
         decay_half_life_days: project.decay_half_life_days.unwrap_or(30.0),
+        decay_strength_floor: project
+            .decay_strength_floor
+            .unwrap_or(crate::services::decay::DEFAULT_STRENGTH_FLOOR),
         ignored_commit_authors: ignored_authors,
     }))
 }
@@ -2640,10 +2649,20 @@ async fn update_algorithm_config(
         }
     }
 
+    // Validate decay_strength_floor range
+    if let Some(floor) = request.decay_strength_floor {
+        if !(0.0..=1.0).contains(&floor) {
+            return Err(Error::Validation(
+                "decay_strength_floor must be between 0.0 and 1.0".into(),
+            ));
+        }
+    }
+
     // Build update
     let input = crate::db::UpdateAlgorithmConfig {
         decay_strength_weight: request.strength_weight,
         decay_half_life_days: request.decay_half_life_days,
+        decay_strength_floor: request.decay_strength_floor,
         ignored_commit_authors: request
             .ignored_commit_authors
             .and_then(|authors| serde_json::to_string(&authors).ok()),
@@ -2660,6 +2679,9 @@ async fn update_algorithm_config(
     Ok(Json(AlgorithmConfigResponse {
         strength_weight: updated.decay_strength_weight.unwrap_or(0.3),
         decay_half_life_days: updated.decay_half_life_days.unwrap_or(30.0),
+        decay_strength_floor: updated
+            .decay_strength_floor
+            .unwrap_or(crate::services::decay::DEFAULT_STRENGTH_FLOOR),
         ignored_commit_authors: ignored_authors,
     }))
 }

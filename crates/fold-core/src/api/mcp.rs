@@ -1508,11 +1508,19 @@ async fn execute_memory_search(state: &AppState, args: Value) -> Result<String> 
     // Get project
     let project = db::get_project_by_id_or_slug(&state.db, &params.project).await?;
 
-    // Search via memory service (chunks are now memories, appear naturally)
-    // Fetch more results to account for post-filtering
+    // Search via memory service (chunks are now memories, appear naturally).
+    // Push the source into the vector query so minority sources (e.g. git
+    // commits) are not starved from the candidate set before post-filtering.
+    let source_filter = params.source.as_deref().and_then(MemorySource::from_str);
     let results = state
         .memory
-        .search(&project.id, &project.slug, &params.query, params.limit * 3)
+        .search_by_source(
+            &project.id,
+            &project.slug,
+            &params.query,
+            params.limit * 3,
+            source_filter,
+        )
         .await?;
 
     // Parse date filters

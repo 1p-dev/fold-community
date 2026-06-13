@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS projects (
     ignored_commit_authors TEXT,      -- JSON array
     decay_strength_weight REAL,
     decay_half_life_days REAL,
+    decay_strength_floor REAL,        -- recency curve floor (0=unbounded decay, 1=no decay)
 
     -- Grouping
     project_group TEXT,               -- optional label for grouping projects
