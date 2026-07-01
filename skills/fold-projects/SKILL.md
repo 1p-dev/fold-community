@@ -128,6 +128,8 @@ Why it's a metadata operation: memories store paths **relative** to `root_path` 
 - Remote (`github`/`gitlab`) projects are rejected: their root is a managed clone path, moved by changing the remote, not this endpoint.
 - Response: `{ "project": { … }, "job_id": "…", "message": "…" }`. `job_id` is present only when `reindex: true` queued a reconcile.
 
+There's also an MCP tool for this — **`project_relocate`** (`{ "project": "<id-or-slug>", "new_root_path": "…", "reindex": false }`). It shares the exact same server-side path as the REST endpoint (same guards, same defaults), so agents can relocate without raw REST. Requires write access to the project.
+
 ## Delete a project (destructive — confirm first)
 
 ```bash

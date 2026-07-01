@@ -585,6 +585,19 @@ async fn handle_tools_list(
             }),
         },
         ToolDefinition {
+            name: "project_relocate".into(),
+            description: "Move a LOCAL project's root_path to a new directory on the server without re-embedding. Memories are keyed by slug + relative path, so moving the same files to the same relative paths keeps the index, vectors, and Qdrant valid — only root_path changes and the file watcher is re-pointed. Metadata-only by default; set reindex=true to also queue an incremental reconcile (prunes files that didn't move, picks up changes). The new directory must already exist on the server. Local projects only; requires write access.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project ID or slug" },
+                    "new_root_path": { "type": "string", "description": "New directory the project's files now live in on the server (absolute, or relative to the server's working dir). Must already exist." },
+                    "reindex": { "type": "boolean", "description": "Also queue an incremental reconcile after the move (default: false)." }
+                },
+                "required": ["project", "new_root_path"]
+            }),
+        },
+        ToolDefinition {
             name: "file_read".into(),
             description: "Read a source file from a project by path. Returns text content with optional line range selection (offset/limit, head, or tail). For binary files, returns metadata only. Maximum file size: 10 MB. Maximum lines per request: 5000.".into(),
             input_schema: serde_json::json!({
@@ -733,7 +746,7 @@ async fn handle_tools_call(
     // any project's memories or branches by supplying its slug/id as the
     // `project` argument -- a cross-tenant read leak surfaced by the
     // isolation test suite.
-    let write_tools = ["memory_add", "memory_update", "memory_delete"];
+    let write_tools = ["memory_add", "memory_update", "memory_delete", "project_relocate"];
     let read_tools = [
         "project_stats",
         "file_read",
@@ -811,8 +824,11 @@ async fn handle_tools_call(
             }
 
             // Git-sourced projects do not allow agent memory writes. Checked
-            // after access so this error never reaches non-members.
-            if write_tools.contains(&call_params.name.as_str()) && project.is_remote() {
+            // after access so this error never reaches non-members. Scoped to
+            // the memory tools: project_relocate is also a write tool but has
+            // its own local-only guard with a clearer message.
+            let memory_write_tools = ["memory_add", "memory_update", "memory_delete"];
+            if memory_write_tools.contains(&call_params.name.as_str()) && project.is_remote() {
                 return JsonRpcResponse::error(
                     id,
                     INVALID_PARAMS,
@@ -833,6 +849,9 @@ async fn handle_tools_call(
             execute_github_project_create(state, auth, call_params.arguments).await
         }
         "project_stats" => execute_project_stats(state, call_params.arguments).await,
+        "project_relocate" => {
+            execute_project_relocate(state, auth, call_params.arguments).await
+        }
         "memory_add" => execute_memory_add(state, call_params.arguments).await,
         "memory_search" => execute_memory_search(state, call_params.arguments).await,
         "memory_list" => execute_memory_list(state, call_params.arguments).await,
@@ -963,6 +982,44 @@ async fn execute_project_list(
             "name": p.name,
             "description": p.description
         })).collect::<Vec<_>>()
+    }))?)
+}
+
+/// MCP `project_relocate`: move a local project's root_path. Reuses the exact
+/// same `relocate_project_core` path as `POST /projects/:id/relocate`, so the
+/// two entry points can never drift.
+async fn execute_project_relocate(
+    state: &AppState,
+    auth: &crate::middleware::AuthContext,
+    args: Value,
+) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Params {
+        project: String,
+        new_root_path: String,
+        #[serde(default)]
+        reindex: bool,
+    }
+
+    let params: Params = serde_json::from_value(args)?;
+
+    let project = db::get_project_by_id_or_slug(&state.db, &params.project).await?;
+    let outcome = crate::api::projects::relocate_project_core(
+        state,
+        project,
+        &params.new_root_path,
+        params.reindex,
+        auth.is_admin,
+    )
+    .await?;
+
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "project_id": outcome.project.id,
+        "project_slug": outcome.project.slug,
+        "provider": outcome.project.provider,
+        "root_path": outcome.project.root_path,
+        "reindex_job_id": outcome.job_id,
+        "message": outcome.message,
     }))?)
 }
 

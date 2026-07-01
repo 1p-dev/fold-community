@@ -58,11 +58,8 @@ fn validate_patterns(patterns: &[String]) -> Result<()> {
 ///
 /// Shared by project creation and relocation so the rule can't drift between
 /// the two entry points.
-fn reject_server_state_root_path(
-    auth: &crate::middleware::AuthUser,
-    root_path: &str,
-) -> Result<()> {
-    if auth.is_admin() {
+fn reject_server_state_root_path(is_admin: bool, root_path: &str) -> Result<()> {
+    if is_admin {
         return Ok(());
     }
 
@@ -933,7 +930,7 @@ async fn create_project(
     // Reject root_paths that point at the server's own state (db dir / cloned
     // repos dir) for non-admin users — otherwise they could read server-managed
     // files via the file-read endpoint.
-    reject_server_state_root_path(&auth, &root_path)?;
+    reject_server_state_root_path(auth.is_admin(), &root_path)?;
 
     // Resolve access token: manual PAT > connected account (with refresh) > auto-resolve from user's connections > none
     let (resolved_token, resolved_account_id) = if request.access_token.is_some() {
@@ -3148,39 +3145,84 @@ async fn relocate_project(
     Path(id): Path<String>,
     Json(body): Json<RelocateRequest>,
 ) -> Result<Json<RelocateResponse>> {
-    // 1. Load + guard: local projects only.
     let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
+    let outcome = relocate_project_core(
+        &state,
+        project,
+        &body.new_root_path,
+        body.reindex,
+        auth.is_admin(),
+    )
+    .await?;
 
+    let job_id = outcome
+        .job_id
+        .as_deref()
+        .map(|j| Uuid::parse_str(j).unwrap_or_else(|_| Uuid::new_v4()));
+    let project = build_project_response(&state, outcome.project).await;
+
+    Ok(Json(RelocateResponse {
+        project,
+        job_id,
+        message: outcome.message,
+    }))
+}
+
+/// Outcome of a relocate operation, shared by the REST handler and the
+/// `project_relocate` MCP tool.
+pub(crate) struct RelocateOutcome {
+    /// The project after the move (unchanged on a same-path no-op).
+    pub project: crate::db::Project,
+    /// The reconcile job id, when one was queued (`reindex = true` and the path
+    /// actually changed).
+    pub job_id: Option<String>,
+    pub message: String,
+}
+
+/// Core relocate logic shared by `POST /projects/:id/relocate` and the
+/// `project_relocate` MCP tool. Callers must resolve and authorise `project`
+/// first; `is_admin` gates the server-state-path protection.
+///
+/// Guards local-only + no-op, validates the new path exists, quiesces in-flight
+/// index jobs, swaps `root_path`, re-points the file watcher, and (only when
+/// `reindex`) queues an incremental (non-force) reconcile. See the REST handler
+/// docs for why this is cheap (memories are keyed by `slug + relative path`).
+pub(crate) async fn relocate_project_core(
+    state: &AppState,
+    project: crate::db::Project,
+    new_root_path_input: &str,
+    reindex: bool,
+    is_admin: bool,
+) -> Result<RelocateOutcome> {
+    // Guard: local projects only.
     if !project.is_local() {
         return Err(Error::Validation(
             "relocate is only supported for local projects".into(),
         ));
     }
-
-    if body.new_root_path.trim().is_empty() {
+    if new_root_path_input.trim().is_empty() {
         return Err(Error::Validation("new_root_path must not be empty".into()));
     }
 
-    // 2. Resolve the new path to an absolute, normalised form (mirrors creation).
-    let new_root_path = resolve_absolute_root_path(&body.new_root_path)
+    // Resolve the new path to an absolute, normalised form (mirrors creation).
+    let new_root_path = resolve_absolute_root_path(new_root_path_input)
         .to_string_lossy()
         .to_string();
 
-    // Idempotent: if the resolved path is unchanged, do nothing and report success.
+    // Idempotent: an unchanged path does nothing.
     if new_root_path == project.root_path {
-        let response = build_project_response(&state, project).await;
-        return Ok(Json(RelocateResponse {
-            project: response,
+        return Ok(RelocateOutcome {
             job_id: None,
             message: "Project already at that root_path; nothing to do".to_string(),
-        }));
+            project,
+        });
     }
 
-    // Non-admins cannot relocate a project onto the server's own state dirs.
-    reject_server_state_root_path(&auth, &new_root_path)?;
+    // Non-admins cannot relocate onto the server's own state dirs.
+    reject_server_state_root_path(is_admin, &new_root_path)?;
 
-    // 3. Validate the new path exists and is a readable directory. Do NOT mutate
-    //    on a bad path.
+    // Validate the new path exists and is a readable directory. Do NOT mutate
+    // on a bad path.
     match tokio::fs::metadata(&new_root_path).await {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => {
@@ -3195,10 +3237,10 @@ async fn relocate_project(
         }
     }
 
-    // 4. Quiesce in-flight work: cancel any running/pending index job so a
-    //    mid-scan job (reading the old, now-moved root) can't prune memories
-    //    against a directory that no longer holds the files.
-    let cancelled = crate::db::cancel_project_jobs(&state.db, &project.id, "Project relocated").await?;
+    // Quiesce in-flight work so a mid-scan job (reading the old, now-moved root)
+    // can't prune memories against a directory that no longer holds the files.
+    let cancelled =
+        crate::db::cancel_project_jobs(&state.db, &project.id, "Project relocated").await?;
     if cancelled > 0 {
         info!(
             project_id = %project.id,
@@ -3207,7 +3249,7 @@ async fn relocate_project(
         );
     }
 
-    // 5. Swap root_path (dedicated query; never exposed on the generic update DTO).
+    // Swap root_path (dedicated query; never exposed on the generic update DTO).
     let updated =
         crate::db::update_project_root_path(&state.db, &project.id, &new_root_path).await?;
 
@@ -3219,7 +3261,7 @@ async fn relocate_project(
         "Relocated project root_path"
     );
 
-    // 6. Re-point the file watcher: unwatch the old directory, watch the new one.
+    // Re-point the file watcher: unwatch the old directory, watch the new one.
     state.events.project_relocated(
         &updated.id,
         &updated.name,
@@ -3227,12 +3269,11 @@ async fn relocate_project(
         &updated.root_path,
     );
 
-    // 7. Optionally queue an incremental (non-force) reconcile. Off by default:
-    //    a clean move needs none. When requested, every file whose content is
-    //    unchanged hash-skips before any LLM/embedding call, so it's still
-    //    cheap; files that didn't make the move are pruned. Callers can also
-    //    reach this any time via POST /projects/:id/reindex.
-    let (job_id, message) = if body.reindex {
+    // Optionally queue an incremental (non-force) reconcile. Off by default: a
+    // clean move needs none. When requested, unchanged files hash-skip before
+    // any LLM/embedding call, so it's still cheap; files that didn't make the
+    // move are pruned. Also reachable any time via POST /projects/:id/reindex.
+    let (job_id, message) = if reindex {
         let new_job_id = crate::models::new_id();
         let result = crate::db::create_project_job_deduplicated(
             &state.db,
@@ -3253,8 +3294,7 @@ async fn relocate_project(
                 updated.slug, updated.root_path, job.id
             )
         };
-        let job_uuid = Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4());
-        (Some(job_uuid), message)
+        (Some(job.id.clone()), message)
     } else {
         info!(
             project_id = %updated.id,
@@ -3269,13 +3309,11 @@ async fn relocate_project(
         )
     };
 
-    let response = build_project_response(&state, updated).await;
-
-    Ok(Json(RelocateResponse {
-        project: response,
+    Ok(RelocateOutcome {
+        project: updated,
         job_id,
         message,
-    }))
+    })
 }
 
 /// Query parameters for sync-commits.

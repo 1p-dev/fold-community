@@ -52,7 +52,7 @@ Before any REST/MCP work, the agent needs a bearer token. Two paths:
 ## Two ways to talk to Fold
 
 - **REST** — `curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/...`. See `docs/deployment.md` in this repo for the quick reference.
-- **MCP** — JSON-RPC over `POST /mcp`. Tools include `memory_search`, `memory_list`, `memory_content`, `file_read`, `project_stats`, `setup`, `list_connections`, `connect_account`, `github_project_create`, `memory_add`, `memory_update`, `memory_delete`. Most agents should prefer MCP — it's narrower and safer.
+- **MCP** — JSON-RPC over `POST /mcp`. Tools include `memory_search`, `memory_list`, `memory_content`, `file_read`, `project_stats`, `project_relocate`, `setup`, `list_connections`, `connect_account`, `github_project_create`, `memory_add`, `memory_update`, `memory_delete`. Most agents should prefer MCP — it's narrower and safer.
 
 ## Where things live on the server
 
