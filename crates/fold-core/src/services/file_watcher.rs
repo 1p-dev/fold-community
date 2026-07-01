@@ -599,6 +599,33 @@ impl FileWatcher {
                 Ok(FoldEvent::ProjectDeleted(event)) => {
                     Self::unwatch_project(&inner, &event.project_id).await;
                 }
+                Ok(FoldEvent::ProjectRelocated(event)) => {
+                    if event.provider == "local" {
+                        info!(
+                            project_id = %event.project_id,
+                            project_name = %event.project_name,
+                            new_root_path = ?event.root_path,
+                            "Local project relocated, re-pointing file watcher"
+                        );
+
+                        // Release the watch on the old (now-stale) root first, then
+                        // start watching the new directory. Re-fetch the project so
+                        // the new root_path and patterns are picked up.
+                        Self::unwatch_project(&inner, &event.project_id).await;
+                        match db::get_project(&inner.db, &event.project_id).await {
+                            Ok(project) => {
+                                Self::watch_project_inner(&inner, &project).await;
+                            }
+                            Err(e) => {
+                                warn!(
+                                    project_id = %event.project_id,
+                                    error = %e,
+                                    "Failed to load project to re-point file watcher"
+                                );
+                            }
+                        }
+                    }
+                }
                 Ok(_) => {
                     // Ignore other events
                 }

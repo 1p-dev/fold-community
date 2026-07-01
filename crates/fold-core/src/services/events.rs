@@ -51,6 +51,11 @@ pub enum FoldEvent {
 
     /// A project was deleted
     ProjectDeleted(ProjectLifecycleEvent),
+
+    /// A local project's root_path was relocated to a new directory.
+    /// `root_path` carries the NEW path; consumers (e.g. the file watcher)
+    /// re-point from the old directory to this one.
+    ProjectRelocated(ProjectLifecycleEvent),
 }
 
 impl FoldEvent {
@@ -74,6 +79,7 @@ impl FoldEvent {
             FoldEvent::FileChanged(_) => "file:changed",
             FoldEvent::ProjectCreated(_) => "project:created",
             FoldEvent::ProjectDeleted(_) => "project:deleted",
+            FoldEvent::ProjectRelocated(_) => "project:relocated",
         }
     }
 
@@ -98,6 +104,9 @@ impl FoldEvent {
             FoldEvent::Heartbeat(_) => None,
             FoldEvent::ProjectCreated(_) => None,
             FoldEvent::ProjectDeleted(_) => None,
+            // Relocation is scoped to the affected project, so only users with
+            // access are notified (unlike create/delete which are global).
+            FoldEvent::ProjectRelocated(e) => Some(&e.project_id),
         }
     }
 

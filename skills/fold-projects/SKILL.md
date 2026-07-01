@@ -20,7 +20,7 @@ A project is a row in `projects` with these fields that matter operationally:
 - `access_token` — optional, for private remote repos
 - `include_patterns` / `exclude_patterns` — JSON arrays of globs
 
-`provider`, `root_path`, and (for remote) the remote fields are immutable post-create in practice — change them by deleting and recreating.
+`provider` and (for remote) the remote fields are immutable post-create in practice — change them by deleting and recreating. `root_path` is immutable on the generic update path, but a **local** project can be moved to a new directory with the dedicated relocate endpoint (see [Relocate a local project](#relocate-a-local-project-move-root_path)) — no delete/recreate, and nothing is re-embedded.
 
 ## Create a project (local)
 
@@ -100,6 +100,33 @@ curl -X PATCH -H "Authorization: Bearer $TOKEN" \
 ```
 
 **Pattern change auto-triggers a reindex.** This is the supported way to refresh what's indexed. Safety ignores (`.git`, common build dirs, binary types) are enforced regardless of patterns. The default include is permissive (index everything not safety-ignored).
+
+## Relocate a local project (move `root_path`)
+
+For **local** projects only. Changes where the project's files live on disk without a delete/recreate and without re-embedding.
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "new_root_path": "/data/workspaces/new-location/fold" }' \
+  http://localhost:8765/projects/$SLUG/relocate
+```
+
+Move the files to the new location **first**, then call this. The new directory must exist and be readable by the Fold process (uid 999 in Docker) — a missing or unreadable path is rejected with 400 and nothing changes.
+
+Why it's a metadata operation: memories store paths **relative** to `root_path` and are keyed by `slug + relative path`, so as long as the same files exist at the same relative paths under the new root, every memory, vector, and Qdrant point stays valid. By default the endpoint just swaps `root_path` and re-points the file watcher — no re-scan, no job.
+
+- **Default is metadata-only.** For a clean move (files already at the same relative paths) that's all you need.
+- **`reindex` (optional, default `false`).** Set `true` to also queue an **incremental** reconcile — it hash-skips unchanged files (zero LLM/embedding calls) and prunes anything that didn't make the move. Use it if files may have been added, changed, or left behind. This is the same work as the standalone reconcile, so you can equivalently call `POST /projects/$SLUG/reindex` afterward. **Never pass `force`** — that would needlessly re-embed everything.
+
+  ```bash
+  curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+    -d '{ "new_root_path": "/data/workspaces/new/fold", "reindex": true }' \
+    http://localhost:8765/projects/$SLUG/relocate
+  ```
+
+- Remote (`github`/`gitlab`) projects are rejected: their root is a managed clone path, moved by changing the remote, not this endpoint.
+- Response: `{ "project": { … }, "job_id": "…", "message": "…" }`. `job_id` is present only when `reindex: true` queued a reconcile.
 
 ## Delete a project (destructive — confirm first)
 

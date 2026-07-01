@@ -859,9 +859,11 @@ pub async fn is_job_cancelled(pool: &DbPool, job_id: &str) -> Result<bool> {
 
 /// Cancel all pending/running/retry jobs for a project.
 ///
+/// `reason` is recorded as `last_error` on each cancelled job (e.g.
+/// "Project deleted" or "Project relocated") so job history explains why.
 /// Returns the number of jobs cancelled.
 /// Running jobs are marked as cancelled but may still be executing until they check status.
-pub async fn cancel_project_jobs(pool: &DbPool, project_id: &str) -> Result<u64> {
+pub async fn cancel_project_jobs(pool: &DbPool, project_id: &str, reason: &str) -> Result<u64> {
     let result = sqlx::query(
         r#"
         UPDATE jobs SET
@@ -869,11 +871,12 @@ pub async fn cancel_project_jobs(pool: &DbPool, project_id: &str) -> Result<u64>
             completed_at = datetime('now'),
             locked_at = NULL,
             locked_by = NULL,
-            last_error = 'Project deleted'
+            last_error = ?
         WHERE project_id = ?
         AND status IN ('pending', 'running', 'retry', 'paused')
         "#,
     )
+    .bind(reason)
     .bind(project_id)
     .execute(pool)
     .await?;

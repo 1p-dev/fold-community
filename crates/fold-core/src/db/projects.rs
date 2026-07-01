@@ -1434,4 +1434,37 @@ mod tests {
         let projects = list_projects(&pool).await.unwrap();
         assert_eq!(projects.len(), 3);
     }
+
+    #[tokio::test]
+    async fn test_update_project_root_path() {
+        let pool = setup_test_db().await;
+
+        create_project(
+            &pool,
+            test_create_input("proj-1", "relocate-me", "Relocate Me"),
+        )
+        .await
+        .unwrap();
+
+        let moved = update_project_root_path(&pool, "proj-1", "/new/location/relocate-me")
+            .await
+            .unwrap();
+
+        // Only root_path changes; identity/config fields are untouched.
+        assert_eq!(moved.root_path, "/new/location/relocate-me");
+        assert_eq!(moved.id, "proj-1");
+        assert_eq!(moved.slug, "relocate-me");
+        assert_eq!(moved.provider, "local");
+
+        // Change is persisted.
+        let fetched = get_project(&pool, "proj-1").await.unwrap();
+        assert_eq!(fetched.root_path, "/new/location/relocate-me");
+    }
+
+    #[tokio::test]
+    async fn test_update_project_root_path_missing() {
+        let pool = setup_test_db().await;
+        let result = update_project_root_path(&pool, "does-not-exist", "/x").await;
+        assert!(matches!(result, Err(Error::NotFound(_))));
+    }
 }

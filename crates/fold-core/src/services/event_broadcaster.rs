@@ -304,6 +304,26 @@ impl EventBroadcaster {
             timestamp: chrono::Utc::now().to_rfc3339(),
         }));
     }
+
+    /// Emit a project relocated event.
+    ///
+    /// `new_root_path` is the directory the project now lives in. The file
+    /// watcher uses this to unwatch the old root and start watching the new one.
+    pub fn project_relocated(
+        &self,
+        project_id: &str,
+        project_name: &str,
+        provider: &str,
+        new_root_path: &str,
+    ) {
+        self.emit(FoldEvent::ProjectRelocated(ProjectLifecycleEvent {
+            project_id: project_id.to_string(),
+            project_name: project_name.to_string(),
+            provider: provider.to_string(),
+            root_path: Some(new_root_path.to_string()),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        }));
+    }
 }
 
 impl Default for EventBroadcaster {

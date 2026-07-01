@@ -49,6 +49,63 @@ fn validate_patterns(patterns: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Reject root_paths that point at the server's own state (database directory
+/// or cloned-repos directory) for non-admin users.
+///
+/// Without this a non-admin could point a project at server-managed files and
+/// exfiltrate them via the file-read endpoint. Admins are trusted to point
+/// projects wherever they want. `root_path` should already be absolute.
+///
+/// Shared by project creation and relocation so the rule can't drift between
+/// the two entry points.
+fn reject_server_state_root_path(
+    auth: &crate::middleware::AuthUser,
+    root_path: &str,
+) -> Result<()> {
+    if auth.is_admin() {
+        return Ok(());
+    }
+
+    let config = crate::config();
+    let abs_root = normalize_path(std::path::PathBuf::from(root_path));
+    let mut forbidden: Vec<std::path::PathBuf> = Vec::new();
+
+    let db_path = std::path::PathBuf::from(&config.database.path);
+    if let Some(parent) = db_path.parent() {
+        let p = if parent.as_os_str().is_empty() {
+            std::path::PathBuf::from(".")
+        } else {
+            parent.to_path_buf()
+        };
+        forbidden.push(normalize_path(
+            std::env::current_dir().unwrap_or_default().join(&p),
+        ));
+    }
+    let repos_path = std::path::PathBuf::from(&config.storage.repos_path);
+    forbidden.push(normalize_path(
+        std::env::current_dir().unwrap_or_default().join(&repos_path),
+    ));
+
+    for f in &forbidden {
+        if abs_root == *f || abs_root.starts_with(f) || f.starts_with(&abs_root) {
+            return Err(Error::Forbidden);
+        }
+    }
+    Ok(())
+}
+
+/// Resolve a user-supplied path to an absolute, normalised string, mirroring
+/// the resolution used at project creation (relative paths are joined onto the
+/// server's cwd; `.`/`..` are collapsed). Does not require the path to exist.
+fn resolve_absolute_root_path(input: &str) -> std::path::PathBuf {
+    let p = std::path::Path::new(input);
+    if p.is_absolute() {
+        normalize_path(p.to_path_buf())
+    } else {
+        normalize_path(std::env::current_dir().unwrap_or_default().join(p))
+    }
+}
+
 /// Build project routes.
 pub fn routes(state: AppState) -> Router<AppState> {
     let auth_layer = middleware::from_fn_with_state(state.clone(), require_auth);
@@ -79,6 +136,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/:id/sync", post(sync_project))
         .route("/:id/sync-commits", post(sync_commits))
         .route("/:id/notify-changes", post(notify_changes))
+        .route("/:id/relocate", post(relocate_project))
         .route(
             "/:id/webhook",
             get(get_webhook_status)
@@ -855,18 +913,9 @@ async fn create_project(
     // Always resolve to an absolute path so it doesn't break when the server's
     // working directory changes (fixes #12).
     let root_path = match request.root_path {
-        Some(provided) => {
-            let p = std::path::Path::new(&provided);
-            if p.is_absolute() {
-                normalize_path(p.to_path_buf())
-                    .to_string_lossy()
-                    .to_string()
-            } else {
-                normalize_path(std::env::current_dir().unwrap_or_default().join(p))
-                    .to_string_lossy()
-                    .to_string()
-            }
-        }
+        Some(provided) => resolve_absolute_root_path(&provided)
+            .to_string_lossy()
+            .to_string(),
         None => {
             let config = crate::config();
             let owner = request.remote_owner.as_deref().unwrap_or("unknown");
@@ -881,37 +930,10 @@ async fn create_project(
         }
     };
 
-    // Reject root_paths that point at the server's own state.
-    //
-    // Without this, a non-admin user could create a project whose root_path is
-    // the database directory, the cloned-repos directory, or any other path
-    // containing server-managed files, then exfiltrate them via the file-read
-    // endpoint. Admins are trusted to point projects wherever they want.
-    if !auth.is_admin() {
-        let config = crate::config();
-        let abs_root = normalize_path(std::path::PathBuf::from(&root_path));
-        let mut forbidden: Vec<std::path::PathBuf> = Vec::new();
-        let db_path = std::path::PathBuf::from(&config.database.path);
-        if let Some(parent) = db_path.parent() {
-            let p = if parent.as_os_str().is_empty() {
-                std::path::PathBuf::from(".")
-            } else {
-                parent.to_path_buf()
-            };
-            forbidden.push(normalize_path(
-                std::env::current_dir().unwrap_or_default().join(&p),
-            ));
-        }
-        let repos_path = std::path::PathBuf::from(&config.storage.repos_path);
-        forbidden.push(normalize_path(
-            std::env::current_dir().unwrap_or_default().join(&repos_path),
-        ));
-        for f in &forbidden {
-            if abs_root == *f || abs_root.starts_with(f) || f.starts_with(&abs_root) {
-                return Err(Error::Forbidden);
-            }
-        }
-    }
+    // Reject root_paths that point at the server's own state (db dir / cloned
+    // repos dir) for non-admin users — otherwise they could read server-managed
+    // files via the file-read endpoint.
+    reject_server_state_root_path(&auth, &root_path)?;
 
     // Resolve access token: manual PAT > connected account (with refresh) > auto-resolve from user's connections > none
     let (resolved_token, resolved_account_id) = if request.access_token.is_some() {
@@ -1027,46 +1049,7 @@ async fn get_project(
     Path(id): Path<String>,
 ) -> Result<Json<ProjectResponse>> {
     let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
-
-    let ignored_authors = project
-        .ignored_commit_authors
-        .as_ref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
-
-    // Get actual memory count
-    let memory_count = crate::db::count_project_memories(&state.db, &project.id)
-        .await
-        .unwrap_or(0) as u32;
-
-    let webhook_registered = if project.is_remote() {
-        Some(project.webhook_id.is_some())
-    } else {
-        None
-    };
-
-    let include = project.index_patterns_vec();
-    let exclude = project.ignore_patterns_vec();
-
-    Ok(Json(ProjectResponse {
-        id: project.id.parse().unwrap_or_default(),
-        slug: project.slug,
-        name: project.name,
-        description: project.description,
-        provider: project.provider,
-        root_path: project.root_path,
-        remote_owner: project.remote_owner,
-        remote_repo: project.remote_repo,
-        remote_branch: project.remote_branch,
-        memory_count,
-        project_group: project.project_group.clone(),
-        ignored_commit_authors: ignored_authors,
-        webhook_registered,
-        include,
-        exclude,
-        created_at: project.created_at.parse().unwrap_or_else(|_| Utc::now()),
-        updated_at: project.updated_at.parse().unwrap_or_else(|_| Utc::now()),
-    }))
+    Ok(Json(build_project_response(&state, project).await))
 }
 
 /// Update a project.
@@ -1342,7 +1325,8 @@ async fn delete_project(
     }
 
     // 1. Cancel all pending/running jobs for this project
-    let cancelled_jobs = crate::db::cancel_project_jobs(&state.db, &existing.id).await?;
+    let cancelled_jobs =
+        crate::db::cancel_project_jobs(&state.db, &existing.id, "Project deleted").await?;
     if cancelled_jobs > 0 {
         info!(project_id = %existing.id, count = cancelled_jobs, "Cancelled pending jobs");
     }
@@ -3058,6 +3042,242 @@ async fn notify_changes(
     }))
 }
 
+/// Build the public `ProjectResponse` (with a live memory count) for a project.
+async fn build_project_response(
+    state: &AppState,
+    project: crate::db::Project,
+) -> ProjectResponse {
+    let ignored_commit_authors = project
+        .ignored_commit_authors
+        .as_ref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+
+    let memory_count = crate::db::count_project_memories(&state.db, &project.id)
+        .await
+        .unwrap_or(0) as u32;
+
+    let webhook_registered = if project.is_remote() {
+        Some(project.webhook_id.is_some())
+    } else {
+        None
+    };
+
+    let include = project.index_patterns_vec();
+    let exclude = project.ignore_patterns_vec();
+
+    ProjectResponse {
+        id: project.id.parse().unwrap_or_default(),
+        slug: project.slug,
+        name: project.name,
+        description: project.description,
+        provider: project.provider,
+        root_path: project.root_path,
+        remote_owner: project.remote_owner,
+        remote_repo: project.remote_repo,
+        remote_branch: project.remote_branch,
+        memory_count,
+        project_group: project.project_group.clone(),
+        ignored_commit_authors,
+        webhook_registered,
+        include,
+        exclude,
+        created_at: project.created_at.parse().unwrap_or_else(|_| Utc::now()),
+        updated_at: project.updated_at.parse().unwrap_or_else(|_| Utc::now()),
+    }
+}
+
+/// Request body for the relocate endpoint.
+#[derive(Debug, Deserialize)]
+struct RelocateRequest {
+    /// New directory the project's files now live in. Absolute, or relative to
+    /// the server's working directory. Must already exist on disk.
+    new_root_path: String,
+    /// Whether to also queue an incremental reconcile after the move.
+    ///
+    /// Defaults to **false**: relocation is a pure metadata operation
+    /// (memories are keyed by `slug + relative path`, so a move to the same
+    /// files at the same relative paths leaves the index valid) and the common
+    /// case needs no re-scan. Set true — or call `POST /projects/:id/reindex`
+    /// afterward — if files may have been added, changed, or left behind, so
+    /// the (incremental, content-hash-skipping) reconcile can pick up the diff
+    /// and prune anything missing.
+    #[serde(default)]
+    reindex: bool,
+}
+
+/// Response for the relocate endpoint.
+#[derive(Debug, Serialize)]
+struct RelocateResponse {
+    /// The project after the move (root_path reflects the new location).
+    project: ProjectResponse,
+    /// The incremental reconcile job queued after the move. `None` for a no-op
+    /// move (same path) or when no reconcile was requested (the default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job_id: Option<Uuid>,
+    message: String,
+}
+
+/// Relocate a local project's `root_path` to a new directory.
+///
+/// POST /projects/:id/relocate
+/// ```json
+/// { "new_root_path": "/data/workspaces/<new>/fold" }
+/// ```
+///
+/// This is the server-side primitive behind a client moving where its Fold
+/// project lives on disk. It is deliberately cheap: memories store paths
+/// **relative** to `root_path` and are keyed by `slug + relative path`, so a
+/// move to the same files at the same relative paths leaves every memory,
+/// vector, and Qdrant point valid — nothing is re-embedded and Qdrant is not
+/// touched. The only durable change is the `root_path` column.
+///
+/// Steps: guard (local-only, idempotent no-op on same path), validate the new
+/// path exists, quiesce in-flight index jobs, swap `root_path`, re-point the
+/// file watcher. By default that's all — a pure metadata move. Pass
+/// `reindex: true` (or call `POST /projects/:id/reindex` separately) to also
+/// queue an incremental (non-force) reconcile that hash-skips unchanged files
+/// and prunes anything that didn't make the move.
+///
+/// Local provider only — remote projects own their clone directory and are
+/// moved by changing the remote, not this endpoint.
+#[axum::debug_handler]
+async fn relocate_project(
+    State(state): State<AppState>,
+    axum::extract::Extension(auth): axum::extract::Extension<crate::middleware::AuthUser>,
+    Path(id): Path<String>,
+    Json(body): Json<RelocateRequest>,
+) -> Result<Json<RelocateResponse>> {
+    // 1. Load + guard: local projects only.
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
+
+    if !project.is_local() {
+        return Err(Error::Validation(
+            "relocate is only supported for local projects".into(),
+        ));
+    }
+
+    if body.new_root_path.trim().is_empty() {
+        return Err(Error::Validation("new_root_path must not be empty".into()));
+    }
+
+    // 2. Resolve the new path to an absolute, normalised form (mirrors creation).
+    let new_root_path = resolve_absolute_root_path(&body.new_root_path)
+        .to_string_lossy()
+        .to_string();
+
+    // Idempotent: if the resolved path is unchanged, do nothing and report success.
+    if new_root_path == project.root_path {
+        let response = build_project_response(&state, project).await;
+        return Ok(Json(RelocateResponse {
+            project: response,
+            job_id: None,
+            message: "Project already at that root_path; nothing to do".to_string(),
+        }));
+    }
+
+    // Non-admins cannot relocate a project onto the server's own state dirs.
+    reject_server_state_root_path(&auth, &new_root_path)?;
+
+    // 3. Validate the new path exists and is a readable directory. Do NOT mutate
+    //    on a bad path.
+    match tokio::fs::metadata(&new_root_path).await {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(Error::Validation(format!(
+                "new_root_path is not a directory: {new_root_path}"
+            )));
+        }
+        Err(e) => {
+            return Err(Error::Validation(format!(
+                "new_root_path does not exist or is not readable: {new_root_path} ({e})"
+            )));
+        }
+    }
+
+    // 4. Quiesce in-flight work: cancel any running/pending index job so a
+    //    mid-scan job (reading the old, now-moved root) can't prune memories
+    //    against a directory that no longer holds the files.
+    let cancelled = crate::db::cancel_project_jobs(&state.db, &project.id, "Project relocated").await?;
+    if cancelled > 0 {
+        info!(
+            project_id = %project.id,
+            count = cancelled,
+            "Cancelled in-flight jobs before relocate"
+        );
+    }
+
+    // 5. Swap root_path (dedicated query; never exposed on the generic update DTO).
+    let updated =
+        crate::db::update_project_root_path(&state.db, &project.id, &new_root_path).await?;
+
+    info!(
+        project_id = %updated.id,
+        project_slug = %updated.slug,
+        old_root = %project.root_path,
+        new_root = %updated.root_path,
+        "Relocated project root_path"
+    );
+
+    // 6. Re-point the file watcher: unwatch the old directory, watch the new one.
+    state.events.project_relocated(
+        &updated.id,
+        &updated.name,
+        &updated.provider,
+        &updated.root_path,
+    );
+
+    // 7. Optionally queue an incremental (non-force) reconcile. Off by default:
+    //    a clean move needs none. When requested, every file whose content is
+    //    unchanged hash-skips before any LLM/embedding call, so it's still
+    //    cheap; files that didn't make the move are pruned. Callers can also
+    //    reach this any time via POST /projects/:id/reindex.
+    let (job_id, message) = if body.reindex {
+        let new_job_id = crate::models::new_id();
+        let result = crate::db::create_project_job_deduplicated(
+            &state.db,
+            crate::db::CreateJob::new(new_job_id, crate::db::JobType::ReindexRepo)
+                .with_project(&updated.id)
+                .with_payload(serde_json::json!({ "force": false })),
+        )
+        .await?;
+        let job = result.job();
+        let message = if result.is_created() {
+            format!(
+                "Relocated {} to {}; incremental reconcile queued (job {})",
+                updated.slug, updated.root_path, job.id
+            )
+        } else {
+            format!(
+                "Relocated {} to {}; an index job was already queued (job {})",
+                updated.slug, updated.root_path, job.id
+            )
+        };
+        let job_uuid = Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4());
+        (Some(job_uuid), message)
+    } else {
+        info!(
+            project_id = %updated.id,
+            "Relocated (metadata only); no reconcile queued"
+        );
+        (
+            None,
+            format!(
+                "Relocated {} to {} (metadata only; pass reindex=true or call /reindex to reconcile)",
+                updated.slug, updated.root_path
+            ),
+        )
+    };
+
+    let response = build_project_response(&state, updated).await;
+
+    Ok(Json(RelocateResponse {
+        project: response,
+        job_id,
+        message,
+    }))
+}
+
 /// Query parameters for sync-commits.
 #[derive(Debug, Deserialize, Default)]
 pub struct SyncCommitsQuery {
@@ -3417,4 +3637,33 @@ async fn delete_webhook(
     Ok(Json(serde_json::json!({
         "deleted": true,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_absolute_root_path_keeps_absolute_and_normalises() {
+        // An absolute path is returned normalised (./ and ../ collapsed).
+        let resolved = resolve_absolute_root_path("/data/workspaces/./a/../b/fold");
+        assert_eq!(resolved, std::path::PathBuf::from("/data/workspaces/b/fold"));
+    }
+
+    #[test]
+    fn resolve_absolute_root_path_makes_relative_absolute() {
+        // A relative path is anchored to the server cwd, so the result is always absolute.
+        let resolved = resolve_absolute_root_path("some/relative/dir");
+        assert!(resolved.is_absolute());
+        assert!(resolved.ends_with("some/relative/dir"));
+    }
+
+    #[test]
+    fn resolve_absolute_root_path_is_idempotent() {
+        // Resolving an already-resolved path yields the same value — the property
+        // the relocate no-op check relies on to compare against the stored root.
+        let once = resolve_absolute_root_path("/data/projects/notes");
+        let twice = resolve_absolute_root_path(&once.to_string_lossy());
+        assert_eq!(once, twice);
+    }
 }
