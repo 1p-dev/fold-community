@@ -19,6 +19,7 @@ mod middleware;
 mod models;
 mod services;
 mod state;
+mod util;
 
 pub use config::config;
 pub use error::{Error, Result};
