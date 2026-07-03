@@ -505,13 +505,58 @@ fn generate_suggestions(task: &str, context: &[ContextItem]) -> Vec<String> {
 /// Create a text snippet from content.
 fn create_snippet(content: &str, max_length: usize) -> String {
     if content.len() <= max_length {
-        content.to_string()
-    } else {
-        let truncated = &content[..max_length];
-        if let Some(last_space) = truncated.rfind(' ') {
-            format!("{}...", &truncated[..last_space])
-        } else {
-            format!("{}...", truncated)
-        }
+        return content.to_string();
+    }
+    // Back off to a char boundary so slicing can't split a multi-byte
+    // character (str::floor_char_boundary is still unstable).
+    let mut end = max_length;
+    while !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = &content[..end];
+    match truncated.rfind(' ') {
+        Some(last_space) => format!("{}...", &truncated[..last_space]),
+        None => format!("{}...", truncated),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::create_snippet;
+
+    #[test]
+    fn shorter_than_limit_returned_verbatim() {
+        assert_eq!(create_snippet("short content", 200), "short content");
+    }
+
+    #[test]
+    fn exactly_at_limit_returned_verbatim() {
+        let content = "a".repeat(200);
+        assert_eq!(create_snippet(&content, 200), content);
+    }
+
+    #[test]
+    fn multibyte_char_straddling_boundary_does_not_panic() {
+        // Byte 200 falls inside the em dash (bytes 199..202), the exact
+        // shape of the production panic.
+        let content = format!("{}—{}", "a".repeat(150) + " " + &"b".repeat(48), "tail".repeat(20));
+        assert_eq!(content.as_bytes()[199..202], [0xE2, 0x80, 0x94]);
+        let snippet = create_snippet(&content, 200);
+        assert!(snippet.ends_with("..."));
+    }
+
+    #[test]
+    fn no_spaces_with_multibyte_at_boundary_does_not_panic() {
+        let content = format!("{}—{}", "a".repeat(199), "b".repeat(50));
+        let snippet = create_snippet(&content, 200);
+        assert_eq!(snippet, format!("{}...", "a".repeat(199)));
+    }
+
+    #[test]
+    fn fully_multibyte_content_does_not_panic() {
+        let content = "記".repeat(100); // 300 bytes of CJK
+        let snippet = create_snippet(&content, 200);
+        assert!(snippet.ends_with("..."));
+        assert!(snippet.len() <= 203);
     }
 }

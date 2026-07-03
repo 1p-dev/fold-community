@@ -220,7 +220,11 @@ pub async fn validate_token(state: &AppState, token: &str) -> Result<AuthContext
         return Err(Error::InvalidToken);
     }
 
-    let prefix = &token_body[..8];
+    // get() rather than indexing: a non-ASCII token could put byte 8 inside
+    // a multi-byte character, and slicing would panic on attacker input.
+    let Some(prefix) = token_body.get(..8) else {
+        return Err(Error::InvalidToken);
+    };
 
     // Hash the full token for comparison
     let token_hash = hash_token(token);

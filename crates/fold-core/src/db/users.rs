@@ -615,7 +615,11 @@ pub async fn ensure_admin_api_key(pool: &DbPool, api_key: &str) -> Result<()> {
             "ADMIN_API_KEY too short: expected fold_{8-char-prefix}_{secret}".into(),
         ));
     }
-    let prefix = &key_body[..8];
+    let Some(prefix) = key_body.get(..8) else {
+        return Err(Error::InvalidInput(
+            "ADMIN_API_KEY prefix must be 8 ASCII characters".into(),
+        ));
+    };
 
     // Hash the key
     let mut hasher = Sha256::new();

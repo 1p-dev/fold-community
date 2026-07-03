@@ -219,7 +219,11 @@ async fn validate_token_internal(state: &AppState, token: &str) -> Result<AuthCo
         return Err(Error::InvalidToken);
     }
 
-    let prefix = &token_body[..8];
+    // get() rather than indexing: a non-ASCII token could put byte 8 inside
+    // a multi-byte character, and slicing would panic on attacker input.
+    let Some(prefix) = token_body.get(..8) else {
+        return Err(Error::InvalidToken);
+    };
 
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());

@@ -557,7 +557,11 @@ impl GraphService {
                     .as_ref()
                     .map(|c| {
                         if c.len() > 100 {
-                            format!("{}...", &c[..100])
+                            let mut end = 100;
+                            while !c.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            format!("{}...", &c[..end])
                         } else {
                             c.clone()
                         }
