@@ -3,7 +3,6 @@
 //! Chunks are semantic pieces of code/text extracted from source files.
 //! They enable fine-grained search at the function/class/section level.
 
-use chrono::{DateTime, Utc};
 use sqlx::FromRow;
 
 use crate::error::Result;
@@ -45,12 +44,8 @@ impl From<ChunkRow> for Chunk {
             node_type: row.node_type,
             node_name: row.node_name,
             language: row.language,
-            created_at: DateTime::parse_from_rfc3339(&row.created_at)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now()),
-            updated_at: DateTime::parse_from_rfc3339(&row.updated_at)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now()),
+            created_at: crate::util::parse_datetime(&row.created_at),
+            updated_at: crate::util::parse_datetime(&row.updated_at),
         }
     }
 }

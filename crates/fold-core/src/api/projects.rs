@@ -21,6 +21,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::middleware::{require_auth, require_project_read, require_project_write};
+use crate::util::parse_datetime;
 use crate::{AppState, Error, Result};
 
 use super::normalize_path;
@@ -790,8 +791,8 @@ async fn list_projects(
                 webhook_registered,
                 include,
                 exclude,
-                created_at: p.created_at.parse().unwrap_or_else(|_| Utc::now()),
-                updated_at: p.updated_at.parse().unwrap_or_else(|_| Utc::now()),
+                created_at: parse_datetime(&p.created_at),
+                updated_at: parse_datetime(&p.updated_at),
             }
         })
         .collect();
@@ -1030,8 +1031,8 @@ async fn create_project(
         project_group: project.project_group.clone(),
         include,
         exclude,
-        created_at: project.created_at.parse().unwrap_or_else(|_| Utc::now()),
-        updated_at: project.updated_at.parse().unwrap_or_else(|_| Utc::now()),
+        created_at: parse_datetime(&project.created_at),
+        updated_at: parse_datetime(&project.updated_at),
     }))
 }
 
@@ -1196,8 +1197,8 @@ async fn update_project(
         webhook_registered,
         include,
         exclude,
-        created_at: project.created_at.parse().unwrap_or_else(|_| Utc::now()),
-        updated_at: project.updated_at.parse().unwrap_or_else(|_| Utc::now()),
+        created_at: parse_datetime(&project.created_at),
+        updated_at: parse_datetime(&project.updated_at),
     }))
 }
 
@@ -1872,15 +1873,6 @@ async fn get_project_status(
     }))
 }
 
-/// Parse a datetime string to DateTime<Utc>.
-fn parse_datetime(s: &str) -> DateTime<Utc> {
-    use chrono::NaiveDateTime;
-    DateTime::parse_from_rfc3339(s)
-        .map(|dt| dt.with_timezone(&Utc))
-        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").map(|ndt| ndt.and_utc()))
-        .unwrap_or_else(|_| Utc::now())
-}
-
 /// Count indexable files using the project's actual index/ignore patterns.
 ///
 /// Mirrors the indexer's `find_files` logic so the estimate matches reality.
@@ -2110,7 +2102,7 @@ async fn list_members(
             role: m.role.clone(),
             can_write: m.role == "member",
             added_by: m.added_by,
-            created_at: m.created_at.parse().unwrap_or_else(|_| Utc::now()),
+            created_at: parse_datetime(&m.created_at),
             email: m.email,
             display_name: m.display_name,
             avatar_url: m.avatar_url,
@@ -2165,7 +2157,7 @@ async fn add_member(
         role: member.role.clone(),
         can_write: member.role == "member",
         added_by: member.added_by,
-        created_at: member.created_at.parse().unwrap_or_else(|_| Utc::now()),
+        created_at: parse_datetime(&member.created_at),
         email: None,
         display_name: None,
         avatar_url: None,
@@ -2193,7 +2185,7 @@ async fn get_member(
         role: member.role.clone(),
         can_write: member.role == "member",
         added_by: member.added_by,
-        created_at: member.created_at.parse().unwrap_or_else(|_| Utc::now()),
+        created_at: parse_datetime(&member.created_at),
         email: None,
         display_name: None,
         avatar_url: None,
@@ -2230,7 +2222,7 @@ async fn update_member(
         role: member.role.clone(),
         can_write: member.role == "member",
         added_by: member.added_by,
-        created_at: member.created_at.parse().unwrap_or_else(|_| Utc::now()),
+        created_at: parse_datetime(&member.created_at),
         email: None,
         display_name: None,
         avatar_url: None,
@@ -2353,7 +2345,7 @@ async fn list_group_members(
             role: m.role.clone(),
             can_write: m.role == "member",
             added_by: m.added_by,
-            created_at: m.created_at.parse().unwrap_or_else(|_| Utc::now()),
+            created_at: parse_datetime(&m.created_at),
             name: m.name,
             description: m.description,
         })
@@ -2406,7 +2398,7 @@ async fn add_group_member(
         role: member.role.clone(),
         can_write: member.role == "member",
         added_by: member.added_by,
-        created_at: member.created_at.parse().unwrap_or_else(|_| Utc::now()),
+        created_at: parse_datetime(&member.created_at),
         name: group.name,
         description: group.description,
     }))
@@ -2434,7 +2426,7 @@ async fn get_group_member(
         role: member.role.clone(),
         can_write: member.role == "member",
         added_by: member.added_by,
-        created_at: member.created_at.parse().unwrap_or_else(|_| Utc::now()),
+        created_at: parse_datetime(&member.created_at),
         name: group.name,
         description: group.description,
     }))
@@ -2474,7 +2466,7 @@ async fn update_group_member(
         role: member.role.clone(),
         can_write: member.role == "member",
         added_by: member.added_by,
-        created_at: member.created_at.parse().unwrap_or_else(|_| Utc::now()),
+        created_at: parse_datetime(&member.created_at),
         name: group.name,
         description: group.description,
     }))
@@ -3079,8 +3071,8 @@ async fn build_project_response(
         webhook_registered,
         include,
         exclude,
-        created_at: project.created_at.parse().unwrap_or_else(|_| Utc::now()),
-        updated_at: project.updated_at.parse().unwrap_or_else(|_| Utc::now()),
+        created_at: parse_datetime(&project.created_at),
+        updated_at: parse_datetime(&project.updated_at),
     }
 }
 

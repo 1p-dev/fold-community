@@ -24,13 +24,14 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::middleware::AuthUser;
 use crate::services::PermissionService;
+use crate::util::parse_datetime;
 use crate::{AppState, Error, Result};
 
 /// Check that the caller is allowed to view (or, with `write=true`, modify)
@@ -59,15 +60,6 @@ async fn check_job_access(
         return Err(Error::Forbidden);
     }
     Ok(())
-}
-
-/// Parse a datetime string to DateTime<Utc>.
-/// Handles both RFC3339 format and SQLite datetime format.
-fn parse_datetime(s: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|dt| dt.with_timezone(&Utc))
-        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").map(|ndt| ndt.and_utc()))
-        .unwrap_or_else(|_| Utc::now())
 }
 
 // Global metrics (simple counters)

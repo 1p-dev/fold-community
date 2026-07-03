@@ -364,12 +364,8 @@ pub struct ContextPath {
 /// Convert a db::Memory to MemoryResponse.
 fn memory_to_response(memory: db::Memory) -> MemoryResponse {
     // Parse timestamps
-    let created_at = chrono::DateTime::parse_from_rfc3339(&memory.created_at)
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now());
-    let updated_at = chrono::DateTime::parse_from_rfc3339(&memory.updated_at)
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now());
+    let created_at = crate::util::parse_datetime(&memory.created_at);
+    let updated_at = crate::util::parse_datetime(&memory.updated_at);
 
     // Parse UUID from string
     let id = Uuid::parse_str(&memory.id).unwrap_or_else(|_| Uuid::new_v4());

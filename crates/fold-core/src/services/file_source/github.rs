@@ -4,7 +4,6 @@
 //! for file source operations.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use tracing::{debug, info};
 
 use super::{
@@ -261,9 +260,7 @@ impl FileSourceProvider for GitHubFileSource {
         let events: Vec<ChangeEvent> = commits
             .into_iter()
             .map(|c| {
-                let timestamp = DateTime::parse_from_rfc3339(&c.commit.author.date)
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
+                let timestamp = crate::util::parse_datetime(&c.commit.author.date);
 
                 ChangeEvent::Commit {
                     sha: c.sha,
@@ -362,9 +359,7 @@ impl GitHubFileSource {
 
         if let Some(commits) = payload.commits {
             for commit in commits {
-                let timestamp = DateTime::parse_from_rfc3339(&commit.timestamp)
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
+                let timestamp = crate::util::parse_datetime(&commit.timestamp);
 
                 let mut files = Vec::new();
 
