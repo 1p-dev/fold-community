@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use oauth2::{
-    basic::BasicClient, reqwest::async_http_client, AuthUrl, AuthorizationCode, ClientId,
-    ClientSecret, CsrfToken, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
+    basic::BasicClient, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
+    EndpointNotSet, EndpointSet, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
     TokenResponse, TokenUrl,
 };
 use reqwest::Client;
@@ -36,7 +36,16 @@ pub struct AuthService {
     db: DbPool,
     config: AuthConfig,
     http_client: Client,
+    /// Client for OAuth token exchanges. Redirects are disabled per the
+    /// oauth2 crate's SSRF guidance: a malicious token endpoint must not be
+    /// able to bounce the request (and its credentials) elsewhere.
+    oauth_http_client: Client,
 }
+
+/// The oauth2 5.x `BasicClient` type-state after our builder chain: auth and
+/// token endpoints set, device/introspection/revocation not used.
+type OAuthClient =
+    BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
 
 /// OIDC/OAuth authorization URL result
 #[derive(Debug, Clone, Serialize)]
@@ -72,10 +81,17 @@ impl AuthService {
             .build()
             .expect("Failed to create HTTP client");
 
+        let oauth_http_client = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("Failed to create OAuth HTTP client");
+
         Self {
             db,
             config,
             http_client,
+            oauth_http_client,
         }
     }
 
@@ -185,7 +201,7 @@ impl AuthService {
         }
 
         let token_response = token_request
-            .request_async(async_http_client)
+            .request_async(&self.oauth_http_client)
             .await
             .map_err(|_e| Error::InvalidToken)?;
 
@@ -222,7 +238,7 @@ impl AuthService {
         &self,
         provider: &AuthProvider,
         redirect_uri: &str,
-    ) -> Result<BasicClient> {
+    ) -> Result<OAuthClient> {
         let (auth_url, token_url) = match provider.provider_type {
             AuthProviderType::GitHub => (
                 "https://github.com/login/oauth/authorize".to_string(),
@@ -244,20 +260,22 @@ impl AuthService {
             }
         };
 
-        let client = BasicClient::new(
-            ClientId::new(provider.client_id.clone()),
-            Some(ClientSecret::new(provider.client_secret.clone())),
-            AuthUrl::new(auth_url)
-                .map_err(|e| Error::Internal(format!("Invalid auth URL: {}", e)))?,
-            Some(
+        // oauth2 5.x type-state builder: each set_* advances the client type,
+        // and code exchange is only available once the token endpoint is set.
+        let client = BasicClient::new(ClientId::new(provider.client_id.clone()))
+            .set_client_secret(ClientSecret::new(provider.client_secret.clone()))
+            .set_auth_uri(
+                AuthUrl::new(auth_url)
+                    .map_err(|e| Error::Internal(format!("Invalid auth URL: {}", e)))?,
+            )
+            .set_token_uri(
                 TokenUrl::new(token_url)
                     .map_err(|e| Error::Internal(format!("Invalid token URL: {}", e)))?,
-            ),
-        )
-        .set_redirect_uri(
-            RedirectUrl::new(redirect_uri.to_string())
-                .map_err(|e| Error::Internal(format!("Invalid redirect URL: {}", e)))?,
-        );
+            )
+            .set_redirect_uri(
+                RedirectUrl::new(redirect_uri.to_string())
+                    .map_err(|e| Error::Internal(format!("Invalid redirect URL: {}", e)))?,
+            );
 
         Ok(client)
     }
