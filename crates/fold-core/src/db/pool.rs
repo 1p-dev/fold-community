@@ -5,6 +5,7 @@
 
 use crate::Result;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use std::env;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -32,14 +33,14 @@ pub struct PoolConfig {
 impl Default for PoolConfig {
     fn default() -> Self {
         Self {
-            max_connections: 10,
+            max_connections: 5,
             min_connections: 1,
             acquire_timeout: Duration::from_secs(30),
             idle_timeout: Some(Duration::from_secs(600)),
             max_lifetime: Some(Duration::from_secs(1800)),
             busy_timeout: Duration::from_secs(30),
-            cache_size_kb: 64000,
-            mmap_size: 268_435_456, // 256MB
+            cache_size_kb: 16000,
+            mmap_size: 67_108_864, // 64MB
         }
     }
 }
@@ -48,6 +49,42 @@ impl PoolConfig {
     /// Create a new pool configuration with sensible defaults.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Load pool tuning from the environment, falling back to conservative
+    /// defaults suitable for container deployments.
+    pub fn from_env() -> Self {
+        let base = if crate::config::use_low_memory_profile() {
+            Self::low_memory()
+        } else {
+            Self::default()
+        };
+        Self::from_lookup_with_base(|key| env::var(key).ok(), base)
+    }
+
+    fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        Self::from_lookup_with_base(lookup, Self::default())
+    }
+
+    fn from_lookup_with_base<F>(mut lookup: F, mut config: Self) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        config.max_connections = lookup("SQLITE_MAX_CONNECTIONS")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(config.max_connections)
+            .max(1);
+        config.cache_size_kb = lookup("SQLITE_CACHE_SIZE_KB")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(config.cache_size_kb)
+            .max(1);
+        config.mmap_size = lookup("SQLITE_MMAP_SIZE_BYTES")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(config.mmap_size);
+        config
     }
 
     /// Configure for high-concurrency workloads.
@@ -66,10 +103,10 @@ impl PoolConfig {
     /// Configure for low-memory environments.
     pub fn low_memory() -> Self {
         Self {
-            max_connections: 5,
+            max_connections: 3,
             min_connections: 1,
-            cache_size_kb: 16000,
-            mmap_size: 67_108_864, // 64MB
+            cache_size_kb: 8000,
+            mmap_size: 33_554_432, // 32MB
             ..Default::default()
         }
     }
@@ -164,12 +201,55 @@ pub fn get_pool_stats(pool: &super::DbPool) -> PoolStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[tokio::test]
     async fn test_pool_config_default() {
         let config = PoolConfig::default();
+        assert_eq!(config.max_connections, 5);
+        assert_eq!(config.cache_size_kb, 16000);
+        assert_eq!(config.mmap_size, 67_108_864);
         let pool = create_pool_with_config(":memory:", config).await.unwrap();
         assert!(pool.size() > 0);
+    }
+
+    #[test]
+    fn test_pool_config_environment_overrides() {
+        let values = HashMap::from([
+            ("SQLITE_MAX_CONNECTIONS", "12"),
+            ("SQLITE_CACHE_SIZE_KB", "32000"),
+            ("SQLITE_MMAP_SIZE_BYTES", "134217728"),
+        ]);
+
+        let config = PoolConfig::from_lookup(|key| values.get(key).map(ToString::to_string));
+
+        assert_eq!(config.max_connections, 12);
+        assert_eq!(config.cache_size_kb, 32000);
+        assert_eq!(config.mmap_size, 134_217_728);
+    }
+
+    #[test]
+    fn test_pool_config_low_memory_profile() {
+        let config = PoolConfig::low_memory();
+
+        assert_eq!(config.max_connections, 3);
+        assert_eq!(config.cache_size_kb, 8000);
+        assert_eq!(config.mmap_size, 33_554_432);
+    }
+
+    #[test]
+    fn test_pool_config_clamps_zero_connections_and_cache() {
+        let values = HashMap::from([
+            ("SQLITE_MAX_CONNECTIONS", "0"),
+            ("SQLITE_CACHE_SIZE_KB", "0"),
+            ("SQLITE_MMAP_SIZE_BYTES", "0"),
+        ]);
+
+        let config = PoolConfig::from_lookup(|key| values.get(key).map(ToString::to_string));
+
+        assert_eq!(config.max_connections, 1);
+        assert_eq!(config.cache_size_kb, 1);
+        assert_eq!(config.mmap_size, 0);
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::env;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,62 @@ use serde_json;
 
 /// Global configuration instance
 static CONFIG: OnceLock<Config> = OnceLock::new();
+
+const LOW_MEMORY_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Return the effective cgroup memory limit when running inside a container.
+pub(crate) fn cgroup_memory_limit_bytes() -> Option<u64> {
+    cgroup_memory_limit_candidates()
+        .into_iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .filter_map(|value| parse_cgroup_memory_limit(&value))
+        .min()
+}
+
+/// Whether Fold should use defaults intended for memory-constrained containers.
+pub(crate) fn use_low_memory_profile() -> bool {
+    cgroup_memory_limit_bytes().is_some_and(|limit| limit <= LOW_MEMORY_LIMIT_BYTES)
+}
+
+fn parse_cgroup_memory_limit(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("max") {
+        return None;
+    }
+    value.parse().ok()
+}
+
+fn cgroup_memory_limit_candidates() -> Vec<PathBuf> {
+    let mut candidates = vec![
+        PathBuf::from("/sys/fs/cgroup/memory.max"),
+        PathBuf::from("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    ];
+
+    if let Ok(cgroups) = std::fs::read_to_string("/proc/self/cgroup") {
+        for line in cgroups.lines() {
+            let mut fields = line.splitn(3, ':');
+            let _hierarchy = fields.next();
+            let controllers = fields.next().unwrap_or_default();
+            let relative_path = fields.next().unwrap_or_default().trim_start_matches('/');
+
+            if controllers.is_empty() {
+                candidates.push(
+                    PathBuf::from("/sys/fs/cgroup")
+                        .join(relative_path)
+                        .join("memory.max"),
+                );
+            } else if controllers.split(',').any(|controller| controller == "memory") {
+                candidates.push(
+                    PathBuf::from("/sys/fs/cgroup/memory")
+                        .join(relative_path)
+                        .join("memory.limit_in_bytes"),
+                );
+            }
+        }
+    }
+
+    candidates
+}
 
 /// Get the global configuration
 pub fn config() -> &'static Config {
@@ -159,22 +216,28 @@ pub struct StorageConfig {
 
 #[derive(Debug, Clone)]
 pub struct IndexingConfig {
-    /// Maximum number of files to index in parallel (default: 4)
+    /// Maximum number of files to index in parallel across all project jobs.
+    /// A single job may use every available slot. (default: 4)
     pub concurrency_limit: usize,
     /// Maximum number of indexing jobs (IndexRepo, ReindexRepo) to run
     /// concurrently across all projects. Each project still runs at most
     /// one indexing job at a time, but this controls how many projects
-    /// can index simultaneously. (default: 3)
+    /// can index simultaneously. (default: 2)
+    ///
+    /// Environment: `JOB_MAX_CONCURRENT_INDEXING`. The compatibility alias
+    /// `FOLD_MAX_CONCURRENT_INDEX_JOBS` is also accepted.
     pub max_concurrent_indexing: usize,
     /// Whether to enable the OS-level file watcher for local projects.
     /// Disable this when running in Docker with network/shared filesystems
     /// (SMB, NFS, CIFS) where inotify events are not propagated.
     /// Use POST /projects/:id/notify-changes to push changes externally
     /// instead. (default: true, env: FILE_WATCHER_ENABLED)
+    ///
+    /// `FOLD_FILE_WATCHER_ENABLED` is accepted as a compatibility alias.
     pub file_watcher_enabled: bool,
-    /// Maximum chunk-summary LLM calls in flight at once per file.
-    /// Multiplies with `concurrency_limit` (files in parallel) for total
-    /// LLM pressure, so keep it modest. (default: 4, env: CHUNK_SUMMARY_CONCURRENCY)
+    /// Maximum summary LLM calls in flight across all files and project jobs.
+    /// A single file or job may use every available slot.
+    /// (default: 6, env: CHUNK_SUMMARY_CONCURRENCY)
     pub chunk_summary_concurrency: usize,
     /// Number of chunks summarised per LLM call (batched prompt with
     /// numbered sections). Cuts per-call overhead roughly by this factor.
@@ -184,6 +247,71 @@ pub struct IndexingConfig {
     /// with a lightweight skip record instead of being summarised.
     /// (default: 20, env: INDEXING_MIN_FILE_CHARS)
     pub min_file_chars: usize,
+}
+
+impl IndexingConfig {
+    fn from_env() -> Self {
+        Self::from_lookup_with_profile(|key| env::var(key).ok(), use_low_memory_profile())
+    }
+
+    fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        Self::from_lookup_with_profile(lookup, false)
+    }
+
+    fn from_lookup_with_profile<F>(mut lookup: F, _low_memory: bool) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        // The low-memory profile previously used 2 files per project and 1
+        // summary call per file. Process-wide gates retain the four-file
+        // ceiling while allowing a modest increase to six total summary calls.
+        let (default_file_concurrency, default_project_concurrency, default_summary_concurrency) =
+            (4, 2, 6);
+
+        let concurrency_limit = parse_positive_usize(
+            lookup_config_value(&mut lookup, "INDEXING_CONCURRENCY", None),
+            default_file_concurrency,
+        );
+        let max_concurrent_indexing = parse_positive_usize(
+            lookup_config_value(
+                &mut lookup,
+                "JOB_MAX_CONCURRENT_INDEXING",
+                Some("FOLD_MAX_CONCURRENT_INDEX_JOBS"),
+            ),
+            default_project_concurrency,
+        );
+        let file_watcher_enabled = parse_bool(
+            lookup_config_value(
+                &mut lookup,
+                "FILE_WATCHER_ENABLED",
+                Some("FOLD_FILE_WATCHER_ENABLED"),
+            ),
+            true,
+        );
+        let chunk_summary_concurrency = parse_positive_usize(
+            lookup_config_value(&mut lookup, "CHUNK_SUMMARY_CONCURRENCY", None),
+            default_summary_concurrency,
+        );
+        let chunk_summary_batch = parse_positive_usize(
+            lookup_config_value(&mut lookup, "CHUNK_SUMMARY_BATCH", None),
+            7,
+        );
+        let min_file_chars = lookup_config_value(&mut lookup, "INDEXING_MIN_FILE_CHARS", None)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(20);
+
+        Self {
+            concurrency_limit,
+            max_concurrent_indexing,
+            file_watcher_enabled,
+            chunk_summary_concurrency,
+            chunk_summary_batch,
+            min_file_chars,
+        }
+    }
 }
 
 impl Config {
@@ -246,20 +374,7 @@ impl Config {
                 fold_path: env_or("FOLD_PATH", "fold"),
                 repos_path: env_or("REPOS_PATH", "/data/repos"),
             },
-            indexing: IndexingConfig {
-                concurrency_limit: env_or("INDEXING_CONCURRENCY", "4").parse().unwrap_or(4),
-                max_concurrent_indexing: env_or("JOB_MAX_CONCURRENT_INDEXING", "3")
-                    .parse()
-                    .unwrap_or(3),
-                file_watcher_enabled: env_or("FILE_WATCHER_ENABLED", "true")
-                    .parse()
-                    .unwrap_or(true),
-                chunk_summary_concurrency: env_or("CHUNK_SUMMARY_CONCURRENCY", "4")
-                    .parse()
-                    .unwrap_or(4),
-                chunk_summary_batch: env_or("CHUNK_SUMMARY_BATCH", "7").parse().unwrap_or(7),
-                min_file_chars: env_or("INDEXING_MIN_FILE_CHARS", "20").parse().unwrap_or(20),
-            },
+            indexing: IndexingConfig::from_env(),
         }
     }
 
@@ -632,9 +747,40 @@ fn env_or(key: &str, default: &str) -> String {
     env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+fn lookup_config_value<F>(lookup: &mut F, key: &str, alias: Option<&str>) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if let Some(value) = lookup(key) {
+        return Some(value);
+    }
+
+    alias.and_then(lookup)
+}
+
+fn parse_positive_usize(value: Option<String>, default: usize) -> usize {
+    value
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+        .max(1)
+}
+
+fn parse_bool(value: Option<String>, default: bool) -> bool {
+    let Some(value) = value else {
+        return default;
+    };
+
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => true,
+        "false" | "0" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn test_auth_provider_type_parsing() {
@@ -650,5 +796,72 @@ mod tests {
             "GITLAB".parse::<AuthProviderType>().unwrap(),
             AuthProviderType::GitLab
         );
+    }
+
+    #[test]
+    fn indexing_config_uses_memory_safe_defaults() {
+        let config = IndexingConfig::from_lookup(|_| None);
+
+        assert_eq!(config.concurrency_limit, 4);
+        assert_eq!(config.max_concurrent_indexing, 2);
+        assert!(config.file_watcher_enabled);
+        assert_eq!(config.chunk_summary_concurrency, 6);
+        assert_eq!(config.chunk_summary_batch, 7);
+        assert_eq!(config.min_file_chars, 20);
+    }
+
+    #[test]
+    fn indexing_config_accepts_fold_compatibility_aliases() {
+        let values = HashMap::from([
+            ("FOLD_FILE_WATCHER_ENABLED", "false"),
+            ("FOLD_MAX_CONCURRENT_INDEX_JOBS", "2"),
+        ]);
+
+        let config = IndexingConfig::from_lookup(|key| values.get(key).map(ToString::to_string));
+
+        assert!(!config.file_watcher_enabled);
+        assert_eq!(config.max_concurrent_indexing, 2);
+    }
+
+    #[test]
+    fn canonical_indexing_variables_take_precedence_and_zero_is_clamped() {
+        let values = HashMap::from([
+            ("FILE_WATCHER_ENABLED", "ON"),
+            ("FOLD_FILE_WATCHER_ENABLED", "false"),
+            ("JOB_MAX_CONCURRENT_INDEXING", "0"),
+            ("FOLD_MAX_CONCURRENT_INDEX_JOBS", "5"),
+            ("INDEXING_CONCURRENCY", "0"),
+        ]);
+
+        let config = IndexingConfig::from_lookup(|key| values.get(key).map(ToString::to_string));
+
+        assert!(config.file_watcher_enabled);
+        assert_eq!(config.max_concurrent_indexing, 1);
+        assert_eq!(config.concurrency_limit, 1);
+    }
+
+    #[test]
+    fn indexing_concurrency_can_be_overridden_above_the_default() {
+        let values = HashMap::from([("JOB_MAX_CONCURRENT_INDEXING", "8")]);
+
+        let config = IndexingConfig::from_lookup(|key| values.get(key).map(ToString::to_string));
+
+        assert_eq!(config.max_concurrent_indexing, 8);
+    }
+
+    #[test]
+    fn low_memory_indexing_profile_uses_global_parallelism_limits() {
+        let config = IndexingConfig::from_lookup_with_profile(|_| None, true);
+
+        assert_eq!(config.max_concurrent_indexing, 2);
+        assert_eq!(config.concurrency_limit, 4);
+        assert_eq!(config.chunk_summary_concurrency, 6);
+    }
+
+    #[test]
+    fn cgroup_memory_limit_parser_handles_v1_and_v2_values() {
+        assert_eq!(parse_cgroup_memory_limit("268435456\n"), Some(268_435_456));
+        assert_eq!(parse_cgroup_memory_limit("max\n"), None);
+        assert_eq!(parse_cgroup_memory_limit("not-a-number"), None);
     }
 }

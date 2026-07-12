@@ -98,9 +98,40 @@ SQLite issue.
 
 Fold has defence-in-depth (size limits, timeout limits, RSS profiling, exponential backoff, serialised projects) so this should be rare. If it does happen:
 
-- Lower `INDEXING_CONCURRENCY` (default 4). Try 2 or 1.
+- Lower `JOB_MAX_CONCURRENT_INDEXING` (default 2) if several projects exceed
+  the available memory when indexing together.
+- Lower `INDEXING_CONCURRENCY` (default 4 global file slots). Try 2 or 1.
+- Lower `CHUNK_SUMMARY_CONCURRENCY` (default 6 global LLM calls). A single
+  project can use all slots, while concurrent projects share them.
+- If changes are pushed through `POST /projects/:id/notify-changes`, set
+  `FILE_WATCHER_ENABLED=false`. `FOLD_FILE_WATCHER_ENABLED=false` is also
+  accepted for compatibility with prefixed deployment environments.
+- For unusually tight containers, lower `SQLITE_CACHE_SIZE_KB` or
+  `SQLITE_MMAP_SIZE_BYTES`. The defaults are 16000 KiB per connection and
+  67108864 bytes respectively.
 - Look at the failing file in logs — single oversized file or pathological AST. Add an exclude pattern for it.
 - Check `/projects/$SLUG/jobs` for the `error` field — usually tells you what blew up.
+
+When Fold detects a cgroup memory limit of 512 MiB or less, it automatically
+selects these low-memory defaults. Explicit environment values still take
+precedence:
+
+```env
+JOB_MAX_CONCURRENT_INDEXING=2
+INDEXING_CONCURRENCY=4
+CHUNK_SUMMARY_CONCURRENCY=6
+SQLITE_MAX_CONNECTIONS=3
+SQLITE_CACHE_SIZE_KB=8000
+SQLITE_MMAP_SIZE_BYTES=33554432
+```
+
+The two indexing jobs share the four file slots and six summary-call slots.
+This retains the previous four-file ceiling, adds modest LLM headroom and
+prevents parallelism from multiplying per project or per file.
+
+The file watcher remains independently controlled. Set either
+`FILE_WATCHER_ENABLED=false` or `FOLD_FILE_WATCHER_ENABLED=false` when changes
+are pushed through the notification endpoint.
 
 ### Webhook never fires
 

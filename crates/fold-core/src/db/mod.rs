@@ -33,9 +33,6 @@ pub use sessions::*;
 pub use users::*;
 
 use crate::Result;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use std::path::Path;
-use std::str::FromStr;
 use tracing::info;
 
 /// Type alias for the SQLite connection pool.
@@ -46,36 +43,16 @@ pub type DbPool = sqlx::SqlitePool;
 /// Creates parent directories if needed and configures SQLite with
 /// optimal settings for concurrent access.
 pub async fn init_pool(path: &str) -> Result<DbPool> {
-    // Create parent directories if they don't exist
-    if let Some(parent) = Path::new(path).parent() {
-        if !parent.as_os_str().is_empty() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-    }
+    let config = pool::PoolConfig::from_env();
+    let max_connections = config.max_connections;
+    let cache_size_kb = config.cache_size_kb;
+    let mmap_size_bytes = config.mmap_size;
+    let pool = pool::create_pool_with_config(path, config).await?;
 
-    // Configure connection options with pragmas for performance
-    let options = SqliteConnectOptions::from_str(path)?
-        .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal)
-        .busy_timeout(std::time::Duration::from_secs(30))
-        // Enable foreign keys
-        .foreign_keys(true)
-        // Increase cache size (negative = KB)
-        .pragma("cache_size", "-64000")
-        // Memory-mapped I/O (256MB)
-        .pragma("mmap_size", "268435456")
-        // Temp store in memory
-        .pragma("temp_store", "memory");
-
-    let pool = SqlitePoolOptions::new()
-        .max_connections(10)
-        .min_connections(1)
-        .acquire_timeout(std::time::Duration::from_secs(30))
-        .connect_with(options)
-        .await?;
-
-    info!("Database pool initialized: {}", path);
+    info!(
+        path,
+        max_connections, cache_size_kb, mmap_size_bytes, "Database pool initialized"
+    );
 
     Ok(pool)
 }

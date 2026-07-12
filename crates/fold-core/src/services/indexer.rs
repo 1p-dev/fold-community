@@ -200,10 +200,6 @@ const LANGUAGE_MAP: &[(&str, &str)] = &[
     (".properties", "properties"),
 ];
 
-/// Default concurrency limit for indexing (files processed in parallel within a job).
-/// Override with the INDEXING_CONCURRENCY environment variable.
-const DEFAULT_CONCURRENCY: usize = 3;
-
 /// Service for indexing codebases into memories.
 #[derive(Clone)]
 pub struct IndexerService {
@@ -212,8 +208,13 @@ pub struct IndexerService {
     fold_storage: Arc<FoldStorageService>,
     linker: Option<Arc<LinkerService>>,
     file_hashes: Arc<tokio::sync::RwLock<HashMap<String, HashMap<String, String>>>>,
-    /// Maximum number of files to index in parallel
+    /// Per-job scheduling window. Retries may lower this without changing the
+    /// process-wide file limit.
     concurrency_limit: usize,
+    /// Process-wide file indexing slots, shared by all project jobs.
+    file_slots: Arc<tokio::sync::Semaphore>,
+    /// Process-wide LLM summary-call slots, shared by all files and project jobs.
+    summary_slots: Arc<tokio::sync::Semaphore>,
     /// Chunker service for extracting semantic code chunks
     chunker: Arc<ChunkerService>,
     /// Shared slowdown state for LLM error bursts
@@ -267,15 +268,26 @@ struct LlmThrottle {
 }
 
 impl IndexerService {
+    fn configured_concurrency_limits() -> (usize, usize) {
+        let indexing = &crate::config::config().indexing;
+        (
+            indexing.concurrency_limit.max(1),
+            indexing.chunk_summary_concurrency.max(1),
+        )
+    }
+
     /// Create a new indexer service.
     pub fn new(memory_service: MemoryService, llm: Arc<LlmService>) -> Self {
+        let (file_limit, summary_limit) = Self::configured_concurrency_limits();
         Self {
             memory_service,
             llm,
             fold_storage: Arc::new(FoldStorageService::new()),
             linker: None,
             file_hashes: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            concurrency_limit: DEFAULT_CONCURRENCY,
+            concurrency_limit: file_limit,
+            file_slots: Arc::new(tokio::sync::Semaphore::new(file_limit)),
+            summary_slots: Arc::new(tokio::sync::Semaphore::new(summary_limit)),
             chunker: Arc::new(ChunkerService::new()),
             throttle: Arc::new(LlmThrottle::default()),
         }
@@ -287,13 +299,16 @@ impl IndexerService {
         llm: Arc<LlmService>,
         fold_storage: Arc<FoldStorageService>,
     ) -> Self {
+        let (file_limit, summary_limit) = Self::configured_concurrency_limits();
         Self {
             memory_service,
             llm,
             fold_storage,
             linker: None,
             file_hashes: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            concurrency_limit: DEFAULT_CONCURRENCY,
+            concurrency_limit: file_limit,
+            file_slots: Arc::new(tokio::sync::Semaphore::new(file_limit)),
+            summary_slots: Arc::new(tokio::sync::Semaphore::new(summary_limit)),
             chunker: Arc::new(ChunkerService::new()),
             throttle: Arc::new(LlmThrottle::default()),
         }
@@ -369,14 +384,29 @@ impl IndexerService {
         self.linker = Some(linker);
     }
 
-    /// Get the current concurrency limit.
+    /// Get this job's file scheduling window.
     pub fn concurrency_limit(&self) -> usize {
         self.concurrency_limit
     }
 
-    /// Set the concurrency limit for parallel file indexing.
+    /// Set this job's file scheduling window. The process-wide limit remains
+    /// fixed so retry backoff on a clone cannot alter other active jobs.
     pub fn set_concurrency_limit(&mut self, limit: usize) {
         self.concurrency_limit = limit.max(1); // Ensure at least 1
+    }
+
+    async fn acquire_file_slot(&self) -> tokio::sync::OwnedSemaphorePermit {
+        Arc::clone(&self.file_slots)
+            .acquire_owned()
+            .await
+            .expect("file semaphore is never closed")
+    }
+
+    async fn acquire_summary_slot(&self) -> tokio::sync::OwnedSemaphorePermit {
+        Arc::clone(&self.summary_slots)
+            .acquire_owned()
+            .await
+            .expect("summary semaphore is never closed")
     }
 
     /// Detect programming language from file extension.
@@ -527,7 +557,8 @@ impl IndexerService {
         let progress = Arc::new(progress);
         let cancel = cancel.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
 
-        // Process files in parallel with concurrency limit
+        // Each job may schedule up to its local window. The shared semaphore
+        // bounds actual file processing across every active project job.
         stream::iter(files.into_iter().enumerate())
             .for_each_concurrent(self.concurrency_limit, |(_, file_path)| {
                 let indexed_count = Arc::clone(&indexed_count);
@@ -546,8 +577,16 @@ impl IndexerService {
                         return;
                     }
 
+                    let _file_permit = self.acquire_file_slot().await;
+
+                    // Cancellation may have happened while this file waited
+                    // for a global slot.
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+
                     match self
-                        .index_file(&file_path, &project, &root, author.as_deref(), force)
+                        .index_file_inner(&file_path, &project, &root, author.as_deref(), force)
                         .await
                     {
                         Ok(indexed) => {
@@ -790,6 +829,20 @@ impl IndexerService {
     /// `force` re-summarises and re-embeds the file even when its content
     /// hash is unchanged — used for full re-chunks after chunker changes.
     pub async fn index_file(
+        &self,
+        file_path: &Path,
+        project: &Project,
+        root: &Path,
+        author: Option<&str>,
+        force: bool,
+    ) -> Result<bool> {
+        let _file_permit = self.acquire_file_slot().await;
+        self.index_file_inner(file_path, project, root, author, force)
+            .await
+    }
+
+    /// Index a single file after the caller has acquired a global file slot.
+    async fn index_file_inner(
         &self,
         file_path: &Path,
         project: &Project,
@@ -1094,9 +1147,9 @@ impl IndexerService {
 
         // Step 2: LLM summarises the chunks. Summaries dominate per-file wall
         // time, so chunks are batched into one prompt per chunk_summary_batch
-        // sections (one round-trip each) and up to chunk_summary_concurrency
-        // batches run in flight at once. `buffered` keeps results in order
-        // and `try_collect` fails fast on the first error.
+        // sections. The local buffer feeds a process-wide semaphore shared by
+        // every file and project job. `buffered` keeps results in order and
+        // `try_collect` fails fast on the first error.
         let indexing_cfg = &crate::config::config().indexing;
         let summary_concurrency = indexing_cfg.chunk_summary_concurrency.max(1);
         let batch_size = indexing_cfg.chunk_summary_batch.max(1);
@@ -1138,30 +1191,34 @@ impl IndexerService {
         let mut combined_file_summary: Option<crate::models::CodeSummary> = None;
         let chunk_summaries: Vec<(String, String)> = if batches.len() == 1 {
             let contents = &batches[0].1;
-            match self
-                .llm
-                .try_summarize_file_single_batch(contents, rel_path, language, content.len())
-                .await?
-            {
+            let combined = {
+                let _summary_permit = self.acquire_summary_slot().await;
+                self.llm
+                    .try_summarize_file_single_batch(contents, rel_path, language, content.len())
+                    .await?
+            };
+            match combined {
                 Some((sections, file_summary)) => {
                     combined_file_summary = Some(file_summary);
                     sections
                 }
                 // Unusable combined reply: fall back to the two-step path
                 // (the batch call has its own halving fallback).
-                None => self
-                    .llm
-                    .summarize_chunks_batch(contents, 0, total_chunks, rel_path)
-                    .await
-                    .map_err(|e| {
-                        Error::Llm(format!(
-                            "Failed to summarise sections 1-{}/{} of {}: {}",
-                            contents.len(),
-                            total_chunks,
-                            rel_path,
-                            e
-                        ))
-                    })?,
+                None => {
+                    let _summary_permit = self.acquire_summary_slot().await;
+                    self.llm
+                        .summarize_chunks_batch(contents, 0, total_chunks, rel_path)
+                        .await
+                        .map_err(|e| {
+                            Error::Llm(format!(
+                                "Failed to summarise sections 1-{}/{} of {}: {}",
+                                contents.len(),
+                                total_chunks,
+                                rel_path,
+                                e
+                            ))
+                        })?
+                }
             }
         } else {
             let summary_futures: Vec<_> = batches
@@ -1170,6 +1227,7 @@ impl IndexerService {
                     let fut: futures::future::BoxFuture<'_, Result<Vec<(String, String)>>> =
                         Box::pin(async move {
                             let last = first_index + contents.len();
+                            let _summary_permit = self.acquire_summary_slot().await;
                             self.llm
                                 .summarize_chunks_batch(
                                     &contents,
@@ -1228,6 +1286,7 @@ impl IndexerService {
         let code_summary = match combined_file_summary {
             Some(s) => s,
             None => {
+                let _summary_permit = self.acquire_summary_slot().await;
                 self.llm
                     .summarize_large_file(
                         rel_path,

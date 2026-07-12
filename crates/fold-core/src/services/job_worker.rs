@@ -9,11 +9,10 @@
 //! - Heartbeat to prevent job timeouts
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
@@ -28,8 +27,8 @@ use crate::services::{
 /// Poll interval for checking new jobs (seconds)
 const POLL_INTERVAL_SECS: u64 = 2;
 
-/// Maximum jobs to process concurrently
-const MAX_CONCURRENT_JOBS: usize = 5;
+/// Default maximum jobs of all types to process concurrently.
+const DEFAULT_MAX_CONCURRENT_JOBS: usize = 5;
 
 /// How often to send heartbeats (seconds)
 const HEARTBEAT_INTERVAL_SECS: u64 = 30;
@@ -39,10 +38,6 @@ const STALE_CHECK_INTERVAL_SECS: u64 = 60;
 
 /// How often to check for provider availability and resume paused jobs (seconds)
 const PROVIDER_CHECK_INTERVAL_SECS: u64 = 30;
-
-/// Default maximum indexing jobs to run concurrently across all projects.
-/// Overridden by `JOB_MAX_CONCURRENT_INDEXING` env var via config.
-const DEFAULT_MAX_CONCURRENT_INDEXING_JOBS: usize = 3;
 
 /// Background job worker service.
 #[derive(Clone)]
@@ -62,10 +57,12 @@ struct JobWorkerInner {
     events: Arc<EventBroadcaster>,
     running: RwLock<bool>,
     active_jobs: RwLock<usize>,
-    /// Number of memory-heavy indexing jobs currently running
-    active_indexing_jobs: AtomicUsize,
+    /// Permits held for the complete lifetime of memory-heavy indexing jobs.
+    indexing_slots: Arc<Semaphore>,
     /// Maximum indexing jobs allowed concurrently (from config)
     max_concurrent_indexing: usize,
+    /// Overall job limit. Never lower than the configured indexing limit.
+    max_concurrent_jobs: usize,
     worker_id: String,
     /// Tracks whether providers are currently available
     providers_available: RwLock<bool>,
@@ -91,6 +88,7 @@ impl JobWorker {
         let worker_id = format!("worker-{}-{}", hostname(), nanoid::nanoid!(8));
 
         let max_concurrent_indexing = config::config().indexing.max_concurrent_indexing;
+        let max_concurrent_jobs = DEFAULT_MAX_CONCURRENT_JOBS.max(max_concurrent_indexing);
 
         Self {
             inner: Arc::new(JobWorkerInner {
@@ -105,8 +103,9 @@ impl JobWorker {
                 events,
                 running: RwLock::new(false),
                 active_jobs: RwLock::new(0),
-                active_indexing_jobs: AtomicUsize::new(0),
+                indexing_slots: Arc::new(Semaphore::new(max_concurrent_indexing)),
                 max_concurrent_indexing,
+                max_concurrent_jobs,
                 worker_id,
                 providers_available: RwLock::new(true),
                 repos_path,
@@ -150,10 +149,11 @@ impl JobWorker {
         // Reset any jobs left in 'running' state from a previous server instance.
         // These are orphaned — the worker that claimed them no longer exists.
         match db::reset_running_jobs(&self.inner.db).await {
-            Ok(count) if count > 0 => {
+            Ok(result) if result.total() > 0 => {
                 warn!(
-                    count,
-                    "Reset orphaned running jobs to pending after restart"
+                    retried = result.retried,
+                    failed = result.failed,
+                    "Recovered orphaned running jobs after restart"
                 );
             }
             Ok(_) => {}
@@ -192,6 +192,7 @@ impl JobWorker {
         info!(
             worker_id = %self.inner.worker_id,
             max_concurrent_indexing = self.inner.max_concurrent_indexing,
+            max_concurrent_jobs = self.inner.max_concurrent_jobs,
             "Job worker started"
         );
 
@@ -212,10 +213,10 @@ impl JobWorker {
 
             // Check active job count
             let active = *self.inner.active_jobs.read().await;
-            if active >= MAX_CONCURRENT_JOBS {
+            if active >= self.inner.max_concurrent_jobs {
                 debug!(
                     active,
-                    max = MAX_CONCURRENT_JOBS,
+                    max = self.inner.max_concurrent_jobs,
                     "At max concurrent jobs, waiting"
                 );
                 sleep(Duration::from_secs(1)).await;
@@ -333,15 +334,17 @@ impl JobWorker {
 
     /// Atomically claim a job and process it.
     ///
-    /// Limits concurrent indexing jobs to `max_concurrent_indexing` (default 3,
+    /// Limits concurrent indexing jobs to `max_concurrent_indexing` (default 2,
     /// configurable via `JOB_MAX_CONCURRENT_INDEXING`). When the indexing slots
     /// are full, only lightweight (non-indexing) jobs will be claimed.
     async fn claim_and_process(&self) -> Result<bool> {
-        // Check if we can accept another indexing job
-        let indexing_active = self.inner.active_indexing_jobs.load(Ordering::Relaxed);
-        let max_indexing = self.inner.max_concurrent_indexing;
-        let job = if indexing_active >= max_indexing {
-            // Indexing slot full -- only claim lightweight jobs
+        // Reserve the slot before claiming. Holding the permit for the entire
+        // task makes the configured limit an invariant, including for jobs
+        // created by file watchers and external change notifications.
+        let available_indexing_permit = self.inner.indexing_slots.clone().try_acquire_owned().ok();
+
+        let job = if available_indexing_permit.is_none() {
+            // All indexing slots are occupied, so only claim lightweight jobs.
             match db::claim_non_indexing_job(&self.inner.db, &self.inner.worker_id).await? {
                 Some(job) => job,
                 None => return Ok(false),
@@ -356,13 +359,18 @@ impl JobWorker {
         // Increment active job count
         *self.inner.active_jobs.write().await += 1;
 
-        // Track indexing jobs separately
+        // The general claim path is only used after reserving a permit, so an
+        // indexing job cannot start without holding one.
         let is_indexing = Self::is_indexing_job(&job.job_type);
-        if is_indexing {
-            self.inner
-                .active_indexing_jobs
-                .fetch_add(1, Ordering::Relaxed);
-        }
+        let indexing_permit = if is_indexing {
+            Some(
+                available_indexing_permit
+                    .expect("indexing job claimed without an indexing-slot permit"),
+            )
+        } else {
+            drop(available_indexing_permit);
+            None
+        };
 
         // Spawn job processing (don't block the loop)
         let worker = self.clone();
@@ -370,6 +378,17 @@ impl JobWorker {
         let job_type = job.job_type.clone();
         let project_id = job.project_id.clone();
         let retry_count = job.retry_count.unwrap_or(0);
+
+        if is_indexing {
+            let active_indexing =
+                self.inner.max_concurrent_indexing - self.inner.indexing_slots.available_permits();
+            info!(
+                job_id,
+                active_indexing,
+                max_concurrent_indexing = self.inner.max_concurrent_indexing,
+                "Indexing slot acquired"
+            );
+        }
 
         // Look up project name for SSE events
         let project_name = if let Some(ref pid) = project_id {
@@ -486,14 +505,19 @@ impl JobWorker {
                 }
             }
 
-            // Decrement active job count
+            // Decrement the overall count, then release the indexing permit.
             *worker.inner.active_jobs.write().await -= 1;
-            if is_indexing {
-                worker
-                    .inner
-                    .active_indexing_jobs
-                    .fetch_sub(1, Ordering::Relaxed);
+            if indexing_permit.is_some() {
+                let active_before_release = worker.inner.max_concurrent_indexing
+                    - worker.inner.indexing_slots.available_permits();
+                debug!(
+                    job_id,
+                    active_indexing = active_before_release.saturating_sub(1),
+                    max_concurrent_indexing = worker.inner.max_concurrent_indexing,
+                    "Indexing slot released"
+                );
             }
+            drop(indexing_permit);
         });
 
         Ok(true)

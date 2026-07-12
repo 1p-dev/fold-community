@@ -607,19 +607,50 @@ pub async fn retry_job(pool: &DbPool, job_id: &str, error: &str) -> Result<Optio
     Ok(job)
 }
 
-/// Reset all running jobs back to retry on server startup.
+/// Result of recovering orphaned running jobs during server startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResetRunningJobsResult {
+    pub retried: u64,
+    pub failed: u64,
+}
+
+impl ResetRunningJobsResult {
+    pub fn total(self) -> u64 {
+        self.retried + self.failed
+    }
+}
+
+/// Recover all running jobs on server startup.
 ///
 /// When the server restarts, any jobs left in 'running' status are orphaned
 /// because the worker that claimed them no longer exists. This must be called
 /// before the job worker starts polling to prevent jobs getting stuck as
 /// 'running' indefinitely.
 ///
-/// Uses `retry` status with exponential backoff instead of `pending` to prevent
-/// crash-loops: if a job caused an OOM kill, retrying it immediately with the
-/// same parameters would OOM again. The backoff delay gives the system time to
-/// stabilise and allows the retry_count to accumulate towards max_retries.
-pub async fn reset_running_jobs(pool: &DbPool) -> Result<u64> {
-    let result = sqlx::query(
+/// Jobs with retry attempts remaining use exponential backoff. Exhausted jobs
+/// are failed immediately so an OOM-causing job cannot restart forever.
+pub async fn reset_running_jobs(pool: &DbPool) -> Result<ResetRunningJobsResult> {
+    let mut transaction = pool.begin().await?;
+
+    let failed = sqlx::query(
+        r#"
+        UPDATE jobs SET
+            status = 'failed',
+            completed_at = datetime('now'),
+            locked_at = NULL,
+            locked_by = NULL,
+            scheduled_at = NULL,
+            error = 'Server restarted after job exhausted its retry limit',
+            last_error = 'Server restarted after job exhausted its retry limit'
+        WHERE status = 'running'
+        AND COALESCE(retry_count, 0) >= COALESCE(max_retries, 3)
+        "#,
+    )
+    .execute(&mut *transaction)
+    .await?
+    .rows_affected();
+
+    let retried = sqlx::query(
         r#"
         UPDATE jobs SET
             status = 'retry',
@@ -633,10 +664,13 @@ pub async fn reset_running_jobs(pool: &DbPool) -> Result<u64> {
     )
     .bind(BASE_RETRY_DELAY_SECS)
     .bind(MAX_RETRY_DELAY_SECS)
-    .execute(pool)
-    .await?;
+    .execute(&mut *transaction)
+    .await?
+    .rows_affected();
 
-    Ok(result.rows_affected())
+    transaction.commit().await?;
+
+    Ok(ResetRunningJobsResult { retried, failed })
 }
 
 /// Recover stale jobs that have been locked too long.
@@ -1957,6 +1991,60 @@ mod tests {
         // Verify job is failed
         let job = get_job(&pool, "job-1").await.unwrap();
         assert_eq!(job.status, "failed");
+    }
+
+    #[tokio::test]
+    async fn test_reset_running_jobs_stops_after_max_retries() {
+        let pool = setup_test_db().await;
+
+        create_job(
+            &pool,
+            CreateJob::new("oom-job".to_string(), JobType::IndexRepo).with_max_retries(1),
+        )
+        .await
+        .unwrap();
+
+        claim_job(&pool, "worker-1").await.unwrap().unwrap();
+
+        let first_recovery = reset_running_jobs(&pool).await.unwrap();
+        assert_eq!(
+            first_recovery,
+            ResetRunningJobsResult {
+                retried: 1,
+                failed: 0,
+            }
+        );
+
+        let job = get_job(&pool, "oom-job").await.unwrap();
+        assert_eq!(job.status, "retry");
+        assert_eq!(job.retry_count, Some(1));
+        assert!(job.scheduled_at.is_some());
+
+        sqlx::query(
+            "UPDATE jobs SET status = 'running', locked_by = 'worker-2', locked_at = datetime('now') WHERE id = 'oom-job'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let second_recovery = reset_running_jobs(&pool).await.unwrap();
+        assert_eq!(
+            second_recovery,
+            ResetRunningJobsResult {
+                retried: 0,
+                failed: 1,
+            }
+        );
+
+        let job = get_job(&pool, "oom-job").await.unwrap();
+        assert_eq!(job.status, "failed");
+        assert_eq!(job.retry_count, Some(1));
+        assert!(job.completed_at.is_some());
+        assert!(job.scheduled_at.is_none());
+        assert_eq!(
+            job.error.as_deref(),
+            Some("Server restarted after job exhausted its retry limit")
+        );
     }
 
     #[tokio::test]

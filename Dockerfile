@@ -80,8 +80,11 @@ EXPOSE 8765
 #   TLS_KEY_PATH          - Path to TLS private key (optional)
 #
 # DATABASE:
-#   DATABASE_PATH         - SQLite database path (default: /data/fold.db)
-#   QDRANT_URL            - Qdrant vector DB URL (default: http://localhost:6334)
+#   DATABASE_PATH              - SQLite database path (default: /data/fold.db)
+#   SQLITE_MAX_CONNECTIONS     - SQLite pool size (default: 5)
+#   SQLITE_CACHE_SIZE_KB       - SQLite page cache per connection (default: 16000)
+#   SQLITE_MMAP_SIZE_BYTES     - SQLite mmap allowance (default: 67108864)
+#   QDRANT_URL                 - Qdrant vector DB URL (default: http://localhost:6334)
 #   QDRANT_COLLECTION_PREFIX - Collection name prefix (default: fold_)
 #
 # AUTH (optional, for OAuth login):
@@ -116,7 +119,11 @@ EXPOSE 8765
 #   FOLD_PATH             - Base path for memory content (default: fold)
 #
 # INDEXING:
-#   INDEXING_CONCURRENCY  - Parallel file indexing limit (default: 4)
+#   Cgroups limited to 512 MiB or less automatically use the low-memory profile.
+#   INDEXING_CONCURRENCY         - Global parallel file limit (default: 4)
+#   JOB_MAX_CONCURRENT_INDEXING  - Parallel project indexing limit (default: 2)
+#   CHUNK_SUMMARY_CONCURRENCY    - Global summary-call limit (default: 6)
+#   FILE_WATCHER_ENABLED         - Enable OS-level file watchers (default: true)
 #
 # LOGGING:
 #   RUST_LOG              - Log level (default: fold=info,tower_http=info)

@@ -643,3 +643,64 @@ impl FileWatcher {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{
+        create_project, get_active_project_job, init_pool, migrate, CreateProject, JobType,
+    };
+
+    async fn setup_test_db() -> DbPool {
+        let pool = init_pool(":memory:").await.unwrap();
+        migrate(&pool).await.unwrap();
+        create_project(
+            &pool,
+            CreateProject {
+                id: "watch-project".to_string(),
+                slug: "watch-project".to_string(),
+                name: "Watch Project".to_string(),
+                description: None,
+                provider: "local".to_string(),
+                root_path: "/tmp/watch-project".to_string(),
+                remote_owner: None,
+                remote_repo: None,
+                remote_branch: None,
+                access_token: None,
+                connected_account_id: None,
+                project_group: None,
+                index_patterns: None,
+                ignore_patterns: None,
+            },
+        )
+        .await
+        .unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn watcher_changes_are_queued_as_index_jobs() {
+        let db = setup_test_db().await;
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let inner = FileWatcherInner {
+            db: db.clone(),
+            events: Arc::new(EventBroadcaster::new()),
+            watchers: RwLock::new(HashMap::new()),
+            event_tx,
+        };
+        let mut batch = PendingBatch::new("watch-project".to_string(), "Watch Project".to_string());
+        batch.modified.push("src/main.rs".to_string());
+
+        FileWatcher::flush_batch(&inner, batch).await;
+
+        let job = get_active_project_job(&db, "watch-project", JobType::IndexRepo)
+            .await
+            .unwrap()
+            .expect("watcher should enqueue an IndexRepo job");
+        assert_eq!(job.status, "pending");
+
+        let payload: serde_json::Value =
+            serde_json::from_str(job.payload.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["files"], serde_json::json!(["src/main.rs"]));
+    }
+}

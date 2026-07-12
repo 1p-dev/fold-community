@@ -47,6 +47,15 @@ async fn main() -> Result<()> {
         config.server.host,
         config.server.port
     );
+    tracing::info!(
+        cgroup_memory_limit_bytes = config::cgroup_memory_limit_bytes().unwrap_or(0),
+        low_memory_profile = config::use_low_memory_profile(),
+        global_file_slots = config.indexing.concurrency_limit,
+        max_concurrent_indexing_jobs = config.indexing.max_concurrent_indexing,
+        global_summary_slots = config.indexing.chunk_summary_concurrency,
+        file_watcher_enabled = config.indexing.file_watcher_enabled,
+        "Indexing configuration loaded"
+    );
 
     // Initialize application state with the pre-created event broadcaster
     let state = AppState::new_with_events(events).await?;
@@ -85,7 +94,8 @@ async fn main() -> Result<()> {
         tracing::info!("File watcher started for local projects");
     } else {
         tracing::info!(
-            "File watcher disabled (FILE_WATCHER_ENABLED=false). \
+            "File watcher disabled (FILE_WATCHER_ENABLED=false or \
+             FOLD_FILE_WATCHER_ENABLED=false). \
              Use POST /projects/:id/notify-changes to push file changes externally."
         );
     }
