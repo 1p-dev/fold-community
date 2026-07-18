@@ -1844,7 +1844,7 @@ async fn execute_memory_context(state: &AppState, args: Value) -> Result<String>
 
     for link in &links {
         if let Ok(Some(linked_memory)) = state.memory.get(&project.id, &link.target_id).await {
-            related.push(serde_json::json!({
+            let mut obj = serde_json::json!({
                 "id": linked_memory.id,
                 "title": linked_memory.title,
                 "content_preview": linked_memory.content.as_deref()
@@ -1852,9 +1852,18 @@ async fn execute_memory_context(state: &AppState, args: Value) -> Result<String>
                     .chars()
                     .take(200)
                     .collect::<String>(),
+                "file_path": linked_memory.file_path,
                 "link_type": link.link_type,
                 "link_context": link.context
-            }));
+            });
+            // Include line range for chunk memories
+            if let Some(line_start) = linked_memory.line_start {
+                obj["line_start"] = serde_json::json!(line_start);
+            }
+            if let Some(line_end) = linked_memory.line_end {
+                obj["line_end"] = serde_json::json!(line_end);
+            }
+            related.push(obj);
         }
     }
 
@@ -1879,7 +1888,7 @@ async fn execute_memory_context(state: &AppState, args: Value) -> Result<String>
         .into_iter()
         .filter(|r| r.memory.id != params.memory_id && !related_ids.contains(&r.memory.id))
         .map(|r| {
-            serde_json::json!({
+            let mut obj = serde_json::json!({
                 "id": r.memory.id,
                 "title": r.memory.title,
                 "content_preview": r.memory.content.as_deref()
@@ -1887,19 +1896,38 @@ async fn execute_memory_context(state: &AppState, args: Value) -> Result<String>
                     .chars()
                     .take(200)
                     .collect::<String>(),
+                "file_path": r.memory.file_path,
                 "score": r.score
-            })
+            });
+            // Include line range for chunk memories
+            if let Some(line_start) = r.memory.line_start {
+                obj["line_start"] = serde_json::json!(line_start);
+            }
+            if let Some(line_end) = r.memory.line_end {
+                obj["line_end"] = serde_json::json!(line_end);
+            }
+            obj
         })
         .collect();
 
+    let mut memory_json = serde_json::json!({
+        "id": memory.id,
+        "title": memory.title,
+        "content": memory.content,
+        "author": memory.author,
+        "source": memory.source,
+        "file_path": memory.file_path
+    });
+    // Include line range for chunk memories
+    if let Some(line_start) = memory.line_start {
+        memory_json["line_start"] = serde_json::json!(line_start);
+    }
+    if let Some(line_end) = memory.line_end {
+        memory_json["line_end"] = serde_json::json!(line_end);
+    }
+
     Ok(serde_json::to_string_pretty(&serde_json::json!({
-        "memory": {
-            "id": memory.id,
-            "title": memory.title,
-            "content": memory.content,
-            "author": memory.author,
-            "source": memory.source
-        },
+        "memory": memory_json,
         "related": related,
         "similar": similar
     }))?)

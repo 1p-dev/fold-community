@@ -169,6 +169,11 @@ pub struct ContextItem {
 pub struct ContextItemMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
+    /// Line range within the source file (for chunk memories)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_start: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_end: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -403,6 +408,8 @@ async fn get_context(
                 relevance: result.score,
                 metadata: ContextItemMetadata {
                     file_path: memory.file_path.clone(),
+                    line_start: memory.line_start,
+                    line_end: memory.line_end,
                     author: memory.author.clone(),
                     tags: memory.tags_vec(),
                 },

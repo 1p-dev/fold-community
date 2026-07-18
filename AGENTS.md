@@ -16,6 +16,15 @@ This codebase is indexed in Fold (backend slug `my-project`, UI slug `my-ui`). A
 - **[Fold UI](https://github.com/1p-dev/fold-community-ui)** -- React web interface for managing Fold. Required for human operators to manage projects, users, providers, and monitor jobs. Separate repository.
 - **[Engram](https://github.com/1p-dev/fold-community)** -- Learning agent for AI memory. Gives agents structured, tiered memory (core/conscious/subconscious/short-term/archive) with hit tracking and automatic promotion. Sits on top of Fold as the active memory layer -- Fold handles infinite long-term semantic search, Engram handles what the agent actively remembers and forgets.
 
+## IMPORTANT: Avoid Cargo Builds
+
+Cargo builds put serious load on the dev machine and take a long time. Do not run `cargo build` or `cargo run` unless absolutely necessary, and ask before starting one.
+
+- Prefer `cargo check` to verify code compiles -- it skips codegen and reuses the incremental cache.
+- Run targeted tests (`cargo test -p fold-core --lib <test_name>`) rather than the full suite.
+- Verify behaviour with lighter methods first: read the code path, query `data/fold.db` directly with sqlite3, or exercise a server that is already running.
+- Do not rebuild and start a server just to exercise an endpoint. Note the manual verification step for the user instead.
+
 ---
 
 ## Before You Start
