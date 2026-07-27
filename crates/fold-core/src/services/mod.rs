@@ -77,7 +77,7 @@ pub use job_worker::JobWorker;
 pub use linker::LinkerService;
 pub use llm::LlmService;
 pub use fold_qdrant::{CollectionInfo, QdrantService, SearchFilter, VectorSearchResult};
-pub use memory::MemoryService;
+pub use memory::{MemorySearchFilters, MemoryService};
 pub use meta_storage::MetaStorageService;
 pub use metadata_sync::MetadataSyncService;
 pub use permissions::{PermissionService, ProjectAccess};

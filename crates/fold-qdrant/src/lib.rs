@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use qdrant_client::qdrant::{
     condition::ConditionOneOf, r#match::MatchValue, Condition, CreateCollectionBuilder,
-    DeletePointsBuilder, Distance, FieldCondition, Filter, Match, PointId, PointStruct,
-    ScoredPoint, ScrollPointsBuilder, SearchPointsBuilder, UpsertPointsBuilder,
+    DeletePointsBuilder, Distance, FieldCondition, Filter, HasIdCondition, Match, PointId,
+    PointStruct, ScoredPoint, ScrollPointsBuilder, SearchPointsBuilder, UpsertPointsBuilder,
     Value as QdrantValue, VectorParamsBuilder,
 };
 use qdrant_client::Qdrant;
@@ -541,6 +541,7 @@ pub struct SearchFilter {
     pub author: Option<String>,
     pub file_path: Option<String>,
     pub project_id: Option<String>,
+    pub memory_ids: Option<Vec<String>>,
 }
 
 impl SearchFilter {
@@ -568,6 +569,11 @@ impl SearchFilter {
         self
     }
 
+    pub fn with_memory_ids(mut self, memory_ids: Vec<String>) -> Self {
+        self.memory_ids = Some(memory_ids);
+        self
+    }
+
     fn to_qdrant_filter(&self) -> Filter {
         let mut conditions = Vec::new();
 
@@ -585,6 +591,15 @@ impl SearchFilter {
 
         if let Some(ref pid) = self.project_id {
             conditions.push(make_match_condition(KEY_PROJECT_ID, pid));
+        }
+
+        if let Some(ref memory_ids) = self.memory_ids {
+            conditions.push(
+                HasIdCondition {
+                    has_id: memory_ids.iter().cloned().map(PointId::from).collect(),
+                }
+                .into(),
+            );
         }
 
         Filter {
@@ -688,5 +703,27 @@ fn scored_point_to_result(point: ScoredPoint) -> VectorSearchResult {
         id,
         score: point.score,
         payload,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_filter_combines_type_and_memory_ids() {
+        let filter = SearchFilter::new()
+            .with_type("codebase")
+            .with_memory_ids(vec![
+                "00000000-0000-0000-0000-000000000001".to_string(),
+                "00000000-0000-0000-0000-000000000002".to_string(),
+            ])
+            .to_qdrant_filter();
+
+        assert_eq!(filter.must.len(), 2);
+        let Some(ConditionOneOf::HasId(has_id)) = &filter.must[1].condition_one_of else {
+            panic!("expected a has_id condition");
+        };
+        assert_eq!(has_id.has_id.len(), 2);
     }
 }

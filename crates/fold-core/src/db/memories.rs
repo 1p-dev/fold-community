@@ -704,6 +704,45 @@ pub async fn list_memories(pool: &DbPool, filter: MemoryFilter) -> Result<Vec<Me
     q.fetch_all(pool).await.map_err(Error::Database)
 }
 
+/// List every memory ID in a project's date range.
+///
+/// Semantic search uses this unbounded ID set as a Qdrant candidate filter so
+/// date-restricted results are selected before vector top-K truncation.
+pub async fn list_memory_ids_by_date_range(
+    pool: &DbPool,
+    project_id: &str,
+    created_after: Option<&str>,
+    created_before: Option<&str>,
+    updated_after: Option<&str>,
+    updated_before: Option<&str>,
+) -> Result<Vec<String>> {
+    let mut conditions = vec!["project_id = ?".to_string()];
+    let mut bindings = vec![project_id.to_string()];
+
+    for (column, operator, value) in [
+        ("created_at", ">=", created_after),
+        ("created_at", "<=", created_before),
+        ("updated_at", ">=", updated_after),
+        ("updated_at", "<=", updated_before),
+    ] {
+        if let Some(value) = value {
+            conditions.push(format!("datetime({column}) {operator} datetime(?)"));
+            bindings.push(value.to_string());
+        }
+    }
+
+    let query = format!(
+        "SELECT id FROM memories WHERE {} ORDER BY id",
+        conditions.join(" AND ")
+    );
+    let mut q = sqlx::query_scalar::<_, String>(&query);
+    for binding in bindings {
+        q = q.bind(binding);
+    }
+
+    q.fetch_all(pool).await.map_err(Error::Database)
+}
+
 /// List memories for a project.
 /// Uses idx_memories_project index.
 pub async fn list_project_memories(
@@ -1089,6 +1128,88 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tasks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_list_memory_ids_by_date_range() {
+        let pool = setup_test_db().await;
+
+        for (id, created_at, updated_at) in [
+            ("mem-old", "2026-06-01 00:00:00", "2026-06-02 00:00:00"),
+            ("mem-new", "2026-07-27 08:00:00", "2026-07-27 09:00:00"),
+            (
+                "mem-updated",
+                "2026-05-01 00:00:00",
+                "2026-07-27 10:00:00",
+            ),
+        ] {
+            create_memory(
+                &pool,
+                CreateMemory {
+                    id: id.to_string(),
+                    project_id: "proj-1".to_string(),
+                    memory_type: MemoryType::General,
+                    source: None,
+                    title: Some(id.to_string()),
+                    content: None,
+                    content_hash: None,
+                    content_storage: "filesystem".to_string(),
+                    file_path: None,
+                    language: None,
+                    git_branch: None,
+                    git_commit_sha: None,
+                    author: None,
+                    keywords: None,
+                    tags: None,
+                },
+            )
+            .await
+            .unwrap();
+
+            sqlx::query("UPDATE memories SET created_at = ?, updated_at = ? WHERE id = ?")
+                .bind(created_at)
+                .bind(updated_at)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        let created = list_memory_ids_by_date_range(
+            &pool,
+            "proj-1",
+            Some("2026-07-27T00:00:00Z"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(created, vec!["mem-new"]);
+
+        let updated = list_memory_ids_by_date_range(
+            &pool,
+            "proj-1",
+            None,
+            None,
+            Some("2026-07-27T00:00:00Z"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated, vec!["mem-new", "mem-updated"]);
+
+        let combined = list_memory_ids_by_date_range(
+            &pool,
+            "proj-1",
+            None,
+            Some("2026-06-30T23:59:59Z"),
+            Some("2026-07-27T00:00:00Z"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(combined, vec!["mem-updated"]);
     }
 
     #[tokio::test]

@@ -88,6 +88,25 @@ pub struct AgenticSearchResult {
     pub is_neighbour: bool,
 }
 
+/// Candidate filters applied before semantic top-K selection.
+#[derive(Debug, Clone, Default)]
+pub struct MemorySearchFilters {
+    pub source: Option<MemorySource>,
+    pub created_after: Option<String>,
+    pub created_before: Option<String>,
+    pub updated_after: Option<String>,
+    pub updated_before: Option<String>,
+}
+
+impl MemorySearchFilters {
+    fn has_date_range(&self) -> bool {
+        self.created_after.is_some()
+            || self.created_before.is_some()
+            || self.updated_after.is_some()
+            || self.updated_before.is_some()
+    }
+}
+
 /// Context response with holographic memory reconstruction.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextResponse {
@@ -1464,11 +1483,33 @@ Return JSON:
         limit: usize,
         source: Option<MemorySource>,
     ) -> Result<Vec<MemorySearchResult>> {
+        self.search_filtered(
+            project_id,
+            project_slug,
+            query,
+            limit,
+            MemorySearchFilters {
+                source,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Search memories with candidate filters applied before vector top-K.
+    pub async fn search_filtered(
+        &self,
+        project_id: &str,
+        project_slug: &str,
+        query: &str,
+        limit: usize,
+        filters: MemorySearchFilters,
+    ) -> Result<Vec<MemorySearchResult>> {
         // Map source -> the memory `type` stored in the vector payload. Git
         // memories are commits (PRs are not synced yet); file memories are
         // codebase chunks. Agent memories span many types, so they keep the
         // unfiltered path and rely on the caller's post-filter.
-        let (filter, decay_override) = match source {
+        let (mut filter, decay_override) = match filters.source {
             Some(MemorySource::Git) => (
                 Some(SearchFilter::new().with_type("commit")),
                 Some((COMMIT_HALF_LIFE_DAYS, COMMIT_STRENGTH_WEIGHT)),
@@ -1478,6 +1519,25 @@ Return JSON:
             }
             _ => (None, None),
         };
+
+        if filters.has_date_range() {
+            let memory_ids = db::list_memory_ids_by_date_range(
+                &self.db,
+                project_id,
+                filters.created_after.as_deref(),
+                filters.created_before.as_deref(),
+                filters.updated_after.as_deref(),
+                filters.updated_before.as_deref(),
+            )
+            .await?;
+
+            if memory_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            filter = Some(filter.unwrap_or_default().with_memory_ids(memory_ids));
+        }
+
         self.search_inner(project_id, project_slug, query, limit, filter, decay_override)
             .await
     }

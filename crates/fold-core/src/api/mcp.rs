@@ -31,6 +31,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::db;
 use crate::middleware::require_token;
 use crate::models::{MemoryCreate, MemorySource, MemoryType, MemoryUpdate};
+use crate::services::MemorySearchFilters;
 use crate::{AppState, Error, Result};
 
 // ============================================================================
@@ -1565,18 +1566,23 @@ async fn execute_memory_search(state: &AppState, args: Value) -> Result<String> 
     // Get project
     let project = db::get_project_by_id_or_slug(&state.db, &params.project).await?;
 
-    // Search via memory service (chunks are now memories, appear naturally).
-    // Push the source into the vector query so minority sources (e.g. git
-    // commits) are not starved from the candidate set before post-filtering.
+    // Push source and date constraints into the vector candidate set before
+    // top-K selection. Post-filtering below remains as a correctness guard.
     let source_filter = params.source.as_deref().and_then(MemorySource::from_str);
     let results = state
         .memory
-        .search_by_source(
+        .search_filtered(
             &project.id,
             &project.slug,
             &params.query,
             params.limit * 3,
-            source_filter,
+            MemorySearchFilters {
+                source: source_filter,
+                created_after: params.created_after.clone(),
+                created_before: params.created_before.clone(),
+                updated_after: params.updated_after.clone(),
+                updated_before: params.updated_before.clone(),
+            },
         )
         .await?;
 

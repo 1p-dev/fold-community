@@ -30,6 +30,7 @@ use crate::middleware::{
     require_project_read, require_project_write, AuthContext, ProjectAccessContext,
 };
 use crate::models::{MemoryCreate, MemorySource, MemoryType, MemoryUpdate};
+use crate::services::MemorySearchFilters;
 use crate::{AppState, Error, Result};
 
 /// Build memory routes (project-scoped).
@@ -741,18 +742,22 @@ async fn search_memories(
         return Err(Error::Validation("Query cannot be empty".into()));
     }
 
-    // Search the requested source. The source is pushed into the vector
-    // query (as a type filter) so the candidate top-K is drawn from that
-    // source instead of being filtered afterwards; over-fetch still helps the
-    // same-file grouping below.
+    // Push source and date constraints into the vector candidate set before
+    // top-K selection. Over-fetch still helps the same-file grouping below.
     let search_results = state
         .memory
-        .search_by_source(
+        .search_filtered(
             &project.id,
             &project.slug,
             &request.query,
             (request.limit * 3) as usize,
-            request.source,
+            MemorySearchFilters {
+                source: request.source,
+                created_after: request.created_after.clone(),
+                created_before: request.created_before.clone(),
+                updated_after: request.updated_after.clone(),
+                updated_before: request.updated_before.clone(),
+            },
         )
         .await?;
 

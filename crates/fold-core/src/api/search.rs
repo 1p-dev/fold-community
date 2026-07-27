@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::middleware::require_project_read;
 use crate::models::MemorySource;
+use crate::services::MemorySearchFilters;
 use crate::{db, AppState, Error, Result};
 
 /// Build search routes.
@@ -224,17 +225,21 @@ async fn search(
         return Err(Error::Validation("Query cannot be empty".into()));
     }
 
-    // Search memories (chunks are now memories, so they appear naturally).
-    // A source filter is pushed into the vector query so minority sources are
-    // not starved out of the candidate set before post-filtering.
+    // Push source and date constraints into the vector candidate set before
+    // top-K selection. Post-filtering below remains as a correctness guard.
     let search_results = state
         .memory
-        .search_by_source(
+        .search_filtered(
             &project.id,
             &project.slug,
             &request.query,
             request.limit as usize * 3,
-            request.source,
+            MemorySearchFilters {
+                source: request.source,
+                created_after: request.after.as_ref().map(DateTime::to_rfc3339),
+                created_before: request.before.as_ref().map(DateTime::to_rfc3339),
+                ..Default::default()
+            },
         )
         .await?;
 
