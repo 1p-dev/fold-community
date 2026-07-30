@@ -16,6 +16,31 @@ This codebase is indexed in Fold (backend slug `my-project`, UI slug `my-ui`). A
 - **[Fold UI](https://github.com/1p-dev/fold-community-ui)** -- React web interface for managing Fold. Required for human operators to manage projects, users, providers, and monitor jobs. Separate repository.
 - **[Engram](https://github.com/1p-dev/fold-community)** -- Learning agent for AI memory. Gives agents structured, tiered memory (core/conscious/subconscious/short-term/archive) with hit tracking and automatic promotion. Sits on top of Fold as the active memory layer -- Fold handles infinite long-term semantic search, Engram handles what the agent actively remembers and forgets.
 
+## Local development
+
+On Windows, install LLVM so `lld-link` is available:
+
+```powershell
+winget install LLVM.LLVM
+```
+
+Use the server scripts from this repository to manage a local instance:
+
+```powershell
+.\start-server.ps1
+.\stop-server.ps1
+```
+
+When calling the scripts from Bash, use `powershell.exe -NoProfile -ExecutionPolicy Bypass -File` with the script path. The start script runs in the background, reports its PID and log path, and waits for `FOLD SERVER STARTED SUCCESSFULLY`. The server listens on port 8765 by default.
+
+Qdrant must be running before Fold. A local development instance can be started with:
+
+```powershell
+docker run -p 6333:6333 -p 6334:6334 qdrant/qdrant
+```
+
+Relevant server settings include `RUST_LOG`, `GOOGLE_API_KEY`, `DATABASE_PATH`, and `QDRANT_URL`. Never store their secret values in memory or source control.
+
 ## IMPORTANT: Avoid Cargo Builds
 
 Cargo builds put serious load on the dev machine and take a long time. Do not run `cargo build` or `cargo run` unless absolutely necessary, and ask before starting one.
@@ -24,6 +49,12 @@ Cargo builds put serious load on the dev machine and take a long time. Do not ru
 - Run targeted tests (`cargo test -p fold-core --lib <test_name>`) rather than the full suite.
 - Verify behaviour with lighter methods first: read the code path, query `data/fold.db` directly with sqlite3, or exercise a server that is already running.
 - Do not rebuild and start a server just to exercise an endpoint. Note the manual verification step for the user instead.
+
+## Releases
+
+Release the backend from this repository only. Bump the version in `Cargo.toml`, commit the change, then create and push the matching `vX.Y.Z` tag. The tag push builds and publishes `ghcr.io/1p-dev/fold-community` through CI.
+
+Do not build locally before publishing unless the user asks. Check recent tags before creating a new one, and ensure the tag points at the version-bump commit.
 
 ---
 
@@ -382,6 +413,10 @@ When you reference a memory (read the linked file or use it in conversation), te
 ### Spawning
 
 To spawn Engram: read `.claude/agents/engram.md`, then use the Task tool with `subagent_type: "general-purpose"`. The prompt must start with the full contents of the agent file, followed by `---`, followed by your command. This ensures Engram runs with its own instructions, not as a generic agent.
+
+### Running Engram
+
+When the user asks to ‘run Engram’ without naming a specific command, first inspect `internal-notes/` and process every pending inbox file. Do not run `Sleep` alone while inbox material is pending. Preserve important platform facts, chronology, rationale, resolutions, and operational context so future agents can understand what happened. Remove an inbox file only after Engram has captured its useful event and concept knowledge.
 
 ### Updating
 
