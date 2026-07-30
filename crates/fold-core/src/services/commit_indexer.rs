@@ -150,11 +150,9 @@ impl CommitIndexerService {
             // available or the SHA is not present locally (stale clone).
             let changed_files = match clone_root {
                 Some(root) => {
-                    let files = fold_git::get_commit_changed_files_async(
-                        root.to_path_buf(),
-                        sha.clone(),
-                    )
-                    .await;
+                    let files =
+                        fold_git::get_commit_changed_files_async(root.to_path_buf(), sha.clone())
+                            .await;
                     if files.is_none() {
                         debug!(
                             sha = %&sha[..7.min(sha.len())],
@@ -207,10 +205,8 @@ impl CommitIndexerService {
                         content.push_str(&format!("- {} ({})\n", f.path, f.change));
                     }
                     if files.len() > MAX_EMBED_FILES {
-                        content.push_str(&format!(
-                            "... and {} more\n",
-                            files.len() - MAX_EMBED_FILES
-                        ));
+                        content
+                            .push_str(&format!("... and {} more\n", files.len() - MAX_EMBED_FILES));
                     }
                 }
             }
@@ -381,7 +377,10 @@ impl CommitIndexerService {
                     link_type: LinkType::Modifies,
                     created_by: LinkCreator::System,
                     confidence: None,
-                    context: Some(format!("commit {} {} {}", short_sha, change.change, change.path)),
+                    context: Some(format!(
+                        "commit {} {} {}",
+                        short_sha, change.change, change.path
+                    )),
                     change_type: ChangeType::from_str(change.change),
                     additions: None,
                     deletions: None,
