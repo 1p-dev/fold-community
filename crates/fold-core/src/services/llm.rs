@@ -27,7 +27,7 @@ use crate::config::LlmConfig;
 use crate::db::{
     list_enabled_llm_providers, seed_claudecode_provider_async, seed_llm_providers_from_env,
     update_llm_provider_last_used, DbPool, LlmProviderRow, NewProjectTokenUsage,
-    ProjectTokenUsageKind,
+    ProjectTokenUsageKind, ProjectTokenUsageOperation,
 };
 use crate::error::{Error, Result};
 use crate::models::{CodeSummary, CommitInfo, Memory, SuggestedLink};
@@ -508,7 +508,14 @@ impl LlmService {
 
     /// Complete a prompt with automatic provider fallback.
     pub async fn complete(&self, prompt: &str, max_tokens: u32) -> Result<String> {
-        self.complete_with_project(None, prompt, max_tokens).await
+        self.complete_with_project(
+            None,
+            None,
+            ProjectTokenUsageOperation::Other,
+            prompt,
+            max_tokens,
+        )
+        .await
     }
 
     /// Complete a prompt and attribute the successful provider call to one canonical project ID.
@@ -523,13 +530,45 @@ impl LlmService {
                 "A canonical project ID is required for token accounting".to_string(),
             ));
         }
-        self.complete_with_project(Some(project_id), prompt, max_tokens)
-            .await
+        self.complete_with_project(
+            Some(project_id),
+            None,
+            ProjectTokenUsageOperation::Other,
+            prompt,
+            max_tokens,
+        )
+        .await
+    }
+
+    /// Complete an indexing prompt and add its usage to the durable job total.
+    pub async fn complete_for_indexing_job(
+        &self,
+        project_id: &str,
+        job_id: &str,
+        prompt: &str,
+        max_tokens: u32,
+    ) -> Result<String> {
+        if project_id.trim().is_empty() || job_id.trim().is_empty() {
+            return Err(Error::InvalidInput(
+                "Canonical project and job IDs are required for indexing token accounting"
+                    .to_string(),
+            ));
+        }
+        self.complete_with_project(
+            Some(project_id),
+            Some(job_id),
+            ProjectTokenUsageOperation::Indexing,
+            prompt,
+            max_tokens,
+        )
+        .await
     }
 
     async fn complete_with_project(
         &self,
         project_id: Option<&str>,
+        job_id: Option<&str>,
+        operation: ProjectTokenUsageOperation,
         prompt: &str,
         max_tokens: u32,
     ) -> Result<String> {
@@ -579,6 +618,8 @@ impl LlmService {
                             NewProjectTokenUsage {
                                 project_id,
                                 kind: ProjectTokenUsageKind::Llm,
+                                operation,
+                                job_id,
                                 input_tokens: usage.input_tokens,
                                 output_tokens: usage.output_tokens,
                                 total_tokens: usage.total_tokens,
@@ -1097,6 +1138,7 @@ ONLY valid JSON."#,
     pub async fn summarize_chunk(
         &self,
         project_id: &str,
+        job_id: &str,
         chunk_content: &str,
         chunk_index: usize,
         total_chunks: usize,
@@ -1126,7 +1168,9 @@ ONLY valid JSON."#,
             content = truncated,
         );
 
-        let response = self.complete_for_project(project_id, &prompt, 500).await?;
+        let response = self
+            .complete_for_indexing_job(project_id, job_id, &prompt, 500)
+            .await?;
         let json = self.extract_json(&response).unwrap_or_else(|| json!({}));
 
         let title = json["title"]
@@ -1152,6 +1196,7 @@ ONLY valid JSON."#,
     pub fn summarize_chunks_batch<'a>(
         &'a self,
         project_id: &'a str,
+        job_id: &'a str,
         chunk_contents: &'a [&'a str],
         first_index: usize,
         total_chunks: usize,
@@ -1165,6 +1210,7 @@ ONLY valid JSON."#,
                 let pair = self
                     .summarize_chunk(
                         project_id,
+                        job_id,
                         chunk_contents[0],
                         first_index,
                         total_chunks,
@@ -1179,6 +1225,7 @@ ONLY valid JSON."#,
             if let Some(parsed) = self
                 .try_summarize_batch(
                     project_id,
+                    job_id,
                     chunk_contents,
                     first_index,
                     total_chunks,
@@ -1199,6 +1246,7 @@ ONLY valid JSON."#,
             let mut left = self
                 .summarize_chunks_batch(
                     project_id,
+                    job_id,
                     &chunk_contents[..mid],
                     first_index,
                     total_chunks,
@@ -1208,6 +1256,7 @@ ONLY valid JSON."#,
             let right = self
                 .summarize_chunks_batch(
                     project_id,
+                    job_id,
                     &chunk_contents[mid..],
                     first_index + mid,
                     total_chunks,
@@ -1228,6 +1277,7 @@ ONLY valid JSON."#,
     pub async fn try_summarize_file_single_batch(
         &self,
         project_id: &str,
+        job_id: &str,
         chunk_contents: &[&str],
         file_path: &str,
         language: &str,
@@ -1278,7 +1328,7 @@ One sections object per section, in order."#,
         // ~250 output tokens per section plus the file object.
         let max_tokens = (chunk_contents.len() as u32) * 250 + 500;
         let response = self
-            .complete_for_project(project_id, &prompt, max_tokens)
+            .complete_for_indexing_job(project_id, job_id, &prompt, max_tokens)
             .await?;
 
         let Some(json) = self.extract_json(&response).filter(|v| v.is_object()) else {
@@ -1368,6 +1418,7 @@ One sections object per section, in order."#,
     async fn try_summarize_batch(
         &self,
         project_id: &str,
+        job_id: &str,
         chunk_contents: &[&str],
         first_index: usize,
         total_chunks: usize,
@@ -1408,7 +1459,7 @@ ONLY valid JSON."#,
         // ~250 output tokens per section plus headroom.
         let max_tokens = (chunk_contents.len() as u32) * 250 + 200;
         let response = self
-            .complete_for_project(project_id, &prompt, max_tokens)
+            .complete_for_indexing_job(project_id, job_id, &prompt, max_tokens)
             .await?;
 
         let Some(parsed) = self.extract_json(&response).filter(|v| v.is_array()) else {
@@ -1462,6 +1513,7 @@ ONLY valid JSON."#,
     pub async fn summarize_large_file(
         &self,
         project_id: &str,
+        job_id: &str,
         path: &str,
         language: &str,
         chunk_summaries: &[(String, String)], // (title, summary) per chunk
@@ -1508,7 +1560,9 @@ ONLY valid JSON."#,
             outline = outline_truncated,
         );
 
-        let response = self.complete_for_project(project_id, &prompt, 500).await?;
+        let response = self
+            .complete_for_indexing_job(project_id, job_id, &prompt, 500)
+            .await?;
         let json = self.extract_json(&response).unwrap_or_else(|| json!({}));
 
         Ok(CodeSummary {
@@ -1674,6 +1728,27 @@ Focus on actionable insights for developers reviewing or searching this change l
         memory: &Memory,
         candidates: &[Memory],
     ) -> Result<Vec<SuggestedLink>> {
+        self.suggest_links_with_indexing_job(memory, candidates, None)
+            .await
+    }
+
+    /// Suggest links while adding the completion usage to an indexing job.
+    pub async fn suggest_links_for_indexing_job(
+        &self,
+        memory: &Memory,
+        candidates: &[Memory],
+        job_id: &str,
+    ) -> Result<Vec<SuggestedLink>> {
+        self.suggest_links_with_indexing_job(memory, candidates, Some(job_id))
+            .await
+    }
+
+    async fn suggest_links_with_indexing_job(
+        &self,
+        memory: &Memory,
+        candidates: &[Memory],
+        indexing_job_id: Option<&str>,
+    ) -> Result<Vec<SuggestedLink>> {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
@@ -1732,9 +1807,16 @@ Example: [{{"target_id": "abc123", "link_type": "references", "confidence": 0.8,
             candidates = candidates_text
         );
 
-        let response = self
-            .complete_for_project(&memory.project_id, &prompt, 800)
-            .await?;
+        let response = match indexing_job_id {
+            Some(job_id) => {
+                self.complete_for_indexing_job(&memory.project_id, job_id, &prompt, 800)
+                    .await?
+            }
+            None => {
+                self.complete_for_project(&memory.project_id, &prompt, 800)
+                    .await?
+            }
+        };
 
         let json = self.extract_json(&response);
 
@@ -1942,6 +2024,12 @@ mod tests {
         .execute(&db)
         .await
         .unwrap();
+        sqlx::query(
+            "INSERT INTO jobs (id, type, status, project_id) VALUES ('job-a', 'reindex_repo', 'running', 'project-a')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
 
         let app = Router::new().route(
             "/chat/completions",
@@ -1990,6 +2078,13 @@ mod tests {
                 .unwrap(),
             "done"
         );
+        assert_eq!(
+            service
+                .complete_for_indexing_job("project-a", "job-a", "indexing", 20)
+                .await
+                .unwrap(),
+            "done"
+        );
         assert_eq!(service.complete("global", 20).await.unwrap(), "done");
 
         let now = Utc::now();
@@ -2001,11 +2096,19 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(usage.totals.requests, 1);
-        assert_eq!(usage.totals.input_tokens, 11);
-        assert_eq!(usage.totals.output_tokens, 3);
-        assert_eq!(usage.totals.total_tokens, 14);
+        assert_eq!(usage.totals.requests, 2);
+        assert_eq!(usage.totals.input_tokens, 22);
+        assert_eq!(usage.totals.output_tokens, 6);
+        assert_eq!(usage.totals.total_tokens, 28);
+        assert_eq!(usage.totals.indexing_tokens, 14);
+        assert_eq!(usage.totals.other_tokens, 14);
         assert_eq!(usage.totals.estimated_requests, 0);
+
+        let job_usage = crate::db::get_job_token_usage(&db, "project-a", "job-a")
+            .await
+            .unwrap();
+        assert_eq!(job_usage.totals.total_tokens, 14);
+        assert_eq!(job_usage.accuracy, crate::db::TokenUsageAccuracy::Measured);
 
         server.abort();
     }

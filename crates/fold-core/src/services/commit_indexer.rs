@@ -87,6 +87,7 @@ impl CommitIndexerService {
         commits: &[GitHubCommit],
         force: bool,
         clone_root: Option<&Path>,
+        job_id: &str,
     ) -> Result<CommitIndexResult> {
         let mut result = CommitIndexResult {
             total: commits.len(),
@@ -238,7 +239,7 @@ impl CommitIndexerService {
 
             match self
                 .memory
-                .add(&project.id, &project.slug, memory_data, false)
+                .add_for_indexing_job(&project.id, &project.slug, job_id, memory_data, false)
                 .await
             {
                 Ok(memory) => {

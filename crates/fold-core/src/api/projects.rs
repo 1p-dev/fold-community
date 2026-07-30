@@ -12,6 +12,7 @@
 //! - DELETE /projects/:id/pause - Resume project work
 //! - GET /projects/:id/health - Get fast project health
 //! - GET /projects/:id/token-usage - Get daily project token usage
+//! - GET /projects/:id/jobs/:job_id/token-usage - Get durable usage for one job
 
 use axum::{
     extract::{Extension, Path, Query, State},
@@ -146,6 +147,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/:id/status", get(get_project_status))
         .route("/:id/health", get(get_project_health))
         .route("/:id/token-usage", get(get_project_token_usage))
+        .route(
+            "/:id/jobs/:job_id/token-usage",
+            get(get_project_job_token_usage),
+        )
         .route("/:id/jobs", get(crate::api::status::list_project_jobs))
         .route("/:id/branches", get(list_project_branches))
         .layer(middleware::from_fn_with_state(
@@ -693,6 +698,8 @@ pub struct ProjectIndexingHealth {
     pub total_items: Option<u64>,
     pub progress_percent: Option<u32>,
     pub last_indexed_at: Option<DateTime<Utc>>,
+    /// Durable usage for the current queue job. This is cheap to poll.
+    pub token_usage: Option<crate::db::JobTokenUsage>,
 }
 
 /// A sanitised issue that is safe to show to API consumers.
@@ -956,8 +963,18 @@ impl ProjectHealthJobCounts {
 #[derive(Debug, sqlx::FromRow)]
 struct ProjectHealthCurrentJob {
     id: String,
+    project_id: String,
     total_items: Option<i32>,
     processed_items: i32,
+    operation_kind: String,
+    input_tokens: i64,
+    output_tokens: i64,
+    total_tokens: i64,
+    llm_tokens: i64,
+    semantic_tokens: i64,
+    requests: i64,
+    estimated_requests: i64,
+    usage_updated_at: String,
 }
 
 fn resolve_token_usage_range(
@@ -1046,19 +1063,41 @@ async fn get_project_health_jobs(
 
     let current = sqlx::query_as::<_, ProjectHealthCurrentJob>(
         r#"
-        SELECT id, total_items, processed_items
+        SELECT
+            jobs.id,
+            jobs.project_id,
+            jobs.total_items,
+            jobs.processed_items,
+            COALESCE(
+                usage.operation_kind,
+                CASE
+                    WHEN jobs.type IN (
+                        'index_repo', 'reindex_repo', 'index_history', 'sync_commits'
+                    ) THEN 'indexing'
+                    ELSE 'other'
+                END
+            ) AS operation_kind,
+            COALESCE(usage.input_tokens, 0) AS input_tokens,
+            COALESCE(usage.output_tokens, 0) AS output_tokens,
+            COALESCE(usage.total_tokens, 0) AS total_tokens,
+            COALESCE(usage.llm_tokens, 0) AS llm_tokens,
+            COALESCE(usage.semantic_tokens, 0) AS semantic_tokens,
+            COALESCE(usage.requests, 0) AS requests,
+            COALESCE(usage.estimated_requests, 0) AS estimated_requests,
+            COALESCE(usage.updated_at, jobs.created_at) AS usage_updated_at
         FROM jobs
-        WHERE project_id = ?
-          AND status IN ('running', 'paused', 'retry', 'pending')
+        LEFT JOIN job_token_usage_totals AS usage ON usage.job_id = jobs.id
+        WHERE jobs.project_id = ?
+          AND jobs.status IN ('running', 'paused', 'retry', 'pending')
         ORDER BY
-            CASE status
+            CASE jobs.status
                 WHEN 'running' THEN 0
                 WHEN 'paused' THEN 1
                 WHEN 'retry' THEN 2
                 ELSE 3
             END,
-            priority DESC,
-            datetime(created_at) ASC
+            jobs.priority DESC,
+            datetime(jobs.created_at) ASC
         LIMIT 1
         "#,
     )
@@ -1260,6 +1299,17 @@ async fn get_project_token_usage(
     Ok(Json(usage))
 }
 
+/// Return durable token usage for one job belonging to the authorised project.
+#[axum::debug_handler]
+async fn get_project_job_token_usage(
+    State(state): State<AppState>,
+    Extension(access): Extension<ProjectAccessContext>,
+    Path((_project_id, job_id)): Path<(String, String)>,
+) -> Result<Json<crate::db::JobTokenUsage>> {
+    let usage = crate::db::get_job_token_usage(&state.db, &access.project_id, &job_id).await?;
+    Ok(Json(usage))
+}
+
 /// Return fast, sanitised health for one authorised project.
 #[axum::debug_handler]
 async fn get_project_health(
@@ -1352,6 +1402,40 @@ async fn get_project_health(
                     Some(((processed_items.unwrap_or_default().min(total) * 100) / total) as u32)
                 }
             });
+            let operation =
+                crate::db::ProjectTokenUsageOperation::from_database(&job.operation_kind)?;
+            let totals = crate::db::ProjectTokenUsageTotals {
+                input_tokens: job.input_tokens,
+                output_tokens: job.output_tokens,
+                total_tokens: job.total_tokens,
+                llm_tokens: job.llm_tokens,
+                semantic_tokens: job.semantic_tokens,
+                indexing_tokens: if operation == crate::db::ProjectTokenUsageOperation::Indexing {
+                    job.total_tokens
+                } else {
+                    0
+                },
+                search_tokens: if operation == crate::db::ProjectTokenUsageOperation::Search {
+                    job.total_tokens
+                } else {
+                    0
+                },
+                other_tokens: if operation == crate::db::ProjectTokenUsageOperation::Other {
+                    job.total_tokens
+                } else {
+                    0
+                },
+                requests: job.requests,
+                estimated_requests: job.estimated_requests,
+            };
+            let token_usage = crate::db::JobTokenUsage {
+                job_id: job.id.clone(),
+                project_id: job.project_id,
+                operation,
+                accuracy: totals.accuracy(),
+                totals,
+                updated_at: parse_datetime(&job.usage_updated_at),
+            };
             ProjectIndexingHealth {
                 in_progress: job_counts.running > 0,
                 job_id: Some(job.id),
@@ -1359,6 +1443,7 @@ async fn get_project_health(
                 total_items,
                 progress_percent,
                 last_indexed_at: project.last_indexed_at.as_deref().map(parse_datetime),
+                token_usage: Some(token_usage),
             }
         }
         None => ProjectIndexingHealth {
@@ -1368,6 +1453,7 @@ async fn get_project_health(
             total_items: None,
             progress_percent: None,
             last_indexed_at: project.last_indexed_at.as_deref().map(parse_datetime),
+            token_usage: None,
         },
     };
 

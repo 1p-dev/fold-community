@@ -1089,6 +1089,8 @@ async fn token_usage_endpoints_only_return_the_authorised_project() {
         db::NewProjectTokenUsage {
             project_id: &project_a,
             kind: db::ProjectTokenUsageKind::Llm,
+            operation: db::ProjectTokenUsageOperation::Other,
+            job_id: None,
             input_tokens: 100,
             output_tokens: 25,
             total_tokens: 125,
@@ -1103,6 +1105,8 @@ async fn token_usage_endpoints_only_return_the_authorised_project() {
         db::NewProjectTokenUsage {
             project_id: &project_b,
             kind: db::ProjectTokenUsageKind::Semantic,
+            operation: db::ProjectTokenUsageOperation::Other,
+            job_id: None,
             input_tokens: 900,
             output_tokens: 0,
             total_tokens: 900,
@@ -1132,6 +1136,50 @@ async fn token_usage_endpoints_only_return_the_authorised_project() {
     response.assert_status_ok();
     let body: Value = response.json();
     assert_eq!(body["token_usage"]["totals"]["total_tokens"], 125);
+
+    let job_a = uuid::Uuid::new_v4().to_string();
+    db::create_job(
+        &pool,
+        db::CreateJob::new(job_a.clone(), db::JobType::IndexRepo).with_project(&project_a),
+    )
+    .await
+    .unwrap();
+    db::record_project_token_usage(
+        &pool,
+        db::NewProjectTokenUsage {
+            project_id: &project_a,
+            kind: db::ProjectTokenUsageKind::Llm,
+            operation: db::ProjectTokenUsageOperation::Indexing,
+            job_id: Some(&job_a),
+            input_tokens: 200,
+            output_tokens: 50,
+            total_tokens: 250,
+            estimated: false,
+            recorded_at: chrono::Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let response = server
+        .get(&format!("/projects/{project_a}/jobs/{job_a}/token-usage"))
+        .add_header(AUTHORIZATION, bearer_auth(&token))
+        .await;
+    response.assert_status_ok();
+    let body: Value = response.json();
+    assert_eq!(body["operation"], "indexing");
+    assert_eq!(body["total_tokens"], 250);
+    assert_eq!(body["accuracy"], "measured");
+
+    let response = server
+        .get(&format!("/projects/{project_a}/health"))
+        .add_header(AUTHORIZATION, bearer_auth(&token))
+        .await;
+    response.assert_status_ok();
+    let body: Value = response.json();
+    assert_eq!(body["indexing"]["job_id"], job_a);
+    assert_eq!(body["indexing"]["token_usage"]["total_tokens"], 250);
+    assert!(body.get("token_usage").is_none());
 
     server
         .get(&format!("/projects/{project_b}/token-usage"))

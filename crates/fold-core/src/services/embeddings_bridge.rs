@@ -18,7 +18,7 @@ use crate::config::EmbeddingConfig;
 use crate::db::{
     list_enabled_embedding_providers, seed_embedding_providers_from_env,
     update_embedding_provider_last_used, DbPool, EmbeddingProviderRow, NewProjectTokenUsage,
-    ProjectTokenUsageKind,
+    ProjectTokenUsageKind, ProjectTokenUsageOperation,
 };
 use crate::error::{Error, Result};
 
@@ -230,7 +230,13 @@ impl EmbeddingService {
             .await
             .map_err(|e| Error::Internal(e.to_string()))?;
         Ok(self
-            .record_scoped_usage(project_id, estimated_input, output)
+            .record_scoped_usage(
+                project_id,
+                None,
+                ProjectTokenUsageOperation::Other,
+                estimated_input,
+                output,
+            )
             .await)
     }
 
@@ -251,7 +257,42 @@ impl EmbeddingService {
             .await
             .map_err(|e| Error::Internal(e.to_string()))?;
         Ok(self
-            .record_scoped_usage(project_id, estimate_tokens(text), output)
+            .record_scoped_usage(
+                project_id,
+                None,
+                ProjectTokenUsageOperation::Other,
+                estimate_tokens(text),
+                output,
+            )
+            .await)
+    }
+
+    /// Generate one indexing embedding and add its usage to the durable job total.
+    pub async fn embed_single_for_indexing_job(
+        &self,
+        project_id: &str,
+        job_id: &str,
+        text: &str,
+    ) -> Result<Vec<f32>> {
+        Self::validate_project_id(project_id)?;
+        if job_id.trim().is_empty() {
+            return Err(Error::InvalidInput(
+                "A job ID is required for indexing token accounting".to_string(),
+            ));
+        }
+        let output = self
+            .inner
+            .embed_single_with_usage(text)
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))?;
+        Ok(self
+            .record_scoped_usage(
+                project_id,
+                Some(job_id),
+                ProjectTokenUsageOperation::Indexing,
+                estimate_tokens(text),
+                output,
+            )
             .await)
     }
 
@@ -278,7 +319,13 @@ impl EmbeddingService {
             .await
             .map_err(|e| Error::Internal(e.to_string()))?;
         Ok(self
-            .record_scoped_usage(project_id, estimate_tokens(text), output)
+            .record_scoped_usage(
+                project_id,
+                None,
+                ProjectTokenUsageOperation::Search,
+                estimate_tokens(text),
+                output,
+            )
             .await)
     }
 
@@ -323,6 +370,8 @@ impl EmbeddingService {
     async fn record_scoped_usage<T>(
         &self,
         project_id: &str,
+        job_id: Option<&str>,
+        operation: ProjectTokenUsageOperation,
         estimated_input: i64,
         output: EmbeddingOutput<T>,
     ) -> T {
@@ -342,6 +391,8 @@ impl EmbeddingService {
                     NewProjectTokenUsage {
                         project_id,
                         kind: ProjectTokenUsageKind::Semantic,
+                        operation,
+                        job_id,
                         input_tokens: usage.input_tokens,
                         output_tokens: usage.output_tokens,
                         total_tokens: usage.total_tokens,

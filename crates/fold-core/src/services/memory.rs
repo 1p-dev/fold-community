@@ -192,6 +192,16 @@ impl MemoryService {
         project_id: &str,
         content: &str,
     ) -> Result<ContentAnalysis> {
+        self.analyse_content_with_indexing_job(project_id, None, content)
+            .await
+    }
+
+    async fn analyse_content_with_indexing_job(
+        &self,
+        project_id: &str,
+        job_id: Option<&str>,
+        content: &str,
+    ) -> Result<ContentAnalysis> {
         if !self.llm.is_available().await {
             debug!("LLM not available, returning empty analysis");
             return Ok(ContentAnalysis::default());
@@ -227,11 +237,20 @@ Return JSON:
             &content[..floor_char_boundary(content, content.len().min(4000))]
         );
 
-        match self
-            .llm
-            .complete_for_project(project_id, &prompt, 800)
-            .await
-        {
+        let completion = match job_id {
+            Some(job_id) => {
+                self.llm
+                    .complete_for_indexing_job(project_id, job_id, &prompt, 800)
+                    .await
+            }
+            None => {
+                self.llm
+                    .complete_for_project(project_id, &prompt, 800)
+                    .await
+            }
+        };
+
+        match completion {
             Ok(response) => {
                 // Try to extract JSON from response
                 if let Some(json) = self.extract_json(&response) {
@@ -277,6 +296,16 @@ Return JSON:
     /// Returns a concise, descriptive title (max 60 chars) suitable for
     /// use in slugs and file names.
     pub async fn generate_title(&self, project_id: &str, content: &str) -> Result<String> {
+        self.generate_title_with_indexing_job(project_id, None, content)
+            .await
+    }
+
+    async fn generate_title_with_indexing_job(
+        &self,
+        project_id: &str,
+        job_id: Option<&str>,
+        content: &str,
+    ) -> Result<String> {
         if !self.llm.is_available().await {
             debug!("LLM not available for title generation");
             return Err(Error::Internal("LLM not available".to_string()));
@@ -300,7 +329,16 @@ Return only the title, nothing else."#,
             truncated
         );
 
-        match self.llm.complete_for_project(project_id, &prompt, 80).await {
+        let completion = match job_id {
+            Some(job_id) => {
+                self.llm
+                    .complete_for_indexing_job(project_id, job_id, &prompt, 80)
+                    .await
+            }
+            None => self.llm.complete_for_project(project_id, &prompt, 80).await,
+        };
+
+        match completion {
             Ok(response) => {
                 let title = response.trim().trim_matches('"').trim();
                 // Ensure it's not too long
@@ -723,6 +761,36 @@ Return JSON:
         data: MemoryCreate,
         auto_metadata: bool,
     ) -> Result<Memory> {
+        self.add_with_indexing_job(project_id, project_slug, None, data, auto_metadata)
+            .await
+    }
+
+    /// Add an indexed memory and attribute every provider call to its background job.
+    pub async fn add_for_indexing_job(
+        &self,
+        project_id: &str,
+        project_slug: &str,
+        job_id: &str,
+        data: MemoryCreate,
+        auto_metadata: bool,
+    ) -> Result<Memory> {
+        if job_id.trim().is_empty() {
+            return Err(Error::InvalidInput(
+                "A job ID is required for indexing token accounting".to_string(),
+            ));
+        }
+        self.add_with_indexing_job(project_id, project_slug, Some(job_id), data, auto_metadata)
+            .await
+    }
+
+    async fn add_with_indexing_job(
+        &self,
+        project_id: &str,
+        project_slug: &str,
+        indexing_job_id: Option<&str>,
+        data: MemoryCreate,
+        auto_metadata: bool,
+    ) -> Result<Memory> {
         // Get project to find root path
         let project = crate::db::get_project(&self.db, project_id).await?;
         let project_root = std::path::PathBuf::from(&project.root_path);
@@ -730,7 +798,9 @@ Return JSON:
         // Auto-analyse if metadata not provided
         let (keywords, context, tags) =
             if auto_metadata && (data.keywords.is_empty() || data.tags.is_empty()) {
-                let analysis = self.analyse_content(project_id, &data.content).await?;
+                let analysis = self
+                    .analyse_content_with_indexing_job(project_id, indexing_job_id, &data.content)
+                    .await?;
                 (
                     if data.keywords.is_empty() {
                         analysis.keywords
@@ -784,7 +854,10 @@ Return JSON:
             data.title.clone()
         } else if is_agent_memory && auto_metadata {
             // Generate a title using LLM
-            let generated = self.generate_title(project_id, &data.content).await.ok();
+            let generated = self
+                .generate_title_with_indexing_job(project_id, indexing_job_id, &data.content)
+                .await
+                .ok();
             generated.or_else(|| {
                 // Fallback: use first line or truncated content
                 let first_line = data.content.lines().next().unwrap_or("Untitled");
@@ -884,10 +957,18 @@ Return JSON:
         // Generate embedding (use embedding_content if provided, otherwise content)
         let embed_source = data.embedding_content.as_deref().unwrap_or(&data.content);
         let embed_text = self.build_embedding_text(&memory, embed_source);
-        let embedding = self
-            .embeddings
-            .embed_single_for_project(project_id, &embed_text)
-            .await?;
+        let embedding = match indexing_job_id {
+            Some(job_id) => {
+                self.embeddings
+                    .embed_single_for_indexing_job(project_id, job_id, &embed_text)
+                    .await?
+            }
+            None => {
+                self.embeddings
+                    .embed_single_for_project(project_id, &embed_text)
+                    .await?
+            }
+        };
 
         // Ensure Qdrant collection exists
         self.qdrant
@@ -1491,6 +1572,27 @@ Return JSON:
             .await
     }
 
+    /// Search while attributing the semantic query to an indexing job.
+    pub async fn search_for_indexing_job(
+        &self,
+        project_id: &str,
+        project_slug: &str,
+        job_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<MemorySearchResult>> {
+        self.search_inner(
+            project_id,
+            project_slug,
+            query,
+            limit,
+            None,
+            None,
+            Some(job_id),
+        )
+        .await
+    }
+
     /// Search memories using semantic similarity with optional type filter.
     ///
     /// Applies decay-weighted scoring: blends vector similarity with memory strength
@@ -1504,7 +1606,7 @@ Return JSON:
         limit: usize,
     ) -> Result<Vec<MemorySearchResult>> {
         let filter = memory_type.map(|mt| SearchFilter::new().with_type(mt.as_str()));
-        self.search_inner(project_id, project_slug, query, limit, filter, None)
+        self.search_inner(project_id, project_slug, query, limit, filter, None, None)
             .await
     }
 
@@ -1588,6 +1690,7 @@ Return JSON:
             limit,
             filter,
             decay_override,
+            None,
         )
         .await
     }
@@ -1604,12 +1707,21 @@ Return JSON:
         limit: usize,
         filter: Option<SearchFilter>,
         decay_override: Option<(f64, f64)>,
+        indexing_job_id: Option<&str>,
     ) -> Result<Vec<MemorySearchResult>> {
         // Generate query embedding using search-priority providers
-        let embedding = self
-            .embeddings
-            .embed_single_for_search_for_project(project_id, query)
-            .await?;
+        let embedding = match indexing_job_id {
+            Some(job_id) => {
+                self.embeddings
+                    .embed_single_for_indexing_job(project_id, job_id, query)
+                    .await?
+            }
+            None => {
+                self.embeddings
+                    .embed_single_for_search_for_project(project_id, query)
+                    .await?
+            }
+        };
 
         // Search in Qdrant - fetch more results to allow for re-ranking
         let fetch_limit = (limit * 2).min(100);

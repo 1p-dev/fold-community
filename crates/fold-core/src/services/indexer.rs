@@ -502,6 +502,7 @@ impl IndexerService {
         progress: Option<ProgressCallback>,
         cancel: Option<CancellationFlag>,
         force: bool,
+        job_id: &str,
         checkpoint: Option<IndexJobCheckpoint>,
     ) -> Result<IndexResult> {
         let root_path = project
@@ -588,6 +589,7 @@ impl IndexerService {
                 let project = project.clone();
                 let root = root.clone();
                 let author = author.map(String::from);
+                let job_id = job_id.to_string();
                 let checkpoint = checkpoint.clone();
 
                 async move {
@@ -611,6 +613,7 @@ impl IndexerService {
                             &root,
                             author.as_deref(),
                             force,
+                            &job_id,
                             checkpoint.as_ref(),
                             Some(&cancel),
                         )
@@ -866,11 +869,14 @@ impl IndexerService {
         root: &Path,
         author: Option<&str>,
         force: bool,
+        job_id: &str,
         checkpoint: Option<&IndexJobCheckpoint>,
     ) -> Result<bool> {
         let _file_permit = self.acquire_file_slot().await;
-        self.index_file_inner(file_path, project, root, author, force, checkpoint, None)
-            .await
+        self.index_file_inner(
+            file_path, project, root, author, force, job_id, checkpoint, None,
+        )
+        .await
     }
 
     /// Index a single file after the caller has acquired a global file slot.
@@ -881,6 +887,7 @@ impl IndexerService {
         root: &Path,
         author: Option<&str>,
         force: bool,
+        job_id: &str,
         checkpoint: Option<&IndexJobCheckpoint>,
         cancel: Option<&CancellationFlag>,
     ) -> Result<bool> {
@@ -945,7 +952,7 @@ impl IndexerService {
         // Handle fold/ directory files specially - they are agent memories with frontmatter
         if rel_path.starts_with("fold/") && rel_path.ends_with(".md") {
             let result = self
-                .index_fold_memory(&content, &rel_path, project, root)
+                .index_fold_memory(&content, &rel_path, project, root, job_id)
                 .await;
             if result.is_ok() {
                 Self::record_checkpoint(checkpoint, &rel_path, &content_hash_value).await?;
@@ -976,6 +983,7 @@ impl IndexerService {
                 &rel_path,
                 &content_hash_value,
                 "tiny_file",
+                job_id,
             )
             .await;
             Self::record_checkpoint(checkpoint, &rel_path, &content_hash_value).await?;
@@ -1096,6 +1104,7 @@ impl IndexerService {
                 root,
                 project,
                 author,
+                job_id,
             )
             .await;
 
@@ -1143,6 +1152,7 @@ impl IndexerService {
         rel_path: &str,
         content_hash_value: &str,
         reason: &str,
+        job_id: &str,
     ) {
         // In-memory cache (survives within this server session)
         {
@@ -1175,7 +1185,7 @@ impl IndexerService {
         };
         if let Err(e) = self
             .memory_service
-            .add(&project.id, &project.slug, skip_create, true)
+            .add_for_indexing_job(&project.id, &project.slug, job_id, skip_create, true)
             .await
         {
             warn!(file = %rel_path, error = %e, "Failed to persist skip marker");
@@ -1201,6 +1211,7 @@ impl IndexerService {
         root: &Path,
         project: &Project,
         author: Option<&str>,
+        job_id: &str,
     ) -> Result<bool> {
         let file_rss_start = process_memory_mb().unwrap_or(0.0);
         let file_start = std::time::Instant::now();
@@ -1246,6 +1257,7 @@ impl IndexerService {
                 rel_path,
                 content_hash_value,
                 "no_chunks",
+                job_id,
             )
             .await;
             return Ok(false);
@@ -1313,6 +1325,7 @@ impl IndexerService {
                 self.llm
                     .try_summarize_file_single_batch(
                         &project.id,
+                        job_id,
                         contents,
                         rel_path,
                         language,
@@ -1330,7 +1343,14 @@ impl IndexerService {
                 None => {
                     let _summary_permit = self.acquire_summary_slot().await;
                     self.llm
-                        .summarize_chunks_batch(&project.id, contents, 0, total_chunks, rel_path)
+                        .summarize_chunks_batch(
+                            &project.id,
+                            job_id,
+                            contents,
+                            0,
+                            total_chunks,
+                            rel_path,
+                        )
                         .await
                         .map_err(|e| {
                             Error::Llm(format!(
@@ -1354,6 +1374,7 @@ impl IndexerService {
                             self.llm
                                 .summarize_chunks_batch(
                                     &project.id,
+                                    job_id,
                                     &contents,
                                     first_index,
                                     total_chunks,
@@ -1414,6 +1435,7 @@ impl IndexerService {
                 self.llm
                     .summarize_large_file(
                         &project.id,
+                        job_id,
                         rel_path,
                         language,
                         &chunk_summaries,
@@ -1492,7 +1514,7 @@ impl IndexerService {
 
             let memory = self
                 .memory_service
-                .add(&project.id, &project.slug, create, false)
+                .add_for_indexing_job(&project.id, &project.slug, job_id, create, false)
                 .await?;
 
             info!(
@@ -1505,7 +1527,13 @@ impl IndexerService {
             // Auto-link
             if let Some(ref linker) = self.linker {
                 match linker
-                    .auto_link(&project.id, &project.slug, &memory.id, 0.70)
+                    .auto_link_for_indexing_job(
+                        &project.id,
+                        &project.slug,
+                        &memory.id,
+                        0.70,
+                        job_id,
+                    )
                     .await
                 {
                     Ok(result) => {
@@ -1606,7 +1634,7 @@ impl IndexerService {
 
             match self
                 .memory_service
-                .add(&project.id, &project.slug, chunk_create, false)
+                .add_for_indexing_job(&project.id, &project.slug, job_id, chunk_create, false)
                 .await
             {
                 Ok(chunk_mem) => {
@@ -1669,6 +1697,7 @@ impl IndexerService {
         rel_path: &str,
         project: &Project,
         _root: &Path,
+        job_id: &str,
     ) -> Result<bool> {
         // Parse the frontmatter to extract memory metadata
         let (storage_memory, body) = match self.fold_storage.parse_memory_file(content) {
@@ -1736,7 +1765,7 @@ impl IndexerService {
         // auto_metadata=true will analyse content for keywords/context
         let memory = self
             .memory_service
-            .add(&project.id, &project.slug, create, true)
+            .add_for_indexing_job(&project.id, &project.slug, job_id, create, true)
             .await?;
 
         info!(

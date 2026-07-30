@@ -74,6 +74,37 @@ impl LinkerService {
         memory_id: &str,
         min_confidence: f64,
     ) -> Result<LinkingResult> {
+        self.auto_link_with_indexing_job(project_id, project_slug, memory_id, min_confidence, None)
+            .await
+    }
+
+    /// Auto-link a memory and attribute provider calls to an indexing job.
+    pub async fn auto_link_for_indexing_job(
+        &self,
+        project_id: &str,
+        project_slug: &str,
+        memory_id: &str,
+        min_confidence: f64,
+        job_id: &str,
+    ) -> Result<LinkingResult> {
+        self.auto_link_with_indexing_job(
+            project_id,
+            project_slug,
+            memory_id,
+            min_confidence,
+            Some(job_id),
+        )
+        .await
+    }
+
+    async fn auto_link_with_indexing_job(
+        &self,
+        project_id: &str,
+        project_slug: &str,
+        memory_id: &str,
+        min_confidence: f64,
+        indexing_job_id: Option<&str>,
+    ) -> Result<LinkingResult> {
         let memory = self
             .memory
             .get(project_id, memory_id)
@@ -84,7 +115,7 @@ impl LinkerService {
 
         // 1. Find semantically similar memories
         let semantic_suggestions = self
-            .find_semantic_links(&memory, project_id, project_slug)
+            .find_semantic_links(&memory, project_id, project_slug, indexing_job_id)
             .await?;
         all_suggestions.extend(semantic_suggestions);
 
@@ -97,7 +128,7 @@ impl LinkerService {
         // 3. Find LLM-suggested links (if LLM available)
         if self.llm.is_available().await {
             let llm_suggestions = self
-                .find_llm_links(&memory, project_id, project_slug)
+                .find_llm_links(&memory, project_id, project_slug, indexing_job_id)
                 .await?;
             all_suggestions.extend(llm_suggestions);
         }
@@ -221,6 +252,7 @@ impl LinkerService {
         memory: &Memory,
         project_id: &str,
         project_slug: &str,
+        indexing_job_id: Option<&str>,
     ) -> Result<Vec<LinkSuggestion>> {
         let search_text = memory.to_search_text();
         debug!(
@@ -231,10 +263,18 @@ impl LinkerService {
         );
 
         // Search for semantically similar memories
-        let search_results = self
-            .memory
-            .search(project_id, project_slug, &search_text, 10)
-            .await?;
+        let search_results = match indexing_job_id {
+            Some(job_id) => {
+                self.memory
+                    .search_for_indexing_job(project_id, project_slug, job_id, &search_text, 10)
+                    .await?
+            }
+            None => {
+                self.memory
+                    .search(project_id, project_slug, &search_text, 10)
+                    .await?
+            }
+        };
 
         debug!(
             memory_id = %memory.id,
@@ -394,12 +434,27 @@ impl LinkerService {
         memory: &Memory,
         project_id: &str,
         project_slug: &str,
+        indexing_job_id: Option<&str>,
     ) -> Result<Vec<LinkSuggestion>> {
         // Get candidate memories
-        let candidates = self
-            .memory
-            .search(project_id, project_slug, &memory.to_search_text(), 10)
-            .await?;
+        let candidates = match indexing_job_id {
+            Some(job_id) => {
+                self.memory
+                    .search_for_indexing_job(
+                        project_id,
+                        project_slug,
+                        job_id,
+                        &memory.to_search_text(),
+                        10,
+                    )
+                    .await?
+            }
+            None => {
+                self.memory
+                    .search(project_id, project_slug, &memory.to_search_text(), 10)
+                    .await?
+            }
+        };
 
         let candidate_memories: Vec<Memory> = candidates
             .into_iter()
@@ -412,7 +467,14 @@ impl LinkerService {
         }
 
         // Ask LLM for link suggestions
-        let llm_suggestions = self.llm.suggest_links(memory, &candidate_memories).await?;
+        let llm_suggestions = match indexing_job_id {
+            Some(job_id) => {
+                self.llm
+                    .suggest_links_for_indexing_job(memory, &candidate_memories, job_id)
+                    .await?
+            }
+            None => self.llm.suggest_links(memory, &candidate_memories).await?,
+        };
 
         let mut suggestions = Vec::new();
 

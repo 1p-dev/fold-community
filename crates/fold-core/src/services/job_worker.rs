@@ -1014,6 +1014,7 @@ impl JobWorker {
                     &local_path,
                     Some("system"),
                     false,
+                    job_id,
                     None,
                 )
                 .await
@@ -1394,6 +1395,7 @@ impl JobWorker {
                 Some(progress),
                 Some(cancel_flag.clone()),
                 force,
+                job_id,
                 force.then(|| IndexJobCheckpoint::new(self.inner.db.clone(), job_id)),
             )
             .await;
@@ -1712,6 +1714,7 @@ impl JobWorker {
                         std::slice::from_ref(commit),
                         force,
                         clone_root.as_deref(),
+                        job_id,
                     )
                     .await?;
                 totals.total += result.total;

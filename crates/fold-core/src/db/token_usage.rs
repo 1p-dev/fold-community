@@ -36,11 +36,43 @@ impl ProjectTokenUsageKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectTokenUsageOperation {
+    Indexing,
+    Search,
+    Other,
+}
+
+impl ProjectTokenUsageOperation {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Indexing => "indexing",
+            Self::Search => "search",
+            Self::Other => "other",
+        }
+    }
+
+    pub(crate) fn from_database(value: &str) -> Result<Self> {
+        match value {
+            "indexing" => Ok(Self::Indexing),
+            "search" => Ok(Self::Search),
+            "other" => Ok(Self::Other),
+            _ => Err(Error::Internal(format!(
+                "Invalid token usage operation in database: {value}"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NewProjectTokenUsage<'a> {
     /// Canonical `projects.id`; callers must resolve slugs before recording.
     pub project_id: &'a str,
     pub kind: ProjectTokenUsageKind,
+    pub operation: ProjectTokenUsageOperation,
+    /// Background job receiving a durable aggregate. Required for indexing usage.
+    pub job_id: Option<&'a str>,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub total_tokens: i64,
@@ -56,8 +88,42 @@ pub struct ProjectTokenUsageTotals {
     pub total_tokens: i64,
     pub llm_tokens: i64,
     pub semantic_tokens: i64,
+    pub indexing_tokens: i64,
+    pub search_tokens: i64,
+    pub other_tokens: i64,
     pub requests: i64,
     pub estimated_requests: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenUsageAccuracy {
+    Measured,
+    Estimated,
+    Mixed,
+}
+
+impl ProjectTokenUsageTotals {
+    pub fn accuracy(&self) -> TokenUsageAccuracy {
+        if self.requests == 0 || self.estimated_requests == 0 {
+            TokenUsageAccuracy::Measured
+        } else if self.estimated_requests >= self.requests {
+            TokenUsageAccuracy::Estimated
+        } else {
+            TokenUsageAccuracy::Mixed
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobTokenUsage {
+    pub job_id: String,
+    pub project_id: String,
+    pub operation: ProjectTokenUsageOperation,
+    #[serde(flatten)]
+    pub totals: ProjectTokenUsageTotals,
+    pub accuracy: TokenUsageAccuracy,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,8 +149,26 @@ struct ProjectTokenUsageDayRow {
     total_tokens: i64,
     llm_tokens: i64,
     semantic_tokens: i64,
+    indexing_tokens: i64,
+    search_tokens: i64,
+    other_tokens: i64,
     requests: i64,
     estimated_requests: i64,
+}
+
+#[derive(Debug, FromRow)]
+struct JobTokenUsageRow {
+    job_id: String,
+    project_id: String,
+    operation_kind: String,
+    input_tokens: i64,
+    output_tokens: i64,
+    total_tokens: i64,
+    llm_tokens: i64,
+    semantic_tokens: i64,
+    requests: i64,
+    estimated_requests: i64,
+    updated_at: String,
 }
 
 /// Persist one successful provider call against one canonical project ID.
@@ -107,24 +191,89 @@ pub async fn record_project_token_usage(
             "Total tokens must equal input tokens plus output tokens".to_string(),
         ));
     }
+    if usage.operation == ProjectTokenUsageOperation::Indexing && usage.job_id.is_none() {
+        return Err(Error::InvalidInput(
+            "Indexing token usage requires a job ID".to_string(),
+        ));
+    }
+    if usage.job_id.is_some_and(|job_id| job_id.trim().is_empty()) {
+        return Err(Error::InvalidInput(
+            "Token usage job ID cannot be empty".to_string(),
+        ));
+    }
+
+    let mut transaction = pool.begin().await?;
+
+    if let Some(job_id) = usage.job_id {
+        let result = sqlx::query(
+            r#"
+            INSERT INTO job_token_usage_totals (
+                job_id, project_id, operation_kind, input_tokens, output_tokens,
+                total_tokens, llm_tokens, semantic_tokens, requests,
+                estimated_requests, updated_at
+            )
+            SELECT
+                id, project_id, ?, ?, ?, ?,
+                CASE WHEN ? = 'llm' THEN ? ELSE 0 END,
+                CASE WHEN ? = 'semantic' THEN ? ELSE 0 END,
+                1, ?, datetime('now')
+            FROM jobs
+            WHERE id = ? AND project_id = ?
+            ON CONFLICT(job_id) DO UPDATE SET
+                input_tokens = input_tokens + excluded.input_tokens,
+                output_tokens = output_tokens + excluded.output_tokens,
+                total_tokens = total_tokens + excluded.total_tokens,
+                llm_tokens = llm_tokens + excluded.llm_tokens,
+                semantic_tokens = semantic_tokens + excluded.semantic_tokens,
+                requests = requests + 1,
+                estimated_requests = estimated_requests + excluded.estimated_requests,
+                updated_at = datetime('now')
+            WHERE project_id = excluded.project_id
+              AND operation_kind = excluded.operation_kind
+            "#,
+        )
+        .bind(usage.operation.as_str())
+        .bind(usage.input_tokens)
+        .bind(usage.output_tokens)
+        .bind(usage.total_tokens)
+        .bind(usage.kind.as_str())
+        .bind(usage.total_tokens)
+        .bind(usage.kind.as_str())
+        .bind(usage.total_tokens)
+        .bind(usage.estimated)
+        .bind(job_id)
+        .bind(usage.project_id)
+        .execute(&mut *transaction)
+        .await?;
+
+        if result.rows_affected() != 1 {
+            return Err(Error::InvalidInput(
+                "Token usage job does not belong to the project or has conflicting usage"
+                    .to_string(),
+            ));
+        }
+    }
 
     sqlx::query(
         r#"
         INSERT INTO project_token_usage_events (
-            project_id, usage_kind, input_tokens, output_tokens,
-            total_tokens, estimated, recorded_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            project_id, usage_kind, operation_kind, job_id, input_tokens,
+            output_tokens, total_tokens, estimated, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(usage.project_id)
     .bind(usage.kind.as_str())
+    .bind(usage.operation.as_str())
+    .bind(usage.job_id)
     .bind(usage.input_tokens)
     .bind(usage.output_tokens)
     .bind(usage.total_tokens)
     .bind(usage.estimated)
     .bind(usage.recorded_at.timestamp_millis())
-    .execute(pool)
+    .execute(&mut *transaction)
     .await?;
+    transaction.commit().await?;
 
     maybe_purge_expired_project_token_usage(pool, Utc::now()).await;
     Ok(())
@@ -164,6 +313,12 @@ pub async fn get_project_token_usage_daily(
                 AS llm_tokens,
             COALESCE(SUM(CASE WHEN usage_kind = 'semantic' THEN total_tokens ELSE 0 END), 0)
                 AS semantic_tokens,
+            COALESCE(SUM(CASE WHEN operation_kind = 'indexing' THEN total_tokens ELSE 0 END), 0)
+                AS indexing_tokens,
+            COALESCE(SUM(CASE WHEN operation_kind = 'search' THEN total_tokens ELSE 0 END), 0)
+                AS search_tokens,
+            COALESCE(SUM(CASE WHEN operation_kind = 'other' THEN total_tokens ELSE 0 END), 0)
+                AS other_tokens,
             COUNT(*) AS requests,
             COALESCE(SUM(estimated), 0) AS estimated_requests
         FROM project_token_usage_events
@@ -192,6 +347,9 @@ pub async fn get_project_token_usage_daily(
             total_tokens: row.total_tokens,
             llm_tokens: row.llm_tokens,
             semantic_tokens: row.semantic_tokens,
+            indexing_tokens: row.indexing_tokens,
+            search_tokens: row.search_tokens,
+            other_tokens: row.other_tokens,
             requests: row.requests,
             estimated_requests: row.estimated_requests,
         };
@@ -207,6 +365,87 @@ pub async fn get_project_token_usage_daily(
         until,
         totals,
         daily,
+    })
+}
+
+/// Return the durable provider usage accumulated by one project job.
+pub async fn get_job_token_usage(
+    pool: &DbPool,
+    project_id: &str,
+    job_id: &str,
+) -> Result<JobTokenUsage> {
+    if project_id.trim().is_empty() || job_id.trim().is_empty() {
+        return Err(Error::InvalidInput(
+            "Canonical project and job IDs are required for token accounting".to_string(),
+        ));
+    }
+
+    let row = sqlx::query_as::<_, JobTokenUsageRow>(
+        r#"
+        SELECT
+            jobs.id AS job_id,
+            jobs.project_id AS project_id,
+            COALESCE(
+                usage.operation_kind,
+                CASE
+                    WHEN jobs.type IN (
+                        'index_repo', 'reindex_repo', 'index_history', 'sync_commits'
+                    ) THEN 'indexing'
+                    ELSE 'other'
+                END
+            ) AS operation_kind,
+            COALESCE(usage.input_tokens, 0) AS input_tokens,
+            COALESCE(usage.output_tokens, 0) AS output_tokens,
+            COALESCE(usage.total_tokens, 0) AS total_tokens,
+            COALESCE(usage.llm_tokens, 0) AS llm_tokens,
+            COALESCE(usage.semantic_tokens, 0) AS semantic_tokens,
+            COALESCE(usage.requests, 0) AS requests,
+            COALESCE(usage.estimated_requests, 0) AS estimated_requests,
+            COALESCE(usage.updated_at, jobs.created_at) AS updated_at
+        FROM jobs
+        LEFT JOIN job_token_usage_totals AS usage ON usage.job_id = jobs.id
+        WHERE jobs.id = ? AND jobs.project_id = ?
+        "#,
+    )
+    .bind(job_id)
+    .bind(project_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound("Job not found for this project".to_string()))?;
+
+    let operation = ProjectTokenUsageOperation::from_database(&row.operation_kind)?;
+    let totals = ProjectTokenUsageTotals {
+        input_tokens: row.input_tokens,
+        output_tokens: row.output_tokens,
+        total_tokens: row.total_tokens,
+        llm_tokens: row.llm_tokens,
+        semantic_tokens: row.semantic_tokens,
+        indexing_tokens: if operation == ProjectTokenUsageOperation::Indexing {
+            row.total_tokens
+        } else {
+            0
+        },
+        search_tokens: if operation == ProjectTokenUsageOperation::Search {
+            row.total_tokens
+        } else {
+            0
+        },
+        other_tokens: if operation == ProjectTokenUsageOperation::Other {
+            row.total_tokens
+        } else {
+            0
+        },
+        requests: row.requests,
+        estimated_requests: row.estimated_requests,
+    };
+
+    Ok(JobTokenUsage {
+        job_id: row.job_id,
+        project_id: row.project_id,
+        operation,
+        accuracy: totals.accuracy(),
+        totals,
+        updated_at: crate::util::parse_datetime(&row.updated_at),
     })
 }
 
@@ -290,6 +529,9 @@ fn add_usage_totals(target: &mut ProjectTokenUsageTotals, value: &ProjectTokenUs
     target.total_tokens = target.total_tokens.saturating_add(value.total_tokens);
     target.llm_tokens = target.llm_tokens.saturating_add(value.llm_tokens);
     target.semantic_tokens = target.semantic_tokens.saturating_add(value.semantic_tokens);
+    target.indexing_tokens = target.indexing_tokens.saturating_add(value.indexing_tokens);
+    target.search_tokens = target.search_tokens.saturating_add(value.search_tokens);
+    target.other_tokens = target.other_tokens.saturating_add(value.other_tokens);
     target.requests = target.requests.saturating_add(value.requests);
     target.estimated_requests = target
         .estimated_requests
@@ -341,6 +583,8 @@ mod tests {
             NewProjectTokenUsage {
                 project_id,
                 kind,
+                operation: ProjectTokenUsageOperation::Other,
+                job_id: None,
                 input_tokens: input,
                 output_tokens: output,
                 total_tokens: input + output,
@@ -419,8 +663,82 @@ mod tests {
         assert_eq!(usage.totals.total_tokens, 161);
         assert_eq!(usage.totals.llm_tokens, 121);
         assert_eq!(usage.totals.semantic_tokens, 40);
+        assert_eq!(usage.totals.indexing_tokens, 0);
+        assert_eq!(usage.totals.search_tokens, 0);
+        assert_eq!(usage.totals.other_tokens, 161);
         assert_eq!(usage.totals.requests, 3);
         assert_eq!(usage.totals.estimated_requests, 1);
+    }
+
+    #[tokio::test]
+    async fn indexing_usage_updates_retained_events_and_durable_job_totals() {
+        let pool = setup().await;
+        sqlx::query(
+            "INSERT INTO jobs (id, type, status, project_id) VALUES ('job-a', 'reindex_repo', 'running', 'project-a')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for (kind, input, output, estimated) in [
+            (ProjectTokenUsageKind::Llm, 100, 20, false),
+            (ProjectTokenUsageKind::Semantic, 40, 0, true),
+        ] {
+            record_project_token_usage(
+                &pool,
+                NewProjectTokenUsage {
+                    project_id: "project-a",
+                    kind,
+                    operation: ProjectTokenUsageOperation::Indexing,
+                    job_id: Some("job-a"),
+                    input_tokens: input,
+                    output_tokens: output,
+                    total_tokens: input + output,
+                    estimated,
+                    recorded_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        let usage = get_job_token_usage(&pool, "project-a", "job-a")
+            .await
+            .unwrap();
+        assert_eq!(usage.operation, ProjectTokenUsageOperation::Indexing);
+        assert_eq!(usage.totals.input_tokens, 140);
+        assert_eq!(usage.totals.output_tokens, 20);
+        assert_eq!(usage.totals.total_tokens, 160);
+        assert_eq!(usage.totals.llm_tokens, 120);
+        assert_eq!(usage.totals.semantic_tokens, 40);
+        assert_eq!(usage.totals.indexing_tokens, 160);
+        assert_eq!(usage.totals.requests, 2);
+        assert_eq!(usage.totals.estimated_requests, 1);
+        assert_eq!(usage.accuracy, TokenUsageAccuracy::Mixed);
+
+        purge_expired_project_token_usage(&pool, Utc::now() + Duration::days(8))
+            .await
+            .unwrap();
+        let durable = get_job_token_usage(&pool, "project-a", "job-a")
+            .await
+            .unwrap();
+        assert_eq!(durable.totals.total_tokens, 160);
+    }
+
+    #[tokio::test]
+    async fn job_usage_is_project_scoped() {
+        let pool = setup().await;
+        sqlx::query(
+            "INSERT INTO jobs (id, type, status, project_id) VALUES ('job-a', 'index_repo', 'running', 'project-a')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let error = get_job_token_usage(&pool, "project-b", "job-a")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::NotFound(_)));
     }
 
     #[tokio::test]

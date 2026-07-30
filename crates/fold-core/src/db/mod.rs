@@ -181,6 +181,25 @@ async fn run_migrations(pool: &DbPool) {
             }
         }
     }
+
+    let index_job_token_usage_migration =
+        include_str!("../../../../migrations/006_index_job_token_usage.sql");
+    for statement in index_job_token_usage_migration.split(';') {
+        let statement = statement.trim();
+        if statement.is_empty() {
+            continue;
+        }
+        if let Err(error) = sqlx::query(statement).execute(pool).await {
+            let message = error.to_string();
+            if !message.contains("duplicate column") {
+                tracing::debug!(
+                    sql = statement,
+                    %error,
+                    "Index job token usage migration skipped"
+                );
+            }
+        }
+    }
 }
 
 /// Alias for initialize_schema for backward compatibility.
@@ -230,6 +249,10 @@ mod tests {
             table_names.contains(&"job_item_checkpoints"),
             "job_item_checkpoints table missing"
         );
+        assert!(
+            table_names.contains(&"job_token_usage_totals"),
+            "job_token_usage_totals table missing"
+        );
         assert!(table_names.contains(&"users"), "users table missing");
         assert!(table_names.contains(&"sessions"), "sessions table missing");
         assert!(
@@ -256,5 +279,66 @@ mod tests {
                 .any(|column| column.1 == "blocked_reason"),
             "jobs.blocked_reason column missing"
         );
+
+        let usage_columns: Vec<(i64, String, String, i64, Option<String>, i64)> =
+            sqlx::query_as("PRAGMA table_info(project_token_usage_events)")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        for required in ["operation_kind", "job_id"] {
+            assert!(
+                usage_columns.iter().any(|column| column.1 == required),
+                "project_token_usage_events.{required} column missing"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_token_usage_table_receives_job_attribution_migration() {
+        let pool = init_pool(":memory:").await.unwrap();
+        for statement in [
+            "CREATE TABLE projects (id TEXT PRIMARY KEY)",
+            "CREATE TABLE jobs (
+                id TEXT PRIMARY KEY,
+                project_id TEXT,
+                status TEXT,
+                completed_at TEXT
+            )",
+            "CREATE TABLE project_token_usage_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL,
+                usage_kind TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                total_tokens INTEGER NOT NULL,
+                estimated INTEGER NOT NULL DEFAULT 0,
+                recorded_at INTEGER NOT NULL
+            )",
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+
+        run_migrations(&pool).await;
+
+        let usage_columns: Vec<(i64, String, String, i64, Option<String>, i64)> =
+            sqlx::query_as("PRAGMA table_info(project_token_usage_events)")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        for required in ["operation_kind", "job_id"] {
+            assert!(
+                usage_columns.iter().any(|column| column.1 == required),
+                "legacy token usage table did not receive {required}"
+            );
+        }
+
+        let aggregate_exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name = 'job_token_usage_totals'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(aggregate_exists, 1);
     }
 }
