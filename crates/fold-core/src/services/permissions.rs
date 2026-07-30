@@ -175,14 +175,15 @@ impl PermissionService {
         &self,
         user_id: &str,
         project_id: &str,
-        token_project_ids: &[String],
+        token_project_ids: Option<&[String]>,
     ) -> Result<ProjectAccess> {
-        // If token has project_ids, check if this project is in scope
-        if !token_project_ids.is_empty() && !token_project_ids.contains(&project_id.to_string()) {
+        // `None` is unrestricted. A present empty list is deliberately
+        // deny-all so malformed stored scope data cannot broaden access.
+        if token_project_ids.is_some_and(|ids| !ids.iter().any(|id| id == project_id)) {
             debug!(
                 user_id = %user_id,
                 project_id = %project_id,
-                token_project_count = token_project_ids.len(),
+                token_project_count = token_project_ids.map_or(0, <[String]>::len),
                 "Token project_ids restriction blocks access"
             );
             return Ok(ProjectAccess::NoAccess);
@@ -319,8 +320,14 @@ mod tests {
         let (_pool, svc) = setup().await;
         let access = svc.check_project_access(USER, PROJECT_A).await.unwrap();
         assert_eq!(access, ProjectAccess::NoAccess);
-        assert!(!svc.can_read_project(USER, PROJECT_A, "member").await.unwrap());
-        assert!(!svc.can_write_project(USER, PROJECT_A, "member").await.unwrap());
+        assert!(!svc
+            .can_read_project(USER, PROJECT_A, "member")
+            .await
+            .unwrap());
+        assert!(!svc
+            .can_write_project(USER, PROJECT_A, "member")
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
@@ -333,8 +340,14 @@ mod tests {
             svc.check_project_access(USER, PROJECT_A).await.unwrap(),
             ProjectAccess::Member
         );
-        assert!(svc.can_read_project(USER, PROJECT_A, "member").await.unwrap());
-        assert!(svc.can_write_project(USER, PROJECT_A, "member").await.unwrap());
+        assert!(svc
+            .can_read_project(USER, PROJECT_A, "member")
+            .await
+            .unwrap());
+        assert!(svc
+            .can_write_project(USER, PROJECT_A, "member")
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
@@ -347,8 +360,14 @@ mod tests {
             svc.check_project_access(USER, PROJECT_A).await.unwrap(),
             ProjectAccess::Viewer
         );
-        assert!(svc.can_read_project(USER, PROJECT_A, "member").await.unwrap());
-        assert!(!svc.can_write_project(USER, PROJECT_A, "member").await.unwrap());
+        assert!(svc
+            .can_read_project(USER, PROJECT_A, "member")
+            .await
+            .unwrap());
+        assert!(!svc
+            .can_write_project(USER, PROJECT_A, "member")
+            .await
+            .unwrap());
     }
 
     // Regression: access granted through a group must behave exactly like
@@ -362,8 +381,14 @@ mod tests {
             svc.check_project_access(USER, PROJECT_A).await.unwrap(),
             ProjectAccess::Member
         );
-        assert!(svc.can_read_project(USER, PROJECT_A, "member").await.unwrap());
-        assert!(svc.can_write_project(USER, PROJECT_A, "member").await.unwrap());
+        assert!(svc
+            .can_read_project(USER, PROJECT_A, "member")
+            .await
+            .unwrap());
+        assert!(svc
+            .can_write_project(USER, PROJECT_A, "member")
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
@@ -374,8 +399,14 @@ mod tests {
             svc.check_project_access(USER, PROJECT_A).await.unwrap(),
             ProjectAccess::Viewer
         );
-        assert!(svc.can_read_project(USER, PROJECT_A, "member").await.unwrap());
-        assert!(!svc.can_write_project(USER, PROJECT_A, "member").await.unwrap());
+        assert!(svc
+            .can_read_project(USER, PROJECT_A, "member")
+            .await
+            .unwrap());
+        assert!(!svc
+            .can_write_project(USER, PROJECT_A, "member")
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
@@ -423,8 +454,14 @@ mod tests {
     #[tokio::test]
     async fn admin_role_bypasses_membership() {
         let (_pool, svc) = setup().await;
-        assert!(svc.can_read_project(USER, PROJECT_A, "admin").await.unwrap());
-        assert!(svc.can_write_project(USER, PROJECT_A, "admin").await.unwrap());
+        assert!(svc
+            .can_read_project(USER, PROJECT_A, "admin")
+            .await
+            .unwrap());
+        assert!(svc
+            .can_write_project(USER, PROJECT_A, "admin")
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
@@ -448,16 +485,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn token_scope_empty_does_not_restrict() {
+    async fn unscoped_token_does_not_restrict() {
         let (pool, svc) = setup().await;
         add_project_member(&pool, PROJECT_A, USER, "member", None)
             .await
             .unwrap();
         let access = svc
-            .check_project_access_with_token(USER, PROJECT_A, &[])
+            .check_project_access_with_token(USER, PROJECT_A, None)
             .await
             .unwrap();
         assert_eq!(access, ProjectAccess::Member);
+    }
+
+    #[tokio::test]
+    async fn empty_present_token_scope_denies_all() {
+        let (pool, svc) = setup().await;
+        add_project_member(&pool, PROJECT_A, USER, "member", None)
+            .await
+            .unwrap();
+        let access = svc
+            .check_project_access_with_token(USER, PROJECT_A, Some(&[]))
+            .await
+            .unwrap();
+        assert_eq!(access, ProjectAccess::NoAccess);
     }
 
     #[tokio::test]
@@ -467,7 +517,7 @@ mod tests {
             .await
             .unwrap();
         let access = svc
-            .check_project_access_with_token(USER, PROJECT_A, &[PROJECT_B.to_string()])
+            .check_project_access_with_token(USER, PROJECT_A, Some(&[PROJECT_B.to_string()]))
             .await
             .unwrap();
         assert_eq!(access, ProjectAccess::NoAccess);
@@ -478,7 +528,7 @@ mod tests {
         let (_pool, svc) = setup().await;
         // Project is in token scope but the user has no membership.
         let access = svc
-            .check_project_access_with_token(USER, PROJECT_A, &[PROJECT_A.to_string()])
+            .check_project_access_with_token(USER, PROJECT_A, Some(&[PROJECT_A.to_string()]))
             .await
             .unwrap();
         assert_eq!(access, ProjectAccess::NoAccess);

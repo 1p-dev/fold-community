@@ -20,7 +20,7 @@
 
 use axum::{
     body::Body,
-    extract::{Path, Request, State},
+    extract::{Request, State},
     http::header::AUTHORIZATION,
     middleware::Next,
     response::Response,
@@ -70,8 +70,28 @@ pub struct AuthContext {
     pub user_id: String,
     /// Whether the user has admin role
     pub is_admin: bool,
+    /// Project IDs this token is restricted to. `None` is unrestricted.
+    /// `Some([])` is retained as a deny-all scope for malformed stored data.
+    pub project_ids: Option<Vec<String>>,
     /// The raw API token used for this request (for generating connect URLs etc.)
     pub raw_token: String,
+}
+
+impl AuthContext {
+    /// Whether this token has an explicit project restriction.
+    pub fn is_project_scoped(&self) -> bool {
+        self.project_ids.is_some()
+    }
+
+    /// Whether this token permits access to the canonical project ID.
+    ///
+    /// This is only the token half of the authorisation decision. Callers must
+    /// also enforce the owning user's current project permissions.
+    pub fn allows_project(&self, project_id: &str) -> bool {
+        self.project_ids
+            .as_ref()
+            .is_none_or(|ids| ids.iter().any(|id| id == project_id))
+    }
 }
 
 /// Database row for API tokens.
@@ -154,52 +174,6 @@ pub async fn require_token(
     Ok(next.run(req).await)
 }
 
-/// Middleware that requires token access to a specific project.
-///
-/// Must be used AFTER `require_token` middleware. Checks that the authenticated
-/// token has access to the project specified in the path parameter.
-///
-/// # Path Parameters
-///
-/// Expects a `project` or `project_id` parameter in the path.
-///
-/// # Errors
-///
-/// Returns 403 Forbidden if the token doesn't have access to the project.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// use axum::{Router, middleware};
-/// use fold::middleware::{require_token, require_project_access};
-///
-/// let app = Router::new()
-///     .route("/api/projects/:project/memories", post(create_memory))
-///     .layer(middleware::from_fn(require_project_access))
-///     .layer(middleware::from_fn_with_state(state.clone(), require_token));
-/// ```
-pub async fn require_project_access(
-    Path(params): Path<std::collections::HashMap<String, String>>,
-    req: Request<Body>,
-    next: Next,
-) -> Result<Response, Error> {
-    // Get the project from path params
-    let _project_id = params
-        .get("project")
-        .or_else(|| params.get("project_id"))
-        .ok_or_else(|| Error::Internal("Missing project path parameter".into()))?;
-
-    // Get AuthContext from extensions (set by require_token)
-    let _auth_context = req
-        .extensions()
-        .get::<AuthContext>()
-        .ok_or(Error::Unauthenticated)?;
-
-    // Project access control is handled by the project-level middleware
-    // which checks user/groups/projects membership
-    Ok(next.run(req).await)
-}
-
 /// Validate a token string and return the auth context.
 ///
 /// Public so other modules (e.g. the connect endpoint) can validate tokens
@@ -267,6 +241,7 @@ pub async fn validate_token(state: &AppState, token: &str) -> Result<AuthContext
         token_id: token_row.id,
         user_id: token_row.user_id,
         is_admin: user.is_admin(),
+        project_ids: parse_project_ids(token_row.project_ids.as_deref()),
         raw_token: token.to_string(),
     })
 }
@@ -291,111 +266,39 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     result == 0
 }
 
-/// Parse project IDs from stored format (JSON array or comma-separated).
-fn parse_project_ids(s: &str) -> Vec<String> {
-    let trimmed = s.trim();
-
-    // Try JSON array first
-    if trimmed.starts_with('[') {
-        if let Ok(ids) = serde_json::from_str::<Vec<String>>(trimmed) {
-            return ids;
-        }
-    }
-
-    // Fall back to comma-separated
-    trimmed
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-/// Project access context with role information.
-/// Injected into request extensions after project access check.
-#[derive(Clone, Debug)]
-pub struct ProjectAccess {
-    /// Project ID
-    pub project_id: String,
-    /// User's role on this project: "member" (read/write) or "viewer" (read-only)
-    pub role: String,
-    /// Whether user can write (create/update/delete)
-    pub can_write: bool,
-}
-
-/// Middleware that checks if user can access a project and loads their role.
+/// Parse project IDs from the stored JSON or legacy comma-separated format.
 ///
-/// Must be used AFTER `require_token` middleware. Checks that the authenticated
-/// user is a member of the project and injects `ProjectAccess` into extensions.
-///
-/// This is a more comprehensive check than `require_project_access` as it also
-/// verifies membership in the project_members table and loads the user's role.
-///
-/// # Errors
-///
-/// Returns 403 Forbidden if the user is not a member of the project.
-pub async fn require_project_member(
-    State(state): State<AppState>,
-    Path(params): Path<std::collections::HashMap<String, String>>,
-    mut req: Request<Body>,
-    next: Next,
-) -> Result<Response, Error> {
-    // Get the project from path params
-    let project_id_or_slug = params
-        .get("project")
-        .or_else(|| params.get("project_id"))
-        .ok_or_else(|| Error::Internal("Missing project path parameter".into()))?;
-
-    // Get AuthContext from extensions (set by require_token)
-    let auth_context = req
-        .extensions()
-        .get::<AuthContext>()
-        .ok_or(Error::Unauthenticated)?
-        .clone();
-
-    // Resolve project ID/slug to actual project
-    let project = crate::db::get_project_by_id_or_slug(&state.db, project_id_or_slug).await?;
-
-    // Check membership in project_members table
-    let member =
-        crate::db::get_project_member(&state.db, &project.id, &auth_context.user_id).await?;
-
-    let project_access = match member {
-        Some(m) => ProjectAccess {
-            project_id: project.id,
-            role: m.role.clone(),
-            can_write: m.can_write(),
-        },
-        None => {
-            // User is not a member of this project
-            return Err(Error::Forbidden);
-        }
+/// The canonical empty JSON array means unrestricted for compatibility with
+/// existing tokens. Missing or malformed data is a deny-all scope, so corrupt
+/// rows cannot accidentally broaden a token's authority.
+fn parse_project_ids(raw: Option<&str>) -> Option<Vec<String>> {
+    let Some(raw) = raw else {
+        return Some(Vec::new());
     };
+    let trimmed = raw.trim();
 
-    // Inject ProjectAccess into request extensions
-    req.extensions_mut().insert(project_access);
-
-    Ok(next.run(req).await)
-}
-
-/// Middleware that requires write access to a project.
-///
-/// Must be used AFTER `require_project_member` middleware.
-/// Checks that the user has a "member" role (not "viewer").
-///
-/// # Errors
-///
-/// Returns 403 Forbidden if the user only has read access (viewer role).
-pub async fn require_project_write(req: Request<Body>, next: Next) -> Result<Response, Error> {
-    // Get ProjectAccess from extensions (set by require_project_member)
-    let project_access = req.extensions().get::<ProjectAccess>().ok_or_else(|| {
-        Error::Internal("require_project_write must be used after require_project_member".into())
-    })?;
-
-    if !project_access.can_write {
-        return Err(Error::Forbidden);
+    if trimmed.starts_with('[') {
+        return match serde_json::from_str::<Vec<String>>(trimmed) {
+            Ok(ids) if ids.is_empty() => None,
+            Ok(ids) if ids.iter().all(|id| !id.trim().is_empty()) => Some(ids),
+            _ => Some(Vec::new()),
+        };
     }
 
-    Ok(next.run(req).await)
+    if trimmed.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let ids: Vec<String> = trimmed
+        .split(',')
+        .map(str::trim)
+        .map(str::to_owned)
+        .collect();
+    if ids.iter().any(String::is_empty) {
+        Some(Vec::new())
+    } else {
+        Some(ids)
+    }
 }
 
 #[cfg(test)]
@@ -428,19 +331,63 @@ mod tests {
 
     #[test]
     fn test_parse_project_ids_json() {
-        let ids = parse_project_ids(r#"["proj1", "proj2", "proj3"]"#);
-        assert_eq!(ids, vec!["proj1", "proj2", "proj3"]);
+        let ids = parse_project_ids(Some(r#"["proj1", "proj2", "proj3"]"#));
+        assert_eq!(
+            ids,
+            Some(vec!["proj1".into(), "proj2".into(), "proj3".into()])
+        );
     }
 
     #[test]
     fn test_parse_project_ids_csv() {
-        let ids = parse_project_ids("proj1, proj2, proj3");
-        assert_eq!(ids, vec!["proj1", "proj2", "proj3"]);
+        let ids = parse_project_ids(Some("proj1, proj2, proj3"));
+        assert_eq!(
+            ids,
+            Some(vec!["proj1".into(), "proj2".into(), "proj3".into()])
+        );
     }
 
     #[test]
     fn test_parse_project_ids_empty() {
-        assert!(parse_project_ids("").is_empty());
-        assert!(parse_project_ids("[]").is_empty());
+        assert_eq!(parse_project_ids(Some("[]")), None);
+    }
+
+    #[test]
+    fn malformed_project_scope_fails_closed() {
+        assert_eq!(parse_project_ids(None), Some(vec![]));
+        assert_eq!(parse_project_ids(Some("")), Some(vec![]));
+        assert_eq!(parse_project_ids(Some(",")), Some(vec![]));
+        assert_eq!(parse_project_ids(Some("[not-json")), Some(vec![]));
+        assert_eq!(parse_project_ids(Some(r#"[""]"#)), Some(vec![]));
+    }
+
+    #[test]
+    fn auth_context_allows_every_project_when_unscoped() {
+        let auth = AuthContext {
+            token_id: "token".into(),
+            user_id: "user".into(),
+            is_admin: false,
+            project_ids: None,
+            raw_token: "secret".into(),
+        };
+
+        assert!(!auth.is_project_scoped());
+        assert!(auth.allows_project("project-a"));
+        assert!(auth.allows_project("project-b"));
+    }
+
+    #[test]
+    fn auth_context_only_allows_projects_in_its_scope() {
+        let auth = AuthContext {
+            token_id: "token".into(),
+            user_id: "user".into(),
+            is_admin: true,
+            project_ids: Some(vec!["project-a".into()]),
+            raw_token: "secret".into(),
+        };
+
+        assert!(auth.is_project_scoped());
+        assert!(auth.allows_project("project-a"));
+        assert!(!auth.allows_project("project-b"));
     }
 }

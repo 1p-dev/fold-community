@@ -485,35 +485,50 @@ async fn process_github_push(
         "files": changed_files,
         "removed": removed_files,
     });
-    let result = db::create_project_job_deduplicated(
+    let admission = db::admit_project_work(
         &state.db,
         db::CreateJob::new(job_id.clone(), db::JobType::IndexRepo)
             .with_project(project.id.clone())
             .with_total_items(total_items as i32)
             .with_payload(payload_json),
+        db::DeferredWorkIntent::file_changes(),
     )
     .await?;
 
-    let job = result.job();
-    if result.is_created() {
-        tracing::info!(
-            job_id = %job.id,
-            files = changed_files.len(),
-            removed = removed_files.len(),
-            "Created indexing job"
-        );
-    } else {
-        tracing::info!(
-            existing_job_id = %job.id,
-            files = changed_files.len(),
-            removed = removed_files.len(),
-            "Skipped duplicate indexing job -- active job already queued"
-        );
+    match admission {
+        db::ProjectWorkAdmission::Created(job) => {
+            tracing::info!(
+                job_id = %job.id,
+                files = changed_files.len(),
+                removed = removed_files.len(),
+                "Created indexing job"
+            );
+            Ok(Some(
+                Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4()),
+            ))
+        }
+        db::ProjectWorkAdmission::AlreadyQueued(job) => {
+            tracing::info!(
+                existing_job_id = %job.id,
+                files = changed_files.len(),
+                removed = removed_files.len(),
+                "Merged file changes into active project work"
+            );
+            Ok(Some(
+                Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4()),
+            ))
+        }
+        db::ProjectWorkAdmission::Deferred(deferred) => {
+            tracing::info!(
+                project_id = %deferred.project_id,
+                generation = deferred.generation,
+                files = changed_files.len(),
+                removed = removed_files.len(),
+                "Recorded file changes while project is paused"
+            );
+            Ok(None)
+        }
     }
-
-    Ok(Some(
-        Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4()),
-    ))
 }
 
 /// Process GitHub pull request event.
@@ -674,9 +689,18 @@ async fn process_pr_diff_hybrid(
     // Analyze each top file with LLM
     let mut analyses = Vec::new();
     for file in &top_files {
+        if db::get_project_pause(&state.db, &project.id).await?.paused {
+            tracing::info!(
+                project_id = %project.id,
+                pr_number,
+                "PR analysis deferred because project indexing is paused"
+            );
+            break;
+        }
         match state
             .llm
             .summarize_pr_diff(
+                &project.id,
                 pr_title,
                 &file.filename,
                 &file.status,
@@ -815,33 +839,48 @@ async fn process_gitlab_push(
         "files": changed_files,
         "removed": removed_files,
     });
-    let result = db::create_project_job_deduplicated(
+    let admission = db::admit_project_work(
         &state.db,
         db::CreateJob::new(job_id.clone(), db::JobType::IndexRepo)
             .with_project(project.id.clone())
             .with_total_items(total_items as i32)
             .with_payload(payload_json),
+        db::DeferredWorkIntent::file_changes(),
     )
     .await?;
 
-    let job = result.job();
-    if result.is_created() {
-        tracing::info!(
-            job_id = %job.id,
-            files = changed_files.len(),
-            removed = removed_files.len(),
-            "Created GitLab indexing job"
-        );
-    } else {
-        tracing::info!(
-            existing_job_id = %job.id,
-            "Skipped duplicate GitLab indexing job -- active job already queued"
-        );
+    match admission {
+        db::ProjectWorkAdmission::Created(job) => {
+            tracing::info!(
+                job_id = %job.id,
+                files = changed_files.len(),
+                removed = removed_files.len(),
+                "Created GitLab indexing job"
+            );
+            Ok(Some(
+                Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4()),
+            ))
+        }
+        db::ProjectWorkAdmission::AlreadyQueued(job) => {
+            tracing::info!(
+                existing_job_id = %job.id,
+                "Merged GitLab file changes into active project work"
+            );
+            Ok(Some(
+                Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4()),
+            ))
+        }
+        db::ProjectWorkAdmission::Deferred(deferred) => {
+            tracing::info!(
+                project_id = %deferred.project_id,
+                generation = deferred.generation,
+                files = changed_files.len(),
+                removed = removed_files.len(),
+                "Recorded GitLab file changes while project is paused"
+            );
+            Ok(None)
+        }
     }
-
-    Ok(Some(
-        Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4()),
-    ))
 }
 
 /// Process GitLab merge request event.
@@ -924,10 +963,7 @@ async fn process_gitlab_merge_request(
 ///
 /// Tries connected_account_id first (with token refresh), then falls back to
 /// the project's stored access_token.
-async fn resolve_webhook_project_token(
-    state: &AppState,
-    project: &db::Project,
-) -> Result<String> {
+async fn resolve_webhook_project_token(state: &AppState, project: &db::Project) -> Result<String> {
     if let Some(ref account_id) = project.connected_account_id {
         if let Some(account) = db::get_connected_account(&state.db, account_id).await? {
             return crate::services::get_valid_token(&state.db, &account).await;

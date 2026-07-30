@@ -12,18 +12,22 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::watch;
 use tokio::sync::RwLock;
 use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
+use super::token_usage::{estimate_tokens, normalize_token_usage, ReportedTokenUsage};
 use super::ClaudeCodeService;
 use crate::config::LlmConfig;
 use crate::db::{
     list_enabled_llm_providers, seed_claudecode_provider_async, seed_llm_providers_from_env,
-    update_llm_provider_last_used, DbPool, LlmProviderRow,
+    update_llm_provider_last_used, DbPool, LlmProviderRow, NewProjectTokenUsage,
+    ProjectTokenUsageKind,
 };
 use crate::error::{Error, Result};
 use crate::models::{CodeSummary, CommitInfo, Memory, SuggestedLink};
@@ -172,6 +176,8 @@ struct LlmServiceInner {
     error_count: AtomicU32,
     /// When we last checked health
     last_health_check: RwLock<Option<Instant>>,
+    /// Keeps the independent token-usage retention task alive for this service.
+    _token_usage_retention_shutdown: Option<watch::Sender<()>>,
 }
 
 /// Response from LLM API
@@ -183,6 +189,34 @@ struct LlmResponse {
     error: Option<LlmError>,
     /// Anthropic: "max_tokens" when the output hit the token ceiling
     stop_reason: Option<String>,
+    #[serde(default, alias = "usageMetadata")]
+    usage: Option<LlmUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlmUsage {
+    #[serde(default, alias = "prompt_tokens", alias = "promptTokenCount")]
+    input_tokens: Option<i64>,
+    #[serde(default, alias = "completion_tokens", alias = "candidatesTokenCount")]
+    output_tokens: Option<i64>,
+    #[serde(default, alias = "totalTokenCount")]
+    total_tokens: Option<i64>,
+}
+
+impl From<LlmUsage> for ReportedTokenUsage {
+    fn from(value: LlmUsage) -> Self {
+        Self {
+            input_tokens: value.input_tokens,
+            output_tokens: value.output_tokens,
+            total_tokens: value.total_tokens,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LlmProviderResponse {
+    content: String,
+    usage: ReportedTokenUsage,
 }
 
 #[derive(Debug, Deserialize)]
@@ -311,6 +345,12 @@ impl LlmService {
             "LLM service initialized from database"
         );
 
+        if let Err(error) = crate::db::purge_expired_project_token_usage(&db, Utc::now()).await {
+            warn!(%error, "Failed to apply project token usage retention at startup");
+        }
+        let token_usage_retention_shutdown =
+            crate::db::start_project_token_usage_retention_task(db.clone());
+
         Ok(Self {
             inner: Arc::new(LlmServiceInner {
                 db: Some(db),
@@ -320,6 +360,7 @@ impl LlmService {
                 last_error_at: RwLock::new(None),
                 error_count: AtomicU32::new(0),
                 last_health_check: RwLock::new(None),
+                _token_usage_retention_shutdown: Some(token_usage_retention_shutdown),
             }),
         })
     }
@@ -367,6 +408,7 @@ impl LlmService {
                 last_error_at: RwLock::new(None),
                 error_count: AtomicU32::new(0),
                 last_health_check: RwLock::new(None),
+                _token_usage_retention_shutdown: None,
             }),
         }
     }
@@ -466,6 +508,31 @@ impl LlmService {
 
     /// Complete a prompt with automatic provider fallback.
     pub async fn complete(&self, prompt: &str, max_tokens: u32) -> Result<String> {
+        self.complete_with_project(None, prompt, max_tokens).await
+    }
+
+    /// Complete a prompt and attribute the successful provider call to one canonical project ID.
+    pub async fn complete_for_project(
+        &self,
+        project_id: &str,
+        prompt: &str,
+        max_tokens: u32,
+    ) -> Result<String> {
+        if project_id.trim().is_empty() {
+            return Err(Error::InvalidInput(
+                "A canonical project ID is required for token accounting".to_string(),
+            ));
+        }
+        self.complete_with_project(Some(project_id), prompt, max_tokens)
+            .await
+    }
+
+    async fn complete_with_project(
+        &self,
+        project_id: Option<&str>,
+        prompt: &str,
+        max_tokens: u32,
+    ) -> Result<String> {
         let providers = {
             let guard = self.inner.providers.read().await;
             guard.clone()
@@ -491,7 +558,7 @@ impl LlmService {
                         model = %provider.model,
                         latency_ms = call_start.elapsed().as_millis() as u64,
                         prompt_chars = prompt.len(),
-                        response_chars = response.len(),
+                        response_chars = response.content.len(),
                         max_tokens,
                         "LLM completion succeeded"
                     );
@@ -501,9 +568,32 @@ impl LlmService {
                             let _ = update_llm_provider_last_used(db, &provider.id).await;
                         }
                     }
+                    if let (Some(project_id), Some(db)) = (project_id, self.inner.db.as_ref()) {
+                        let usage = normalize_token_usage(
+                            estimate_tokens(prompt),
+                            estimate_tokens(&response.content),
+                            response.usage,
+                        );
+                        if let Err(error) = crate::db::record_project_token_usage(
+                            db,
+                            NewProjectTokenUsage {
+                                project_id,
+                                kind: ProjectTokenUsageKind::Llm,
+                                input_tokens: usage.input_tokens,
+                                output_tokens: usage.output_tokens,
+                                total_tokens: usage.total_tokens,
+                                estimated: usage.estimated,
+                                recorded_at: Utc::now(),
+                            },
+                        )
+                        .await
+                        {
+                            warn!(%error, project_id, "Failed to record project LLM token usage");
+                        }
+                    }
                     // Clear error state on success
                     self.clear_error().await;
-                    return Ok(response);
+                    return Ok(response.content);
                 }
                 Err(e) => {
                     warn!(
@@ -532,7 +622,7 @@ impl LlmService {
         provider: &RuntimeLlmProvider,
         prompt: &str,
         max_tokens: u32,
-    ) -> Result<String> {
+    ) -> Result<LlmProviderResponse> {
         let mut delay = Duration::from_millis(RETRY_DELAY_MS);
 
         for attempt in 0..MAX_RETRIES {
@@ -583,7 +673,7 @@ impl LlmService {
         provider: &RuntimeLlmProvider,
         prompt: &str,
         max_tokens: u32,
-    ) -> Result<String> {
+    ) -> Result<LlmProviderResponse> {
         let auth_token = provider.auth_token();
 
         // Providers that require auth must have a token
@@ -794,13 +884,15 @@ impl LlmService {
     }
 
     /// Parse response from different API formats
-    fn parse_response(&self, provider: &str, text: &str) -> Result<String> {
+    fn parse_response(&self, provider: &str, text: &str) -> Result<LlmProviderResponse> {
         let response: LlmResponse = serde_json::from_str(text)
             .map_err(|e| Error::Llm(format!("Failed to parse response: {}", e)))?;
 
         if let Some(error) = response.error {
             return Err(Error::Llm(error.message));
         }
+
+        let usage = response.usage.map(Into::into).unwrap_or_default();
 
         // Truncation is silent otherwise: a JSON-returning prompt cut off by
         // max_tokens produces unparseable output and an empty-summary fallback
@@ -819,7 +911,10 @@ impl LlmService {
                 if response.stop_reason.as_deref() == Some("max_tokens") {
                     warn_truncated("max_tokens");
                 }
-                return Ok(content_block.text.clone());
+                return Ok(LlmProviderResponse {
+                    content: content_block.text.clone(),
+                    usage,
+                });
             }
         }
 
@@ -830,7 +925,10 @@ impl LlmService {
                     if candidate.finish_reason.as_deref() == Some("MAX_TOKENS") {
                         warn_truncated("MAX_TOKENS");
                     }
-                    return Ok(part.text.clone());
+                    return Ok(LlmProviderResponse {
+                        content: part.text.clone(),
+                        usage,
+                    });
                 }
             }
         }
@@ -842,10 +940,16 @@ impl LlmService {
                     warn_truncated("length");
                 }
                 if let Some(message) = &choice.message {
-                    return Ok(message.content.clone());
+                    return Ok(LlmProviderResponse {
+                        content: message.content.clone(),
+                        usage,
+                    });
                 }
                 if let Some(text) = &choice.text {
-                    return Ok(text.clone());
+                    return Ok(LlmProviderResponse {
+                        content: text.clone(),
+                        usage,
+                    });
                 }
             }
         }
@@ -992,6 +1096,7 @@ ONLY valid JSON."#,
     /// overall file summary.
     pub async fn summarize_chunk(
         &self,
+        project_id: &str,
         chunk_content: &str,
         chunk_index: usize,
         total_chunks: usize,
@@ -1021,7 +1126,7 @@ ONLY valid JSON."#,
             content = truncated,
         );
 
-        let response = self.complete(&prompt, 500).await?;
+        let response = self.complete_for_project(project_id, &prompt, 500).await?;
         let json = self.extract_json(&response).unwrap_or_else(|| json!({}));
 
         let title = json["title"]
@@ -1046,6 +1151,7 @@ ONLY valid JSON."#,
     /// costs at most a few extra round-trips.
     pub fn summarize_chunks_batch<'a>(
         &'a self,
+        project_id: &'a str,
         chunk_contents: &'a [&'a str],
         first_index: usize,
         total_chunks: usize,
@@ -1057,7 +1163,13 @@ ONLY valid JSON."#,
             }
             if chunk_contents.len() == 1 {
                 let pair = self
-                    .summarize_chunk(chunk_contents[0], first_index, total_chunks, file_path)
+                    .summarize_chunk(
+                        project_id,
+                        chunk_contents[0],
+                        first_index,
+                        total_chunks,
+                        file_path,
+                    )
                     .await?;
                 return Ok(vec![pair]);
             }
@@ -1065,7 +1177,13 @@ ONLY valid JSON."#,
             // Provider errors propagate (they already went through retry);
             // None means the reply itself was unusable.
             if let Some(parsed) = self
-                .try_summarize_batch(chunk_contents, first_index, total_chunks, file_path)
+                .try_summarize_batch(
+                    project_id,
+                    chunk_contents,
+                    first_index,
+                    total_chunks,
+                    file_path,
+                )
                 .await?
             {
                 return Ok(parsed);
@@ -1079,10 +1197,17 @@ ONLY valid JSON."#,
                 "CHUNK_FAIL: batch reply unusable, resending as two smaller batches"
             );
             let mut left = self
-                .summarize_chunks_batch(&chunk_contents[..mid], first_index, total_chunks, file_path)
+                .summarize_chunks_batch(
+                    project_id,
+                    &chunk_contents[..mid],
+                    first_index,
+                    total_chunks,
+                    file_path,
+                )
                 .await?;
             let right = self
                 .summarize_chunks_batch(
+                    project_id,
                     &chunk_contents[mid..],
                     first_index + mid,
                     total_chunks,
@@ -1102,6 +1227,7 @@ ONLY valid JSON."#,
     /// batch + file-summary calls.
     pub async fn try_summarize_file_single_batch(
         &self,
+        project_id: &str,
         chunk_contents: &[&str],
         file_path: &str,
         language: &str,
@@ -1139,7 +1265,11 @@ Size: {total_size} bytes, {n} sections (the entire file is shown)
 }}
 One sections object per section, in order."#,
             file_path = file_path,
-            language = if language.is_empty() { "text" } else { language },
+            language = if language.is_empty() {
+                "text"
+            } else {
+                language
+            },
             total_size = total_size,
             n = chunk_contents.len(),
             sections = sections,
@@ -1147,7 +1277,9 @@ One sections object per section, in order."#,
 
         // ~250 output tokens per section plus the file object.
         let max_tokens = (chunk_contents.len() as u32) * 250 + 500;
-        let response = self.complete(&prompt, max_tokens).await?;
+        let response = self
+            .complete_for_project(project_id, &prompt, max_tokens)
+            .await?;
 
         let Some(json) = self.extract_json(&response).filter(|v| v.is_object()) else {
             warn!(file = %file_path, "CHUNK_FAIL: combined file summary reply was not a JSON object");
@@ -1235,6 +1367,7 @@ One sections object per section, in order."#,
     /// (malformed JSON or wrong section count); `Err` = provider failure.
     async fn try_summarize_batch(
         &self,
+        project_id: &str,
         chunk_contents: &[&str],
         first_index: usize,
         total_chunks: usize,
@@ -1274,7 +1407,9 @@ ONLY valid JSON."#,
 
         // ~250 output tokens per section plus headroom.
         let max_tokens = (chunk_contents.len() as u32) * 250 + 200;
-        let response = self.complete(&prompt, max_tokens).await?;
+        let response = self
+            .complete_for_project(project_id, &prompt, max_tokens)
+            .await?;
 
         let Some(parsed) = self.extract_json(&response).filter(|v| v.is_array()) else {
             warn!(file = %file_path, "CHUNK_FAIL: batch summary response was not a JSON array");
@@ -1326,6 +1461,7 @@ ONLY valid JSON."#,
     /// to synthesise an overall summary.
     pub async fn summarize_large_file(
         &self,
+        project_id: &str,
         path: &str,
         language: &str,
         chunk_summaries: &[(String, String)], // (title, summary) per chunk
@@ -1372,7 +1508,7 @@ ONLY valid JSON."#,
             outline = outline_truncated,
         );
 
-        let response = self.complete(&prompt, 500).await?;
+        let response = self.complete_for_project(project_id, &prompt, 500).await?;
         let json = self.extract_json(&response).unwrap_or_else(|| json!({}));
 
         Ok(CodeSummary {
@@ -1490,6 +1626,7 @@ Write in past tense, 2-3 paragraphs. Be specific about technical details."#,
     /// Used for hybrid diff indexing - only called on top impactful files.
     pub async fn summarize_pr_diff(
         &self,
+        project_id: &str,
         pr_title: &str,
         file_path: &str,
         status: &str,
@@ -1528,7 +1665,7 @@ Focus on actionable insights for developers reviewing or searching this change l
             patch = patch_preview
         );
 
-        self.complete(&prompt, 300).await
+        self.complete_for_project(project_id, &prompt, 300).await
     }
 
     /// Suggest links between a memory and candidate memories.
@@ -1595,7 +1732,9 @@ Example: [{{"target_id": "abc123", "link_type": "references", "confidence": 0.8,
             candidates = candidates_text
         );
 
-        let response = self.complete(&prompt, 800).await?;
+        let response = self
+            .complete_for_project(&memory.project_id, &prompt, 800)
+            .await?;
 
         let json = self.extract_json(&response);
 
@@ -1687,6 +1826,7 @@ pub struct GeneratedMetadata {
 mod tests {
     use super::*;
     use crate::config::LlmConfig;
+    use axum::{routing::post, Json, Router};
 
     #[test]
     fn test_extract_json() {
@@ -1726,5 +1866,147 @@ mod tests {
         assert_eq!(default_model("gemini"), "gemini-1.5-flash");
         assert_eq!(default_model("anthropic"), "claude-3-5-haiku-20241022");
         assert_eq!(default_model("openai"), "gpt-4o-mini");
+    }
+
+    #[test]
+    fn parses_reported_usage_from_supported_response_shapes() {
+        let service = LlmService::from_config(&LlmConfig { providers: vec![] });
+        let cases = [
+            (
+                r#"{
+                    "choices": [{"message": {"content": "openai"}}],
+                    "usage": {"prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14}
+                }"#,
+                "openai",
+                ReportedTokenUsage {
+                    input_tokens: Some(11),
+                    output_tokens: Some(3),
+                    total_tokens: Some(14),
+                },
+            ),
+            (
+                r#"{
+                    "content": [{"type": "text", "text": "anthropic"}],
+                    "usage": {"input_tokens": 12, "output_tokens": 4}
+                }"#,
+                "anthropic",
+                ReportedTokenUsage {
+                    input_tokens: Some(12),
+                    output_tokens: Some(4),
+                    total_tokens: None,
+                },
+            ),
+            (
+                r#"{
+                    "candidates": [{"content": {"parts": [{"text": "gemini"}]}}],
+                    "usageMetadata": {
+                        "promptTokenCount": 13,
+                        "candidatesTokenCount": 5,
+                        "totalTokenCount": 18
+                    }
+                }"#,
+                "gemini",
+                ReportedTokenUsage {
+                    input_tokens: Some(13),
+                    output_tokens: Some(5),
+                    total_tokens: Some(18),
+                },
+            ),
+        ];
+
+        for (json, expected_content, expected_usage) in cases {
+            let parsed = service.parse_response("test", json).unwrap();
+            assert_eq!(parsed.content, expected_content);
+            assert_eq!(parsed.usage, expected_usage);
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_completion_requires_a_project_id_before_work_starts() {
+        let service = LlmService::from_config(&LlmConfig { providers: vec![] });
+        let error = service
+            .complete_for_project("", "must not be sent", 10)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn scoped_completion_records_once_and_unscoped_completion_does_not() {
+        let db = crate::db::init_pool(":memory:").await.unwrap();
+        crate::db::migrate(&db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO projects (id, slug, name, provider, root_path) VALUES ('project-a', 'project-a', 'Project A', 'local', '/tmp/project-a')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "choices": [{"message": {"content": "done"}}],
+                    "usage": {
+                        "prompt_tokens": 11,
+                        "completion_tokens": 3,
+                        "total_tokens": 14
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let service = LlmService {
+            inner: Arc::new(LlmServiceInner {
+                db: Some(db.clone()),
+                providers: RwLock::new(vec![RuntimeLlmProvider {
+                    id: String::new(),
+                    name: "test".to_string(),
+                    provider_type: "openai_compat".to_string(),
+                    base_url: format!("http://{address}"),
+                    model: "test".to_string(),
+                    api_key: None,
+                    oauth_access_token: None,
+                    priority: 1,
+                    extra_headers: None,
+                }]),
+                client: Client::new(),
+                last_error: RwLock::new(None),
+                last_error_at: RwLock::new(None),
+                error_count: AtomicU32::new(0),
+                last_health_check: RwLock::new(None),
+                _token_usage_retention_shutdown: None,
+            }),
+        };
+
+        assert_eq!(
+            service
+                .complete_for_project("project-a", "scoped", 20)
+                .await
+                .unwrap(),
+            "done"
+        );
+        assert_eq!(service.complete("global", 20).await.unwrap(), "done");
+
+        let now = Utc::now();
+        let usage = crate::db::get_project_token_usage_daily(
+            &db,
+            "project-a",
+            now - chrono::Duration::minutes(1),
+            now + chrono::Duration::minutes(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(usage.totals.requests, 1);
+        assert_eq!(usage.totals.input_tokens, 11);
+        assert_eq!(usage.totals.output_tokens, 3);
+        assert_eq!(usage.totals.total_tokens, 14);
+        assert_eq!(usage.totals.estimated_requests, 0);
+
+        server.abort();
     }
 }

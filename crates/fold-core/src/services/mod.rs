@@ -49,6 +49,7 @@ mod metadata_sync;
 mod permissions;
 mod project;
 mod sse_tracing_layer;
+mod token_usage;
 
 pub use auth::AuthService;
 pub use claudecode::{ClaudeCodeInfo, ClaudeCodeService};
@@ -63,6 +64,7 @@ pub use fold_embeddings::{
     default_dimension, default_endpoint, default_model, EmbeddingCallbacks, EmbeddingConfig,
     EmbeddingProviderConfig, Error as EmbeddingError, NoOpCallbacks, RuntimeEmbeddingProvider,
 };
+pub use fold_qdrant::{CollectionInfo, QdrantService, SearchFilter, VectorSearchResult};
 pub use fold_storage::{
     storage_error_to_error, storage_memory_to_memory, FoldStorageExt, FoldStorageService,
     MemoryData, MemoryFrontmatter, StorageMemory,
@@ -72,11 +74,10 @@ pub use git_local::GitLocalService;
 pub use github::{get_valid_token, refresh_github_token, GitHubService};
 pub use gitlab::GitLabService;
 pub use graph::GraphService;
-pub use indexer::{IndexerService, ProgressCallback};
+pub use indexer::{IndexJobCheckpoint, IndexerService, ProgressCallback};
 pub use job_worker::JobWorker;
 pub use linker::LinkerService;
 pub use llm::LlmService;
-pub use fold_qdrant::{CollectionInfo, QdrantService, SearchFilter, VectorSearchResult};
 pub use memory::{MemorySearchFilters, MemoryService};
 pub use meta_storage::MetaStorageService;
 pub use metadata_sync::MetadataSyncService;

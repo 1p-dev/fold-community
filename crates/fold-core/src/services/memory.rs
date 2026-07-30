@@ -42,6 +42,32 @@ use fold_qdrant::{QdrantService, SearchFilter};
 const COMMIT_HALF_LIFE_DAYS: f64 = 180.0;
 const COMMIT_STRENGTH_WEIGHT: f64 = 0.08;
 
+/// Derive a deterministic memory ID from both the owning project and slug.
+fn project_scoped_slug_id(project_id: &str, slug: &str) -> String {
+    fold_storage::slug_to_id(&format!("fold-memory-slug:v1:{project_id}\0{slug}"))
+}
+
+/// Resolve the ID for a slug while retaining existing same-project legacy IDs.
+async fn resolve_slug_memory_id(db: &DbPool, project_id: &str, slug: &str) -> Result<String> {
+    let legacy_id = fold_storage::slug_to_id(slug);
+    let legacy_owner = sqlx::query_scalar::<_, String>(
+        r#"
+        SELECT project_id
+        FROM memories
+        WHERE id = ?
+        "#,
+    )
+    .bind(&legacy_id)
+    .fetch_optional(db)
+    .await?;
+
+    if legacy_owner.as_deref() == Some(project_id) {
+        Ok(legacy_id)
+    } else {
+        Ok(project_scoped_slug_id(project_id, slug))
+    }
+}
+
 /// Safe floor char boundary (stable alternative to str::floor_char_boundary)
 fn floor_char_boundary(s: &str, index: usize) -> usize {
     if index >= s.len() {
@@ -161,7 +187,11 @@ impl MemoryService {
     /// - Keywords: Key terms and concepts (nouns, verbs, important terminology)
     /// - Context: One sentence summarising the domain, purpose, and key points
     /// - Tags: Broad categories for classification
-    pub async fn analyse_content(&self, content: &str) -> Result<ContentAnalysis> {
+    pub async fn analyse_content(
+        &self,
+        project_id: &str,
+        content: &str,
+    ) -> Result<ContentAnalysis> {
         if !self.llm.is_available().await {
             debug!("LLM not available, returning empty analysis");
             return Ok(ContentAnalysis::default());
@@ -197,7 +227,11 @@ Return JSON:
             &content[..floor_char_boundary(content, content.len().min(4000))]
         );
 
-        match self.llm.complete(&prompt, 800).await {
+        match self
+            .llm
+            .complete_for_project(project_id, &prompt, 800)
+            .await
+        {
             Ok(response) => {
                 // Try to extract JSON from response
                 if let Some(json) = self.extract_json(&response) {
@@ -242,7 +276,7 @@ Return JSON:
     ///
     /// Returns a concise, descriptive title (max 60 chars) suitable for
     /// use in slugs and file names.
-    pub async fn generate_title(&self, content: &str) -> Result<String> {
+    pub async fn generate_title(&self, project_id: &str, content: &str) -> Result<String> {
         if !self.llm.is_available().await {
             debug!("LLM not available for title generation");
             return Err(Error::Internal("LLM not available".to_string()));
@@ -266,7 +300,7 @@ Return only the title, nothing else."#,
             truncated
         );
 
-        match self.llm.complete(&prompt, 80).await {
+        match self.llm.complete_for_project(project_id, &prompt, 80).await {
             Ok(response) => {
                 let title = response.trim().trim_matches('"').trim();
                 // Ensure it's not too long
@@ -397,7 +431,11 @@ Return JSON:
             neighbour_count,
         );
 
-        match self.llm.complete(&prompt, 800).await {
+        match self
+            .llm
+            .complete_for_project(&memory.project_id, &prompt, 800)
+            .await
+        {
             Ok(response) => {
                 if let Some(json) = self.extract_json(&response) {
                     let decision: EvolutionDecision =
@@ -692,7 +730,7 @@ Return JSON:
         // Auto-analyse if metadata not provided
         let (keywords, context, tags) =
             if auto_metadata && (data.keywords.is_empty() || data.tags.is_empty()) {
-                let analysis = self.analyse_content(&data.content).await?;
+                let analysis = self.analyse_content(project_id, &data.content).await?;
                 (
                     if data.keywords.is_empty() {
                         analysis.keywords
@@ -746,7 +784,7 @@ Return JSON:
             data.title.clone()
         } else if is_agent_memory && auto_metadata {
             // Generate a title using LLM
-            let generated = self.generate_title(&data.content).await.ok();
+            let generated = self.generate_title(project_id, &data.content).await.ok();
             generated.or_else(|| {
                 // Fallback: use first line or truncated content
                 let first_line = data.content.lines().next().unwrap_or("Untitled");
@@ -756,14 +794,15 @@ Return JSON:
             None
         };
 
-        // Generate ID from slug if provided, otherwise use random UUID
-        // When a slug is provided, the ID is deterministically derived from it via SHA256
-        // This means the same slug always produces the same ID, enabling upsert behaviour
-        let (memory_id, memory_slug) = if let Some(slug) = data.slug.clone() {
-            let id = fold_storage::slug_to_id(&slug);
+        // Keep explicitly supplied IDs for indexed and imported memories. Otherwise, derive an ID
+        // from the slug or generate a random UUID.
+        // Slug IDs are project-scoped so equal slugs in different projects cannot collide.
+        // Existing same-project IDs from the previous global scheme remain stable.
+        let (memory_id, memory_slug) = if let Some(id) = data.id.clone() {
+            (id, data.slug.clone())
+        } else if let Some(slug) = data.slug.clone() {
+            let id = resolve_slug_memory_id(&self.db, project_id, &slug).await?;
             (id, Some(slug))
-        } else if let Some(id) = data.id.clone() {
-            (id, None)
         } else {
             (crate::models::new_id(), None)
         };
@@ -845,7 +884,10 @@ Return JSON:
         // Generate embedding (use embedding_content if provided, otherwise content)
         let embed_source = data.embedding_content.as_deref().unwrap_or(&data.content);
         let embed_text = self.build_embedding_text(&memory, embed_source);
-        let embedding = self.embeddings.embed_single(&embed_text).await?;
+        let embedding = self
+            .embeddings
+            .embed_single_for_project(project_id, &embed_text)
+            .await?;
 
         // Ensure Qdrant collection exists
         self.qdrant
@@ -1210,7 +1252,10 @@ Return JSON:
 
         // Re-embed with new content
         let embed_text = self.build_embedding_text(&updated, &new_content);
-        let embedding = self.embeddings.embed_single(&embed_text).await?;
+        let embedding = self
+            .embeddings
+            .embed_single_for_project(project_id, &embed_text)
+            .await?;
 
         let mut payload: HashMap<String, Value> = HashMap::new();
         payload.insert("memory_id".to_string(), json!(updated.id));
@@ -1514,9 +1559,7 @@ Return JSON:
                 Some(SearchFilter::new().with_type("commit")),
                 Some((COMMIT_HALF_LIFE_DAYS, COMMIT_STRENGTH_WEIGHT)),
             ),
-            Some(MemorySource::File) => {
-                (Some(SearchFilter::new().with_type("codebase")), None)
-            }
+            Some(MemorySource::File) => (Some(SearchFilter::new().with_type("codebase")), None),
             _ => (None, None),
         };
 
@@ -1538,8 +1581,15 @@ Return JSON:
             filter = Some(filter.unwrap_or_default().with_memory_ids(memory_ids));
         }
 
-        self.search_inner(project_id, project_slug, query, limit, filter, decay_override)
-            .await
+        self.search_inner(
+            project_id,
+            project_slug,
+            query,
+            limit,
+            filter,
+            decay_override,
+        )
+        .await
     }
 
     /// Core semantic search: embed the query, run a (optionally payload-filtered)
@@ -1556,7 +1606,10 @@ Return JSON:
         decay_override: Option<(f64, f64)>,
     ) -> Result<Vec<MemorySearchResult>> {
         // Generate query embedding using search-priority providers
-        let embedding = self.embeddings.embed_single_for_search(query).await?;
+        let embedding = self
+            .embeddings
+            .embed_single_for_search_for_project(project_id, query)
+            .await?;
 
         // Search in Qdrant - fetch more results to allow for re-ranking
         let fetch_limit = (limit * 2).min(100);
@@ -1642,7 +1695,10 @@ Return JSON:
         limit: usize,
     ) -> Result<Vec<AgenticSearchResult>> {
         // Generate query embedding using search-priority providers
-        let embedding = self.embeddings.embed_single_for_search(query).await?;
+        let embedding = self
+            .embeddings
+            .embed_single_for_search_for_project(project_id, query)
+            .await?;
 
         // Search Qdrant
         let qdrant_results = self
@@ -1813,7 +1869,10 @@ Return JSON:
         }
 
         // Also add vector-similar memories not explicitly linked
-        let embedding = self.embeddings.embed_single(&content).await?;
+        let embedding = self
+            .embeddings
+            .embed_single_for_project(project_id, &content)
+            .await?;
         let similar = self
             .qdrant
             .search(&project.slug, embedding, 5, None)
@@ -1968,57 +2027,7 @@ Return JSON:
     /// Insert or update memory in SQLite.
     /// Uses upsert to handle codebase files that may be re-indexed with the same path-based ID.
     async fn insert_memory(&self, memory: &Memory) -> Result<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO memories (
-                id, project_id, slug, type, source, content, content_hash, content_storage,
-                title, author, keywords, tags, context, file_path, language,
-                line_start, line_end, status, assignee, metadata,
-                created_at, updated_at, retrieval_count, last_accessed
-            ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-            )
-            ON CONFLICT(id) DO UPDATE SET
-                slug = excluded.slug,
-                content = excluded.content,
-                content_hash = excluded.content_hash,
-                title = excluded.title,
-                author = excluded.author,
-                keywords = excluded.keywords,
-                tags = excluded.tags,
-                context = excluded.context,
-                metadata = excluded.metadata,
-                updated_at = excluded.updated_at
-            "#,
-        )
-        .bind(&memory.id)
-        .bind(&memory.project_id)
-        .bind(&memory.slug)
-        .bind(&memory.memory_type)
-        .bind(&memory.source)
-        .bind(&memory.content)
-        .bind(&memory.content_hash)
-        .bind(&memory.content_storage)
-        .bind(&memory.title)
-        .bind(&memory.author)
-        .bind(&memory.keywords)
-        .bind(&memory.tags)
-        .bind(&memory.context)
-        .bind(&memory.file_path)
-        .bind(&memory.language)
-        .bind(memory.line_start)
-        .bind(memory.line_end)
-        .bind(&memory.status)
-        .bind(&memory.assignee)
-        .bind(&memory.metadata)
-        .bind(memory.created_at)
-        .bind(memory.updated_at)
-        .bind(memory.retrieval_count)
-        .bind(memory.last_accessed)
-        .execute(&self.db)
-        .await?;
-
-        Ok(())
+        insert_memory_row(&self.db, memory).await
     }
 
     /// Resolve content for a list of memories.
@@ -2042,6 +2051,68 @@ Return JSON:
     }
 }
 
+/// Insert or update a memory without allowing an ID conflict to cross project ownership.
+async fn insert_memory_row(db: &DbPool, memory: &Memory) -> Result<()> {
+    let result = sqlx::query(
+        r#"
+            INSERT INTO memories (
+                id, project_id, slug, type, source, content, content_hash, content_storage,
+                title, author, keywords, tags, context, file_path, language,
+                line_start, line_end, status, assignee, metadata,
+                created_at, updated_at, retrieval_count, last_accessed
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            )
+            ON CONFLICT(id) DO UPDATE SET
+                slug = excluded.slug,
+                content = excluded.content,
+                content_hash = excluded.content_hash,
+                title = excluded.title,
+                author = excluded.author,
+                keywords = excluded.keywords,
+                tags = excluded.tags,
+                context = excluded.context,
+                metadata = excluded.metadata,
+                updated_at = excluded.updated_at
+            WHERE memories.project_id = excluded.project_id
+            "#,
+    )
+    .bind(&memory.id)
+    .bind(&memory.project_id)
+    .bind(&memory.slug)
+    .bind(&memory.memory_type)
+    .bind(&memory.source)
+    .bind(&memory.content)
+    .bind(&memory.content_hash)
+    .bind(&memory.content_storage)
+    .bind(&memory.title)
+    .bind(&memory.author)
+    .bind(&memory.keywords)
+    .bind(&memory.tags)
+    .bind(&memory.context)
+    .bind(&memory.file_path)
+    .bind(&memory.language)
+    .bind(memory.line_start)
+    .bind(memory.line_end)
+    .bind(&memory.status)
+    .bind(&memory.assignee)
+    .bind(&memory.metadata)
+    .bind(memory.created_at)
+    .bind(memory.updated_at)
+    .bind(memory.retrieval_count)
+    .bind(memory.last_accessed)
+    .execute(db)
+    .await?;
+
+    if result.rows_affected() == 0 {
+        return Err(Error::Conflict(
+            "Memory identifier is already in use".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
 /// Context gathered for a task (legacy compatibility).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ContextResult {
@@ -2062,4 +2133,163 @@ pub struct ContextItem {
     pub score: f32,
     pub file_path: Option<String>,
     pub author: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROJECT_A: &str = "project-a";
+    const PROJECT_B: &str = "project-b";
+
+    async fn setup_test_db() -> DbPool {
+        let pool = db::init_pool(":memory:").await.unwrap();
+        db::migrate(&pool).await.unwrap();
+
+        for project_id in [PROJECT_A, PROJECT_B] {
+            sqlx::query(
+                r#"
+                INSERT INTO projects (id, slug, name, provider, root_path)
+                VALUES (?, ?, ?, 'local', ?)
+                "#,
+            )
+            .bind(project_id)
+            .bind(project_id)
+            .bind(project_id)
+            .bind(format!("/tmp/{project_id}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        pool
+    }
+
+    fn test_memory(id: &str, project_id: &str, slug: &str, content: &str) -> Memory {
+        let now = Utc::now();
+        Memory {
+            id: id.to_string(),
+            project_id: project_id.to_string(),
+            slug: Some(slug.to_string()),
+            memory_type: "general".to_string(),
+            source: Some("agent".to_string()),
+            content: Some(content.to_string()),
+            content_hash: None,
+            content_storage: None,
+            title: Some(content.to_string()),
+            author: None,
+            keywords: None,
+            tags: None,
+            context: None,
+            file_path: None,
+            language: None,
+            line_start: None,
+            line_end: None,
+            status: None,
+            assignee: None,
+            metadata: None,
+            created_at: now,
+            updated_at: now,
+            retrieval_count: 0,
+            last_accessed: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn slug_resolution_reuses_same_project_legacy_id() {
+        let db = setup_test_db().await;
+        let slug = "shared-slug";
+        let legacy_id = fold_storage::slug_to_id(slug);
+        insert_memory_row(
+            &db,
+            &test_memory(&legacy_id, PROJECT_A, slug, "legacy content"),
+        )
+        .await
+        .unwrap();
+
+        let resolved = resolve_slug_memory_id(&db, PROJECT_A, slug).await.unwrap();
+
+        assert_eq!(resolved, legacy_id);
+    }
+
+    #[tokio::test]
+    async fn equal_slugs_in_different_projects_do_not_collide() {
+        let db = setup_test_db().await;
+        let slug = "shared-slug";
+        let legacy_id = fold_storage::slug_to_id(slug);
+        insert_memory_row(
+            &db,
+            &test_memory(&legacy_id, PROJECT_B, slug, "project B content"),
+        )
+        .await
+        .unwrap();
+
+        let project_a_id = resolve_slug_memory_id(&db, PROJECT_A, slug).await.unwrap();
+        assert_ne!(project_a_id, legacy_id);
+        assert_eq!(project_a_id, project_scoped_slug_id(PROJECT_A, slug));
+
+        insert_memory_row(
+            &db,
+            &test_memory(&project_a_id, PROJECT_A, slug, "project A content"),
+        )
+        .await
+        .unwrap();
+
+        let project_b_row: (String, Option<String>) =
+            sqlx::query_as("SELECT project_id, content FROM memories WHERE id = ?")
+                .bind(&legacy_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        let project_a_row: (String, Option<String>) =
+            sqlx::query_as("SELECT project_id, content FROM memories WHERE id = ?")
+                .bind(&project_a_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            project_b_row,
+            (PROJECT_B.to_string(), Some("project B content".to_string()))
+        );
+        assert_eq!(
+            project_a_row,
+            (PROJECT_A.to_string(), Some("project A content".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn upsert_rejects_id_owned_by_another_project() {
+        let db = setup_test_db().await;
+        let id = "existing-memory-id";
+        insert_memory_row(
+            &db,
+            &test_memory(id, PROJECT_B, "project-b-slug", "project B content"),
+        )
+        .await
+        .unwrap();
+
+        let error = insert_memory_row(
+            &db,
+            &test_memory(id, PROJECT_A, "project-a-slug", "project A content"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::Conflict(_)));
+
+        let row: (String, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT project_id, slug, content FROM memories WHERE id = ?")
+                .bind(id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(
+            row,
+            (
+                PROJECT_B.to_string(),
+                Some("project-b-slug".to_string()),
+                Some("project B content".to_string()),
+            )
+        );
+    }
 }

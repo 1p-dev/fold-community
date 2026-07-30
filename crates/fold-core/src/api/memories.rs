@@ -1008,14 +1008,30 @@ async fn list_all_memories(
     let limit = query.limit.min(100) as i64;
     let offset = query.offset as i64;
 
-    // Get projects the user has access to (via user/groups/projects model)
-    let accessible_projects = db::list_user_projects(&state.db, &auth.user_id).await?;
+    // Token scope is always intersected with the owning user's live authority.
+    // Administrators retain their normal all-project authority, but a scoped
+    // administrator token still sees only projects named by that token.
+    let role = if auth.is_admin { "admin" } else { "member" };
+    let permission_service = crate::services::PermissionService::new(state.db.clone());
+    let accessible_ids: std::collections::HashSet<String> = permission_service
+        .get_accessible_projects(&auth.user_id, role)
+        .await?
+        .into_iter()
+        .collect();
+    let accessible_projects: Vec<_> = db::list_projects(&state.db)
+        .await?
+        .into_iter()
+        .filter(|project| accessible_ids.contains(&project.id) && auth.allows_project(&project.id))
+        .collect();
 
     // If filtering by specific project, validate access
     let project_ids: Vec<String> = if let Some(ref project_filter) = query.project {
         let project = db::get_project_by_id_or_slug(&state.db, project_filter).await?;
         if !accessible_projects.iter().any(|p| p.id == project.id) {
-            return Err(Error::Forbidden);
+            return Err(Error::NotFound(format!(
+                "Project not found: {}",
+                project_filter
+            )));
         }
         vec![project.id]
     } else {

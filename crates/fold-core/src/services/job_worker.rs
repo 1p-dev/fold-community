@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use tokio::sync::{RwLock, Semaphore};
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
@@ -21,7 +22,7 @@ use crate::db::{self, DbPool, JobType, LogLevel};
 use crate::error::{Error, Result};
 use crate::services::{
     CommitIndexerService, EmbeddingService, EventBroadcaster, GitHubService, GitLocalService,
-    IndexerService, LlmService, MemoryService, MetadataSyncService,
+    IndexJobCheckpoint, IndexerService, LlmService, MemoryService, MetadataSyncService,
 };
 
 /// Poll interval for checking new jobs (seconds)
@@ -204,11 +205,23 @@ impl JobWorker {
 
     /// Run the main processing loop.
     async fn run_loop(&self) {
+        let mut last_pause_sweep = Instant::now() - Duration::from_secs(1);
         loop {
             // Check if we should stop
             if !*self.inner.running.read().await {
                 info!(worker_id = %self.inner.worker_id, "Job worker stopping");
                 break;
+            }
+
+            if last_pause_sweep.elapsed() >= Duration::from_secs(1) {
+                match db::resume_due_projects(&self.inner.db, 100).await {
+                    Ok(resumed) if !resumed.is_empty() => {
+                        info!(projects = resumed.len(), "Resumed timed project pauses");
+                    }
+                    Ok(_) => {}
+                    Err(error) => warn!(%error, "Failed to resume timed project pauses"),
+                }
+                last_pause_sweep = Instant::now();
             }
 
             // Check active job count
@@ -466,8 +479,8 @@ impl JobWorker {
                     );
                 }
                 Err(ref e) if e.to_string().starts_with("PAUSED:") => {
-                    // Job was paused, don't retry - it will resume when providers are available
-                    info!(job_id = %job_id, duration_ms, "Job paused waiting for providers");
+                    // Paused jobs retain identity and are resumed by their owning condition.
+                    info!(job_id = %job_id, duration_ms, reason = %e, "Job paused");
                     // Emit job paused event
                     worker.inner.events.job_paused(
                         &job_id,
@@ -499,7 +512,13 @@ impl JobWorker {
                         }
                         _ => {
                             // Attempt retry (this handles max retries automatically)
-                            let _ = db::retry_job(&worker.inner.db, &job_id, &e.to_string()).await;
+                            let _ = db::retry_job_owned(
+                                &worker.inner.db,
+                                &job_id,
+                                &worker.inner.worker_id,
+                                &e.to_string(),
+                            )
+                            .await;
                         }
                     }
                 }
@@ -572,11 +591,42 @@ impl JobWorker {
         )
     }
 
+    /// Stop at a durable item boundary when cancellation or project pause wins.
+    async fn check_run_control(&self, job_id: &str) -> Result<()> {
+        match db::job_run_control(&self.inner.db, job_id).await? {
+            db::JobRunControl::Continue => Ok(()),
+            db::JobRunControl::Cancelled => Err(Error::Internal("CANCELLED".to_owned())),
+            db::JobRunControl::ProjectPaused => {
+                if db::pause_job_for_project(&self.inner.db, job_id, &self.inner.worker_id)
+                    .await?
+                    .is_some()
+                {
+                    self.log_job(job_id, LogLevel::Info, "Indexing paused by project")
+                        .await?;
+                    Err(Error::Internal("PAUSED:project".to_owned()))
+                } else {
+                    // Cancellation or resume may have won after the read.
+                    match db::job_run_control(&self.inner.db, job_id).await? {
+                        db::JobRunControl::Continue => Ok(()),
+                        db::JobRunControl::Cancelled => {
+                            Err(Error::Internal("CANCELLED".to_owned()))
+                        }
+                        db::JobRunControl::ProjectPaused => {
+                            Err(Error::Internal("PAUSED:project".to_owned()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Process a single job.
     /// Returns Ok(()) on success, Err on failure (will trigger retry).
-    /// Special case: Returns Err with "PAUSE:" prefix to pause instead of retry.
+    /// Special case: returns an error with a `PAUSED:` prefix to avoid retrying.
     async fn process_job(&self, job_id: &str, job_type: &str) -> Result<()> {
         info!(job_id, job_type, worker_id = %self.inner.worker_id, "Processing job");
+
+        self.check_run_control(job_id).await?;
 
         // Parse job type
         let parsed_type = JobType::from_str(job_type);
@@ -600,12 +650,17 @@ impl JobWorker {
                         .await?;
 
                         // Pause the job instead of failing
-                        db::pause_job(
+                        let paused = db::pause_job_owned(
                             &self.inner.db,
                             job_id,
+                            &self.inner.worker_id,
                             "LLM/embedding providers not available",
                         )
                         .await?;
+
+                        if paused.is_none() {
+                            return self.check_run_control(job_id).await;
+                        }
 
                         // Return a special error that the caller can detect
                         return Err(Error::Internal("PAUSED:providers_unavailable".to_string()));
@@ -632,7 +687,16 @@ impl JobWorker {
 
         // Mark complete on success (retry handled by caller on error)
         if result.is_ok() {
-            db::complete_job(&self.inner.db, job_id, None).await?;
+            self.check_run_control(job_id).await?;
+            if db::complete_project_job_owned(&self.inner.db, job_id, &self.inner.worker_id, None)
+                .await?
+                .is_none()
+            {
+                return match self.check_run_control(job_id).await {
+                    Err(stop) => Err(stop),
+                    Ok(()) => Err(Error::Internal("CANCELLED".to_owned())),
+                };
+            }
         }
 
         result
@@ -703,8 +767,40 @@ impl JobWorker {
             ),
         };
 
-        // Generate summary using LLM (max 500 tokens for concise output)
-        match self.inner.llm.complete(&prompt, 500).await {
+        let input_hash = hex::encode(Sha256::digest(prompt.as_bytes()));
+        let stored_result = job
+            .result
+            .as_deref()
+            .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok());
+        if stored_result.as_ref().is_some_and(|value| {
+            value.get("_input_hash").and_then(|hash| hash.as_str()) == Some(input_hash.as_str())
+                && value
+                    .get("summary")
+                    .and_then(|summary| summary.as_str())
+                    .is_some()
+        }) {
+            self.log_job(
+                job_id,
+                LogLevel::Info,
+                "Reusing summary completed by an earlier attempt",
+            )
+            .await?;
+            return Ok(());
+        }
+
+        // Generate summary using LLM (max 500 tokens for concise output). Global jobs remain
+        // deliberately unattributed; project jobs always use their canonical project ID.
+        self.check_run_control(job_id).await?;
+        let summary_result = match job.project_id.as_deref() {
+            Some(project_id) => {
+                self.inner
+                    .llm
+                    .complete_for_project(project_id, &prompt, 500)
+                    .await
+            }
+            None => self.inner.llm.complete(&prompt, 500).await,
+        };
+        match summary_result {
             Ok(summary) => {
                 self.log_job(
                     job_id,
@@ -718,8 +814,19 @@ impl JobWorker {
                 .await?;
 
                 // Store summary in job metadata for retrieval
-                let metadata = serde_json::json!({ "summary": summary });
+                let metadata = serde_json::json!({
+                    "summary": summary,
+                    "_input_hash": input_hash,
+                });
                 db::update_job_metadata(&self.inner.db, job_id, &metadata).await?;
+                db::record_job_item_checkpoint(
+                    &self.inner.db,
+                    job_id,
+                    "summary",
+                    summary_type,
+                    metadata["_input_hash"].as_str().unwrap_or_default(),
+                )
+                .await?;
             }
             Err(e) => {
                 self.log_job(
@@ -841,6 +948,7 @@ impl JobWorker {
         // Delete all memories (sentinel + chunks) for removed files
         let mut deleted = 0i32;
         for file_path in &removed {
+            self.check_run_control(job_id).await?;
             match self
                 .inner
                 .memory
@@ -880,9 +988,11 @@ impl JobWorker {
             .filter(|f| {
                 let rel = f.replace('\\', "/");
                 // Must match at least one include pattern
-                let included = crate::services::IndexerService::matches_patterns_pub(&rel, &index_pats);
+                let included =
+                    crate::services::IndexerService::matches_patterns_pub(&rel, &index_pats);
                 // Must not match any exclude pattern
-                let excluded = crate::services::IndexerService::matches_patterns_pub(&rel, &effective_ignore);
+                let excluded =
+                    crate::services::IndexerService::matches_patterns_pub(&rel, &effective_ignore);
                 included && !excluded
             })
             .collect();
@@ -892,22 +1002,20 @@ impl JobWorker {
         let mut failed = 0i32;
 
         for (i, file_path) in files.iter().enumerate() {
-            // Check cancellation every 10 files
-            if i % 10 == 0
-                && db::is_job_cancelled(&self.inner.db, job_id)
-                    .await
-                    .unwrap_or(false)
-            {
-                self.log_job(job_id, LogLevel::Info, "Job cancelled by user")
-                    .await?;
-                return Err(Error::Internal("CANCELLED".to_string()));
-            }
+            self.check_run_control(job_id).await?;
 
             let full_path = local_path.join(file_path);
             match self
                 .inner
                 .indexer
-                .index_file(&full_path, &indexed_project, &local_path, Some("system"), false)
+                .index_file(
+                    &full_path,
+                    &indexed_project,
+                    &local_path,
+                    Some("system"),
+                    false,
+                    None,
+                )
                 .await
             {
                 Ok(_) => {
@@ -1190,18 +1298,19 @@ impl JobWorker {
         )
         .await?;
 
-        // Set up cooperative cancellation: poll DB status every 2 seconds
+        // Set up cooperative stop signalling. The indexer observes this only
+        // between files or before starting a provider-backed file operation.
         let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel_flag_writer = cancel_flag.clone();
         let cancel_db = self.inner.db.clone();
         let cancel_job_id = job_id.to_string();
         let cancel_handle = tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                if db::is_job_cancelled(&cancel_db, &cancel_job_id)
-                    .await
-                    .unwrap_or(false)
-                {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if !matches!(
+                    db::job_run_control(&cancel_db, &cancel_job_id).await,
+                    Ok(db::JobRunControl::Continue)
+                ) {
                     cancel_flag_writer.store(true, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
@@ -1285,16 +1394,24 @@ impl JobWorker {
                 Some(progress),
                 Some(cancel_flag.clone()),
                 force,
+                force.then(|| IndexJobCheckpoint::new(self.inner.db.clone(), job_id)),
             )
             .await;
 
         cancel_handle.abort();
 
-        // Check if we were cancelled
+        // Resolve whether cancellation or project pause raised the stop flag.
         if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-            self.log_job(job_id, LogLevel::Info, "Job cancelled by user")
-                .await?;
-            return Err(Error::Internal("CANCELLED".to_string()));
+            match self.check_run_control(job_id).await {
+                Err(stop) => return Err(stop),
+                Ok(()) => {
+                    // A short timed pause may expire before this file boundary.
+                    // Requeue the same job so its durable checkpoints resume it.
+                    let _ =
+                        db::yield_job_owned(&self.inner.db, job_id, &self.inner.worker_id).await?;
+                    return Err(Error::Internal("PAUSED:boundary_yield".to_owned()));
+                }
+            }
         }
 
         match result {
@@ -1371,16 +1488,7 @@ impl JobWorker {
         let total = commits.len();
 
         for (i, commit) in commits.iter().enumerate() {
-            // Check cancellation every 10 commits
-            if i % 10 == 0
-                && db::is_job_cancelled(&self.inner.db, job_id)
-                    .await
-                    .unwrap_or(false)
-            {
-                self.log_job(job_id, LogLevel::Info, "Job cancelled by user")
-                    .await?;
-                return Err(Error::Internal("CANCELLED".to_string()));
-            }
+            self.check_run_control(job_id).await?;
 
             // Store commit in database
             // GitHubCommit has: sha, commit (GitHubCommitDetails), author (Option<GitHubUser>)
@@ -1542,14 +1650,7 @@ impl JobWorker {
         let mut totals = crate::services::CommitIndexResult::default();
 
         loop {
-            if db::is_job_cancelled(&self.inner.db, job_id)
-                .await
-                .unwrap_or(false)
-            {
-                self.log_job(job_id, LogLevel::Info, "Job cancelled by user")
-                    .await?;
-                return Err(Error::Internal("CANCELLED".to_string()));
-            }
+            self.check_run_control(job_id).await?;
 
             let batch = self
                 .inner
@@ -1586,16 +1687,47 @@ impl JobWorker {
             }
             fetched += commits.len();
 
-            if !commits.is_empty() {
+            for commit in &commits {
+                self.check_run_control(job_id).await?;
+                if force
+                    && db::is_job_item_checkpointed(
+                        &self.inner.db,
+                        job_id,
+                        "commit",
+                        &commit.sha,
+                        &commit.sha,
+                    )
+                    .await?
+                {
+                    totals.total += 1;
+                    totals.skipped += 1;
+                    continue;
+                }
+
                 let result = self
                     .inner
                     .commit_indexer
-                    .index_commits(&project, &commits, force, clone_root.as_deref())
+                    .index_commits(
+                        &project,
+                        std::slice::from_ref(commit),
+                        force,
+                        clone_root.as_deref(),
+                    )
                     .await?;
                 totals.total += result.total;
                 totals.indexed += result.indexed;
                 totals.skipped += result.skipped;
                 totals.filtered += result.filtered;
+                if force {
+                    db::record_job_item_checkpoint(
+                        &self.inner.db,
+                        job_id,
+                        "commit",
+                        &commit.sha,
+                        &commit.sha,
+                    )
+                    .await?;
+                }
                 db::update_job_progress(&self.inner.db, job_id, totals.indexed as i32, 0).await?;
             }
 

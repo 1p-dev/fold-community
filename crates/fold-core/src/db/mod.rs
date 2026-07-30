@@ -11,9 +11,11 @@ mod jobs;
 mod links;
 mod memories;
 mod pool;
+mod project_runtime;
 mod projects;
 mod providers;
 mod sessions;
+mod token_usage;
 mod users;
 
 // Re-export Qdrant client (actual implementation in services)
@@ -27,9 +29,11 @@ pub use groups::*;
 pub use jobs::*;
 pub use links::*;
 pub use memories::*;
+pub use project_runtime::*;
 pub use projects::*;
 pub use providers::*;
 pub use sessions::*;
+pub use token_usage::*;
 pub use users::*;
 
 use crate::Result;
@@ -133,6 +137,10 @@ async fn run_migrations(pool: &DbPool) {
         "CREATE INDEX IF NOT EXISTS idx_projects_name ON projects(name)",
         // Per-project recency decay floor (bounded-curve plateau)
         "ALTER TABLE projects ADD COLUMN decay_strength_floor REAL",
+        // Distinguish user project pauses from provider-unavailable job pauses.
+        "ALTER TABLE jobs ADD COLUMN blocked_reason TEXT",
+        "CREATE INDEX IF NOT EXISTS idx_jobs_project_status ON jobs(project_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_jobs_project_status_completed_at ON jobs(project_id, status, completed_at)",
     ];
 
     for sql in &migrations {
@@ -141,6 +149,35 @@ async fn run_migrations(pool: &DbPool) {
             let msg = e.to_string();
             if !msg.contains("duplicate column") {
                 tracing::debug!(sql, error = %e, "Migration skipped");
+            }
+        }
+    }
+
+    // Keep standalone migrations executable for existing installations even though
+    // schema.sql is also applied idempotently at startup for fresh databases.
+    let project_token_usage_migration =
+        include_str!("../../../../migrations/004_project_token_usage.sql");
+    for statement in project_token_usage_migration.split(';') {
+        let statement = statement.trim();
+        if statement.is_empty() {
+            continue;
+        }
+        if let Err(error) = sqlx::query(statement).execute(pool).await {
+            tracing::debug!(sql = statement, %error, "Project token usage migration skipped");
+        }
+    }
+
+    let project_pause_migration =
+        include_str!("../../../../migrations/005_project_pause_runtime.sql");
+    for statement in project_pause_migration.split(';') {
+        let statement = statement.trim();
+        if statement.is_empty() {
+            continue;
+        }
+        if let Err(error) = sqlx::query(statement).execute(pool).await {
+            let message = error.to_string();
+            if !message.contains("duplicate column") {
+                tracing::debug!(sql = statement, %error, "Project pause migration skipped");
             }
         }
     }
@@ -185,6 +222,14 @@ mod tests {
             "memory_links table missing"
         );
         assert!(table_names.contains(&"jobs"), "jobs table missing");
+        assert!(
+            table_names.contains(&"project_runtime_state"),
+            "project_runtime_state table missing"
+        );
+        assert!(
+            table_names.contains(&"job_item_checkpoints"),
+            "job_item_checkpoints table missing"
+        );
         assert!(table_names.contains(&"users"), "users table missing");
         assert!(table_names.contains(&"sessions"), "sessions table missing");
         assert!(
@@ -198,6 +243,18 @@ mod tests {
             "Expected at least 8 tables, got {}: {:?}",
             table_names.len(),
             table_names
+        );
+
+        let job_columns: Vec<(i64, String, String, i64, Option<String>, i64)> =
+            sqlx::query_as("PRAGMA table_info(jobs)")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(
+            job_columns
+                .iter()
+                .any(|column| column.1 == "blocked_reason"),
+            "jobs.blocked_reason column missing"
         );
     }
 }

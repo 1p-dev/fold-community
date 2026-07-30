@@ -10,8 +10,8 @@ mod session_auth;
 mod token_auth;
 
 pub use project_auth::{
-    require_admin, require_project_read, require_project_write, ProjectAccessContext,
-    ProjectIdParams,
+    require_admin, require_project_read, require_project_write, require_unscoped_auth,
+    ProjectAccessContext, ProjectIdParams,
 };
 pub use session_auth::{require_session, SessionUser, SESSION_COOKIE_NAME};
 pub use token_auth::{require_token, validate_token as validate_token_public, AuthContext};
@@ -57,9 +57,10 @@ impl AuthUser {
 
 /// Middleware that requires authentication via either session or token.
 ///
-/// Tries session authentication first (for web UI), then falls back to
-/// token authentication (for API/programmatic access). Injects `AuthUser`
-/// into request extensions.
+/// Uses an already-validated or explicit bearer token first, then falls back
+/// to session authentication only when no bearer identity is present. This
+/// prevents combining a token's scope with a different cookie principal.
+/// Injects `AuthUser` into request extensions.
 ///
 /// # Errors
 ///
@@ -81,7 +82,30 @@ pub async fn require_auth(
     mut req: Request<Body>,
     next: Next,
 ) -> Result<Response, Error> {
-    // Try session authentication first
+    // An outer require_token layer may already have validated this request.
+    // Keep the token identity and its scope together rather than consulting a
+    // cookie belonging to a potentially different user.
+    if let Some(auth_context) = req.extensions().get::<AuthContext>().cloned() {
+        let auth_user = auth_user_for_token(&state, &auth_context).await?;
+        req.extensions_mut().insert(auth_user);
+        return Ok(next.run(req).await);
+    }
+
+    // An explicit Authorization header is authoritative. Invalid bearer
+    // credentials must not silently fall back to a valid browser session.
+    if let Some(auth_header) = req.headers().get(axum::http::header::AUTHORIZATION) {
+        let auth_str = auth_header.to_str().map_err(|_| Error::Unauthenticated)?;
+        let token = auth_str
+            .strip_prefix("Bearer ")
+            .ok_or(Error::Unauthenticated)?;
+        let auth_context = token_auth::validate_token(&state, token).await?;
+        let auth_user = auth_user_for_token(&state, &auth_context).await?;
+        req.extensions_mut().insert(auth_context);
+        req.extensions_mut().insert(auth_user);
+        return Ok(next.run(req).await);
+    }
+
+    // Browser sessions are used only when the request has no bearer identity.
     if let Some(session_id) = jar.get(SESSION_COOKIE_NAME).map(|c| c.value().to_string()) {
         if let Ok(session_user) = validate_session_internal(&state, &session_id).await {
             let auth_user: AuthUser = session_user.into();
@@ -90,43 +114,29 @@ pub async fn require_auth(
         }
     }
 
-    // Fall back to token authentication
-    if let Some(auth_header) = req.headers().get(axum::http::header::AUTHORIZATION) {
-        if let Ok(auth_str) = auth_header.to_str() {
-            if let Some(token) = auth_str.strip_prefix("Bearer ") {
-                if let Ok(auth_context) = validate_token_internal(&state, token).await {
-                    // Convert AuthContext to AuthUser
-                    let user: Option<(String, Option<String>, Option<String>, String)> =
-                        sqlx::query_as(
-                            r#"
-                        SELECT id, email, display_name, role
-                        FROM users
-                        WHERE id = ?
-                        "#,
-                        )
-                        .bind(&auth_context.user_id)
-                        .fetch_optional(&state.db)
-                        .await?;
-
-                    if let Some((user_id, email, name, role)) = user {
-                        let auth_user = AuthUser {
-                            user_id,
-                            email,
-                            name,
-                            role, // Use user's actual role (supports admin API tokens)
-                        };
-                        req.extensions_mut().insert(auth_user);
-                        return Ok(next.run(req).await);
-                    }
-                }
-            }
-        }
-    }
-
     Err(Error::Unauthenticated)
 }
 
-// Internal helper functions (copy of validation logic)
+async fn auth_user_for_token(state: &AppState, auth: &AuthContext) -> Result<AuthUser, Error> {
+    let user: Option<(String, Option<String>, Option<String>, String)> = sqlx::query_as(
+        r#"
+        SELECT id, email, display_name, role
+        FROM users
+        WHERE id = ?
+        "#,
+    )
+    .bind(&auth.user_id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    user.map(|(user_id, email, name, role)| AuthUser {
+        user_id,
+        email,
+        name,
+        role,
+    })
+    .ok_or(Error::Unauthenticated)
+}
 
 async fn validate_session_internal(
     state: &AppState,
@@ -193,89 +203,4 @@ async fn validate_session_internal(
         name: user.name,
         role: user.role,
     })
-}
-
-async fn validate_token_internal(state: &AppState, token: &str) -> Result<AuthContext, Error> {
-    use sha2::{Digest, Sha256};
-    use sqlx::FromRow;
-
-    #[derive(Debug, FromRow)]
-    struct ApiTokenRow {
-        id: String,
-        user_id: String,
-        token_prefix: String,
-        token_hash: String,
-        project_ids: Option<String>,
-        expires_at: Option<chrono::DateTime<chrono::Utc>>,
-        revoked_at: Option<chrono::DateTime<chrono::Utc>>,
-    }
-
-    if !token.starts_with("fold_") {
-        return Err(Error::InvalidToken);
-    }
-
-    let token_body = &token[5..];
-    if token_body.len() < 9 {
-        return Err(Error::InvalidToken);
-    }
-
-    // get() rather than indexing: a non-ASCII token could put byte 8 inside
-    // a multi-byte character, and slicing would panic on attacker input.
-    let Some(prefix) = token_body.get(..8) else {
-        return Err(Error::InvalidToken);
-    };
-
-    let mut hasher = Sha256::new();
-    hasher.update(token.as_bytes());
-    let token_hash = hex::encode(hasher.finalize());
-
-    let token_row: Option<ApiTokenRow> = sqlx::query_as(
-        r#"
-        SELECT id, user_id, token_prefix, token_hash, project_ids, expires_at, revoked_at
-        FROM api_tokens
-        WHERE token_prefix = ?
-        "#,
-    )
-    .bind(prefix)
-    .fetch_optional(&state.db)
-    .await?;
-
-    let token_row = token_row.ok_or(Error::InvalidToken)?;
-
-    // Constant-time comparison
-    if !constant_time_eq(&token_hash, &token_row.token_hash) {
-        return Err(Error::InvalidToken);
-    }
-
-    if token_row.revoked_at.is_some() {
-        return Err(Error::InvalidToken);
-    }
-
-    if let Some(expires_at) = token_row.expires_at {
-        if expires_at < chrono::Utc::now() {
-            return Err(Error::TokenExpired);
-        }
-    }
-
-    // Look up user to get role
-    let user = crate::db::get_user(&state.db, &token_row.user_id).await?;
-
-    Ok(AuthContext {
-        token_id: token_row.id,
-        user_id: token_row.user_id,
-        is_admin: user.is_admin(),
-        raw_token: token.to_string(),
-    })
-}
-
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-
-    let mut result = 0u8;
-    for (x, y) in a.bytes().zip(b.bytes()) {
-        result |= x ^ y;
-    }
-    result == 0
 }

@@ -275,6 +275,22 @@ struct GeminiBatchResponse {
 struct OpenAIEmbedResponse {
     data: Option<Vec<OpenAIEmbedding>>,
     error: Option<OpenAIError>,
+    usage: Option<OpenAIUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAIUsage {
+    prompt_tokens: Option<i64>,
+    total_tokens: Option<i64>,
+}
+
+impl From<OpenAIUsage> for EmbeddingTokenUsage {
+    fn from(value: OpenAIUsage) -> Self {
+        Self {
+            input_tokens: value.prompt_tokens,
+            total_tokens: value.total_tokens,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -296,6 +312,7 @@ struct OpenAIError {
 struct OllamaEmbedResponse {
     embedding: Option<Vec<f32>>,
     error: Option<String>,
+    prompt_eval_count: Option<i64>,
 }
 
 /// Ollama batch embedding response.
@@ -303,6 +320,41 @@ struct OllamaEmbedResponse {
 struct OllamaBatchResponse {
     embeddings: Option<Vec<Vec<f32>>>,
     error: Option<String>,
+    prompt_eval_count: Option<i64>,
+}
+
+/// Token metadata returned with a successful embedding request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EmbeddingTokenUsage {
+    pub input_tokens: Option<i64>,
+    pub total_tokens: Option<i64>,
+}
+
+/// Embedding result with provider usage metadata when available.
+#[derive(Debug)]
+pub struct EmbeddingOutput<T> {
+    pub value: T,
+    pub usage: EmbeddingTokenUsage,
+    /// False for the local hash placeholder, which consumes no provider tokens.
+    pub provider_used: bool,
+}
+
+impl<T> EmbeddingOutput<T> {
+    fn provider(value: T, usage: EmbeddingTokenUsage) -> Self {
+        Self {
+            value,
+            usage,
+            provider_used: true,
+        }
+    }
+
+    fn placeholder(value: T) -> Self {
+        Self {
+            value,
+            usage: EmbeddingTokenUsage::default(),
+            provider_used: false,
+        }
+    }
 }
 
 // ============================================================================
@@ -489,8 +541,16 @@ impl EmbeddingService {
 
     /// Generate embeddings for multiple texts.
     pub async fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+        Ok(self.embed_with_usage(texts).await?.value)
+    }
+
+    /// Generate embeddings and return provider-reported token metadata when available.
+    pub async fn embed_with_usage(
+        &self,
+        texts: Vec<String>,
+    ) -> Result<EmbeddingOutput<Vec<Vec<f32>>>> {
         if texts.is_empty() {
-            return Ok(Vec::new());
+            return Ok(EmbeddingOutput::placeholder(Vec::new()));
         }
 
         self.ensure_initialized().await?;
@@ -507,7 +567,9 @@ impl EmbeddingService {
                 "Generating hash-based placeholder embeddings"
             );
             let dim = *self.inner.dimension.read().await;
-            return Ok(texts.iter().map(|t| self.hash_embed(t, dim)).collect());
+            return Ok(EmbeddingOutput::placeholder(
+                texts.iter().map(|t| self.hash_embed(t, dim)).collect(),
+            ));
         }
 
         debug!(count = texts.len(), "Generating API embeddings");
@@ -522,14 +584,14 @@ impl EmbeddingService {
             }
 
             match self.try_provider_batch(provider, &texts).await {
-                Ok(embeddings) => {
+                Ok(output) => {
                     // Notify callback of successful use
                     if !provider.id.is_empty() {
                         if let Some(callbacks) = &self.inner.callbacks {
                             callbacks.on_provider_used(&provider.id).await;
                         }
                     }
-                    return Ok(embeddings);
+                    return Ok(output);
                 }
                 Err(e) => {
                     warn!(
@@ -549,6 +611,11 @@ impl EmbeddingService {
 
     /// Generate embedding for a single text.
     pub async fn embed_single(&self, text: &str) -> Result<Vec<f32>> {
+        Ok(self.embed_single_with_usage(text).await?.value)
+    }
+
+    /// Generate one embedding and return provider-reported token metadata when available.
+    pub async fn embed_single_with_usage(&self, text: &str) -> Result<EmbeddingOutput<Vec<f32>>> {
         self.ensure_initialized().await?;
 
         let providers = {
@@ -558,7 +625,7 @@ impl EmbeddingService {
 
         if providers.is_empty() {
             let dim = *self.inner.dimension.read().await;
-            return Ok(self.hash_embed(text, dim));
+            return Ok(EmbeddingOutput::placeholder(self.hash_embed(text, dim)));
         }
 
         let mut last_error = None;
@@ -569,13 +636,13 @@ impl EmbeddingService {
             }
 
             match self.try_provider_single(provider, text).await {
-                Ok(embedding) => {
+                Ok(output) => {
                     if !provider.id.is_empty() {
                         if let Some(callbacks) = &self.inner.callbacks {
                             callbacks.on_provider_used(&provider.id).await;
                         }
                     }
-                    return Ok(embedding);
+                    return Ok(output);
                 }
                 Err(e) => {
                     warn!(
@@ -600,6 +667,14 @@ impl EmbeddingService {
     ///
     /// If no `search_priority` is set on providers, falls back to normal priority.
     pub async fn embed_single_for_search(&self, text: &str) -> Result<Vec<f32>> {
+        Ok(self.embed_single_for_search_with_usage(text).await?.value)
+    }
+
+    /// Generate one search-priority embedding with provider usage metadata when available.
+    pub async fn embed_single_for_search_with_usage(
+        &self,
+        text: &str,
+    ) -> Result<EmbeddingOutput<Vec<f32>>> {
         self.ensure_initialized().await?;
 
         let mut providers = {
@@ -609,7 +684,7 @@ impl EmbeddingService {
 
         if providers.is_empty() {
             let dim = *self.inner.dimension.read().await;
-            return Ok(self.hash_embed(text, dim));
+            return Ok(EmbeddingOutput::placeholder(self.hash_embed(text, dim)));
         }
 
         // Sort by search_priority (falling back to priority if not set)
@@ -623,7 +698,7 @@ impl EmbeddingService {
             }
 
             match self.try_provider_single(provider, text).await {
-                Ok(embedding) => {
+                Ok(output) => {
                     if !provider.id.is_empty() {
                         if let Some(callbacks) = &self.inner.callbacks {
                             callbacks.on_provider_used(&provider.id).await;
@@ -634,7 +709,7 @@ impl EmbeddingService {
                         search_priority = ?provider.search_priority,
                         "Search embedding generated"
                     );
-                    return Ok(embedding);
+                    return Ok(output);
                 }
                 Err(e) => {
                     warn!(
@@ -677,7 +752,7 @@ impl EmbeddingService {
         &self,
         provider: &RuntimeEmbeddingProvider,
         texts: &[String],
-    ) -> Result<Vec<Vec<f32>>> {
+    ) -> Result<EmbeddingOutput<Vec<Vec<f32>>>> {
         let mut delay = Duration::from_millis(RETRY_DELAY_MS);
 
         for attempt in 0..MAX_RETRIES {
@@ -708,7 +783,7 @@ impl EmbeddingService {
         &self,
         provider: &RuntimeEmbeddingProvider,
         text: &str,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<EmbeddingOutput<Vec<f32>>> {
         let mut delay = Duration::from_millis(RETRY_DELAY_MS);
 
         for attempt in 0..MAX_RETRIES {
@@ -739,7 +814,7 @@ impl EmbeddingService {
         &self,
         provider: &RuntimeEmbeddingProvider,
         texts: &[String],
-    ) -> Result<Vec<Vec<f32>>> {
+    ) -> Result<EmbeddingOutput<Vec<Vec<f32>>>> {
         match provider.name.as_str() {
             "gemini" => self.call_gemini_batch(provider, texts).await,
             "openai" | "openrouter" => self.call_openai_batch(provider, texts).await,
@@ -756,7 +831,7 @@ impl EmbeddingService {
         &self,
         provider: &RuntimeEmbeddingProvider,
         text: &str,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<EmbeddingOutput<Vec<f32>>> {
         match provider.name.as_str() {
             "gemini" => self.call_gemini_single(provider, text).await,
             "openai" | "openrouter" => self.call_openai_single(provider, text).await,
@@ -805,7 +880,7 @@ impl EmbeddingService {
         &self,
         provider: &RuntimeEmbeddingProvider,
         text: &str,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<EmbeddingOutput<Vec<f32>>> {
         let auth_token = provider.auth_token().ok_or(Error::NoCredentials)?;
 
         let url = format!(
@@ -845,7 +920,7 @@ impl EmbeddingService {
         }
 
         resp.embedding
-            .map(|e| e.values)
+            .map(|e| EmbeddingOutput::provider(e.values, EmbeddingTokenUsage::default()))
             .ok_or_else(|| Error::Internal("No embedding in Gemini response".to_string()))
     }
 
@@ -854,7 +929,7 @@ impl EmbeddingService {
         &self,
         provider: &RuntimeEmbeddingProvider,
         texts: &[String],
-    ) -> Result<Vec<Vec<f32>>> {
+    ) -> Result<EmbeddingOutput<Vec<Vec<f32>>>> {
         let auth_token = provider.auth_token().ok_or(Error::NoCredentials)?;
 
         let url = format!(
@@ -898,7 +973,12 @@ impl EmbeddingService {
         }
 
         resp.embeddings
-            .map(|embs| embs.into_iter().map(|e| e.values).collect())
+            .map(|embs| {
+                EmbeddingOutput::provider(
+                    embs.into_iter().map(|e| e.values).collect(),
+                    EmbeddingTokenUsage::default(),
+                )
+            })
             .ok_or_else(|| Error::Internal("No embeddings in Gemini batch response".to_string()))
     }
 
@@ -907,7 +987,7 @@ impl EmbeddingService {
         &self,
         provider: &RuntimeEmbeddingProvider,
         text: &str,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<EmbeddingOutput<Vec<f32>>> {
         let auth_token = provider.auth_token().ok_or(Error::NoCredentials)?;
 
         let url = format!("{}/embeddings", provider.base_url);
@@ -940,6 +1020,7 @@ impl EmbeddingService {
             .map_err(|e| Error::Internal(format!("OpenAI request failed: {}", e)))?;
 
         let resp: OpenAIEmbedResponse = Self::read_json_response(response, "OpenAI embed").await?;
+        let usage = resp.usage.map(Into::into).unwrap_or_default();
 
         if let Some(error) = resp.error {
             return Err(Error::Provider(format!("OpenAI error: {}", error.message)));
@@ -947,7 +1028,7 @@ impl EmbeddingService {
 
         resp.data
             .and_then(|d| d.into_iter().next())
-            .map(|e| e.embedding)
+            .map(|e| EmbeddingOutput::provider(e.embedding, usage))
             .ok_or_else(|| Error::Internal("No embedding in OpenAI response".to_string()))
     }
 
@@ -956,7 +1037,7 @@ impl EmbeddingService {
         &self,
         provider: &RuntimeEmbeddingProvider,
         texts: &[String],
-    ) -> Result<Vec<Vec<f32>>> {
+    ) -> Result<EmbeddingOutput<Vec<Vec<f32>>>> {
         let auth_token = provider.auth_token().ok_or(Error::NoCredentials)?;
 
         let url = format!("{}/embeddings", provider.base_url);
@@ -990,6 +1071,7 @@ impl EmbeddingService {
 
         let resp: OpenAIEmbedResponse =
             Self::read_json_response(response, "OpenAI batch embed").await?;
+        let usage = resp.usage.map(Into::into).unwrap_or_default();
 
         if let Some(error) = resp.error {
             return Err(Error::Provider(format!(
@@ -1005,7 +1087,10 @@ impl EmbeddingService {
         // Sort by index to ensure correct order
         data.sort_by_key(|e| e.index);
 
-        Ok(data.into_iter().map(|e| e.embedding).collect())
+        Ok(EmbeddingOutput::provider(
+            data.into_iter().map(|e| e.embedding).collect(),
+            usage,
+        ))
     }
 
     /// Call Ollama embedding API for a single text.
@@ -1013,7 +1098,7 @@ impl EmbeddingService {
         &self,
         provider: &RuntimeEmbeddingProvider,
         text: &str,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<EmbeddingOutput<Vec<f32>>> {
         let url = format!("{}/api/embeddings", provider.base_url);
 
         let body = json!({
@@ -1036,7 +1121,12 @@ impl EmbeddingService {
             return Err(Error::Provider(format!("Ollama error: {}", error)));
         }
 
+        let usage = EmbeddingTokenUsage {
+            input_tokens: resp.prompt_eval_count,
+            total_tokens: resp.prompt_eval_count,
+        };
         resp.embedding
+            .map(|embedding| EmbeddingOutput::provider(embedding, usage))
             .ok_or_else(|| Error::Internal("No embedding in Ollama response".to_string()))
     }
 
@@ -1045,7 +1135,7 @@ impl EmbeddingService {
         &self,
         provider: &RuntimeEmbeddingProvider,
         texts: &[String],
-    ) -> Result<Vec<Vec<f32>>> {
+    ) -> Result<EmbeddingOutput<Vec<Vec<f32>>>> {
         // Use /api/embed (newer batch API) with `input` array
         let url = format!("{}/api/embed", provider.base_url);
 
@@ -1063,18 +1153,24 @@ impl EmbeddingService {
             .await
             .map_err(|e| Error::Internal(format!("Ollama batch request failed: {}", e)))?;
 
-        let resp: serde_json::Value =
+        let resp: OllamaBatchResponse =
             Self::read_json_response(response, "Ollama batch embed").await?;
 
         // Check for error field
-        if let Some(error) = resp.get("error").and_then(|e| e.as_str()) {
+        if let Some(error) = resp.error {
             return Err(Error::Provider(format!("Ollama error: {}", error)));
         }
 
         // /api/embed returns { "embeddings": [[...], [...], ...] }
-        if let Some(embeddings) = resp.get("embeddings") {
-            return serde_json::from_value::<Vec<Vec<f32>>>(embeddings.clone())
-                .map_err(|e| Error::Internal(format!("Failed to parse embeddings: {}", e)));
+        if let Some(embeddings) = resp.embeddings {
+            let prompt_tokens = resp.prompt_eval_count;
+            return Ok(EmbeddingOutput::provider(
+                embeddings,
+                EmbeddingTokenUsage {
+                    input_tokens: prompt_tokens,
+                    total_tokens: prompt_tokens,
+                },
+            ));
         }
 
         Err(Error::Internal(
@@ -1187,6 +1283,33 @@ mod tests {
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].len(), 768);
         assert_eq!(result[1].len(), 768);
+    }
+
+    #[tokio::test]
+    async fn hash_fallback_reports_no_provider_usage() {
+        let service = EmbeddingService::from_config(&test_config()).unwrap();
+        let output = service
+            .embed_single_with_usage("local placeholder")
+            .await
+            .unwrap();
+
+        assert!(!output.provider_used);
+        assert_eq!(output.usage, EmbeddingTokenUsage::default());
+    }
+
+    #[test]
+    fn openai_usage_metadata_is_preserved() {
+        let response: OpenAIEmbedResponse = serde_json::from_str(
+            r#"{
+                "data": [{"embedding": [0.1, 0.2], "index": 0}],
+                "usage": {"prompt_tokens": 7, "total_tokens": 7}
+            }"#,
+        )
+        .unwrap();
+        let usage: EmbeddingTokenUsage = response.usage.unwrap().into();
+
+        assert_eq!(usage.input_tokens, Some(7));
+        assert_eq!(usage.total_tokens, Some(7));
     }
 
     #[test]

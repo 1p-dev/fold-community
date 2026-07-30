@@ -617,70 +617,77 @@ async fn handle_tools_list(
         },
     ];
 
-    // Connected accounts tool (available to all authenticated users)
-    tools.push(ToolDefinition {
-        name: "list_connections".into(),
-        description: "List the user's connected GitHub/GitLab accounts. Use this to find available accounts before creating a project with github_project_create. Each connection has an id that can be passed as connected_account_id.".into(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "provider": {
-                    "type": "string",
-                    "enum": ["github", "gitlab"],
-                    "description": "Filter by provider type"
-                }
-            },
-            "required": []
-        }),
-    });
+    if auth.is_project_scoped() {
+        tools.retain(|tool| tool.name != "project_relocate");
+    }
 
-    // Connect account tool (available to all authenticated users)
-    tools.push(ToolDefinition {
-        name: "connect_account".into(),
-        description: "Get a URL to connect a GitHub/GitLab account via OAuth. Returns a link the user must open in their browser to authorise the connection. After connecting, use list_connections to see the new account. For GitHub, also returns a link to manage organisation access.".into(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "provider": {
-                    "type": "string",
-                    "enum": ["github", "gitlab"],
-                    "description": "The OAuth provider to connect (e.g. 'github')"
-                }
-            },
-            "required": ["provider"]
-        }),
-    });
+    // Connected-account and repository-browsing tools are user-global, so a
+    // project-scoped token must neither discover nor invoke them.
+    if !auth.is_project_scoped() {
+        tools.push(ToolDefinition {
+            name: "list_connections".into(),
+            description: "List the user's connected GitHub/GitLab accounts. Use this to find available accounts before creating a project with github_project_create. Each connection has an id that can be passed as connected_account_id.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "provider": {
+                        "type": "string",
+                        "enum": ["github", "gitlab"],
+                        "description": "Filter by provider type"
+                    }
+                },
+                "required": []
+            }),
+        });
 
-    // Repository browsing tools (available to all authenticated users)
-    tools.push(ToolDefinition {
-        name: "list_repos".into(),
-        description: "List repositories accessible via a connected account. Use list_connections first to get a connected_account_id.".into(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "connected_account_id": { "type": "string", "description": "ID of a connected account (from list_connections)" },
-                "search": { "type": "string", "description": "Optional search filter on repository name" }
-            },
-            "required": ["connected_account_id"]
-        }),
-    });
+        // Connect account tool (available to all authenticated users)
+        tools.push(ToolDefinition {
+            name: "connect_account".into(),
+            description: "Get a URL to connect a GitHub/GitLab account via OAuth. Returns a link the user must open in their browser to authorise the connection. After connecting, use list_connections to see the new account. For GitHub, also returns a link to manage organisation access.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "provider": {
+                        "type": "string",
+                        "enum": ["github", "gitlab"],
+                        "description": "The OAuth provider to connect (e.g. 'github')"
+                    }
+                },
+                "required": ["provider"]
+            }),
+        });
 
-    tools.push(ToolDefinition {
-        name: "list_branches".into(),
-        description: "List branches for a repository via a connected account. Use list_connections and list_repos first to get the required parameters.".into(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "connected_account_id": { "type": "string", "description": "ID of a connected account (from list_connections)" },
-                "owner": { "type": "string", "description": "Repository owner (user or organisation)" },
-                "repo": { "type": "string", "description": "Repository name" }
-            },
-            "required": ["connected_account_id", "owner", "repo"]
-        }),
-    });
+        // Repository browsing tools (available to all authenticated users)
+        tools.push(ToolDefinition {
+            name: "list_repos".into(),
+            description: "List repositories accessible via a connected account. Use list_connections first to get a connected_account_id.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "connected_account_id": { "type": "string", "description": "ID of a connected account (from list_connections)" },
+                    "search": { "type": "string", "description": "Optional search filter on repository name" }
+                },
+                "required": ["connected_account_id"]
+            }),
+        });
+
+        tools.push(ToolDefinition {
+            name: "list_branches".into(),
+            description: "List branches for a repository via a connected account. Use list_connections and list_repos first to get the required parameters.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "connected_account_id": { "type": "string", "description": "ID of a connected account (from list_connections)" },
+                    "owner": { "type": "string", "description": "Repository owner (user or organisation)" },
+                    "repo": { "type": "string", "description": "Repository name" }
+                },
+                "required": ["connected_account_id", "owner", "repo"]
+            }),
+        });
+    }
 
     // Admin-only tools
-    if is_admin {
+    if is_admin && !auth.is_project_scoped() {
         tools.push(ToolDefinition {
             name: "github_project_create".into(),
             description: "Create a new project from a GitHub repository. IMPORTANT: Before creating, confirm the correct branch with the user -- repositories may use 'main', 'master', 'develop', or another default. If no access_token is provided, use list_connections first to find available GitHub accounts and pass the connected_account_id. Use list_branches to verify branch names.".into(),
@@ -731,14 +738,47 @@ async fn handle_tools_call(
         }
     };
 
-    // Admin-only tools
-    if call_params.name == "github_project_create" && !auth.is_admin {
+    let user_global_tools = [
+        "list_connections",
+        "connect_account",
+        "list_repos",
+        "list_branches",
+    ];
+    if auth.is_project_scoped() && user_global_tools.contains(&call_params.name.as_str()) {
         return JsonRpcResponse::error(
             id,
             INVALID_PARAMS,
-            "Permission denied: admin access required".into(),
+            "Permission denied: this operation requires an unrestricted credential".into(),
             None,
         );
+    }
+    if auth.is_project_scoped() && call_params.name == "project_relocate" {
+        return JsonRpcResponse::error(
+            id,
+            INVALID_PARAMS,
+            "Permission denied: relocation requires an unrestricted credential".into(),
+            None,
+        );
+    }
+
+    // Admin-only tools
+    if call_params.name == "github_project_create" {
+        if !auth.is_admin {
+            return JsonRpcResponse::error(
+                id,
+                INVALID_PARAMS,
+                "Permission denied: admin access required".into(),
+                None,
+            );
+        }
+        if auth.is_project_scoped() {
+            return JsonRpcResponse::error(
+                id,
+                INVALID_PARAMS,
+                "Permission denied: a project-scoped token cannot create projects".into(),
+                None,
+            );
+        }
     }
 
     // For project-scoped tools that require write access, check membership.
@@ -747,7 +787,12 @@ async fn handle_tools_call(
     // any project's memories or branches by supplying its slug/id as the
     // `project` argument -- a cross-tenant read leak surfaced by the
     // isolation test suite.
-    let write_tools = ["memory_add", "memory_update", "memory_delete", "project_relocate"];
+    let write_tools = [
+        "memory_add",
+        "memory_update",
+        "memory_delete",
+        "project_relocate",
+    ];
     let read_tools = [
         "project_stats",
         "file_read",
@@ -755,7 +800,7 @@ async fn handle_tools_call(
         "memory_list",
         "memory_context",
         "codebase_search",
-        "list_branches",
+        "setup",
     ];
 
     if write_tools.contains(&call_params.name.as_str())
@@ -780,6 +825,15 @@ async fn handle_tools_call(
                 }
             };
 
+            if !auth.allows_project(&project.id) {
+                return JsonRpcResponse::error(
+                    id,
+                    INVALID_PARAMS,
+                    format!("Project not found: {}", project_ref),
+                    None,
+                );
+            }
+
             // Admin has access to everything
             if !auth.is_admin {
                 // Access flows from direct membership or group membership;
@@ -788,8 +842,7 @@ async fn handle_tools_call(
                 // This check runs before any project-specific validation so
                 // error differences cannot confirm a project's existence.
                 let perm = crate::services::PermissionService::new(state.db.clone());
-                let access = match perm.check_project_access(&auth.user_id, &project.id).await
-                {
+                let access = match perm.check_project_access(&auth.user_id, &project.id).await {
                     Ok(a) => a,
                     Err(e) => {
                         return JsonRpcResponse::error(
@@ -850,9 +903,7 @@ async fn handle_tools_call(
             execute_github_project_create(state, auth, call_params.arguments).await
         }
         "project_stats" => execute_project_stats(state, call_params.arguments).await,
-        "project_relocate" => {
-            execute_project_relocate(state, auth, call_params.arguments).await
-        }
+        "project_relocate" => execute_project_relocate(state, auth, call_params.arguments).await,
         "memory_add" => execute_memory_add(state, call_params.arguments).await,
         "memory_search" => execute_memory_search(state, call_params.arguments).await,
         "memory_list" => execute_memory_list(state, call_params.arguments).await,
@@ -860,7 +911,7 @@ async fn handle_tools_call(
         "memory_update" => execute_memory_update(state, call_params.arguments).await,
         "memory_delete" => execute_memory_delete(state, call_params.arguments).await,
         "file_read" => execute_file_read(state, call_params.arguments).await,
-        "setup" => execute_setup(state, call_params.arguments).await,
+        "setup" => execute_setup(state, auth, call_params.arguments).await,
         _ => {
             return JsonRpcResponse::error(
                 id,
@@ -972,7 +1023,7 @@ async fn execute_project_list(
     let projects = db::list_projects(&state.db).await?;
     let filtered: Vec<_> = projects
         .into_iter()
-        .filter(|p| auth.is_admin || accessible.contains(&p.id))
+        .filter(|p| auth.allows_project(&p.id) && (auth.is_admin || accessible.contains(&p.id)))
         .collect();
 
     Ok(serde_json::to_string_pretty(&serde_json::json!({
@@ -2194,7 +2245,11 @@ It also provides a structured workspace layout with directories for concepts, co
     )
 }
 
-async fn execute_setup(state: &AppState, args: Value) -> Result<String> {
+async fn execute_setup(
+    state: &AppState,
+    auth: &crate::middleware::AuthContext,
+    args: Value,
+) -> Result<String> {
     #[derive(Deserialize)]
     struct Params {
         project: Option<String>,
@@ -2412,10 +2467,28 @@ project_stats(project="{slug}")
         Ok(text)
     } else {
         // No project specified -- list available projects
-        let projects = db::list_projects(&state.db).await?;
+        let role = if auth.is_admin { "admin" } else { "member" };
+        let permission_service = crate::services::PermissionService::new(state.db.clone());
+        let accessible: std::collections::HashSet<String> = permission_service
+            .get_accessible_projects(&auth.user_id, role)
+            .await?
+            .into_iter()
+            .collect();
+        let projects: Vec<_> = db::list_projects(&state.db)
+            .await?
+            .into_iter()
+            .filter(|project| {
+                auth.allows_project(&project.id)
+                    && (auth.is_admin || accessible.contains(&project.id))
+            })
+            .collect();
 
         let project_list = if projects.is_empty() {
-            "No projects found. Ask the user to create one via the Fold UI or use `github_project_create` (admin only).".to_string()
+            if auth.is_admin && !auth.is_project_scoped() {
+                "No projects found. Ask the user to create one via the Fold UI or use `github_project_create` (admin only).".to_string()
+            } else {
+                "No accessible projects found.".to_string()
+            }
         } else {
             projects
                 .iter()

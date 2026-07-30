@@ -79,6 +79,24 @@ impl QdrantService {
     /// Maximum backoff delay between retries.
     const MAX_BACKOFF: Duration = Duration::from_secs(10);
 
+    /// Build a client without probing the remote service.
+    ///
+    /// Available only to workspace tests whose routes do not exercise vector
+    /// operations. Production construction must continue to use `new`, which
+    /// verifies connectivity before returning.
+    #[cfg(feature = "test-utils")]
+    pub fn new_unchecked(config: &QdrantConfig) -> Result<Self> {
+        let client = Qdrant::from_url(&config.url)
+            .build()
+            .map_err(|e| Error::VectorStore(format!("Failed to configure Qdrant: {}", e)))?;
+        Ok(Self {
+            inner: Arc::new(QdrantServiceInner {
+                client,
+                prefix: config.collection_prefix.clone(),
+            }),
+        })
+    }
+
     /// Create a new Qdrant service.
     ///
     /// Retries the connection with exponential backoff if Qdrant is not yet

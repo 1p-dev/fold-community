@@ -97,15 +97,13 @@ impl FoldEvent {
             FoldEvent::IndexingCompleted(e) => Some(&e.project_id),
             FoldEvent::JobLog(e) => e.project_id.as_deref(),
             FoldEvent::FileChanged(e) => Some(&e.project_id),
-            // Provider, health, and lifecycle events are global
+            // Provider and health events are global.
             FoldEvent::ProviderAvailable(_) => None,
             FoldEvent::ProviderUnavailable(_) => None,
             FoldEvent::HealthStatusChanged(_) => None,
             FoldEvent::Heartbeat(_) => None,
-            FoldEvent::ProjectCreated(_) => None,
-            FoldEvent::ProjectDeleted(_) => None,
-            // Relocation is scoped to the affected project, so only users with
-            // access are notified (unlike create/delete which are global).
+            FoldEvent::ProjectCreated(e) => Some(&e.project_id),
+            FoldEvent::ProjectDeleted(e) => Some(&e.project_id),
             FoldEvent::ProjectRelocated(e) => Some(&e.project_id),
         }
     }
@@ -118,8 +116,6 @@ impl FoldEvent {
                 | FoldEvent::ProviderUnavailable(_)
                 | FoldEvent::HealthStatusChanged(_)
                 | FoldEvent::Heartbeat(_)
-                | FoldEvent::ProjectCreated(_)
-                | FoldEvent::ProjectDeleted(_)
         )
     }
 

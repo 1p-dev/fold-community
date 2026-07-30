@@ -89,6 +89,26 @@ pub async fn require_project_read(
     // non-admin on slug-addressed requests regardless of their memberships.
     let project = crate::db::get_project_by_id_or_slug(&state.db, &params.project_id).await?;
 
+    // A token scope is a hard intersection with the owning user's authority,
+    // including for administrators. Compare only after resolving a slug to the
+    // canonical project ID and mask out-of-scope projects as not found.
+    if req
+        .extensions()
+        .get::<token_auth::AuthContext>()
+        .is_some_and(|token| !token.allows_project(&project.id))
+    {
+        warn!(
+            user_id = %auth_user.user_id,
+            project_id = %project.id,
+            project_slug = %project.slug,
+            "Access denied: API token does not include project"
+        );
+        return Err(Error::NotFound(format!(
+            "Project not found: {}",
+            params.project_id
+        )));
+    }
+
     let perm_service = PermissionService::new(state.db.clone());
 
     if !perm_service
@@ -177,6 +197,23 @@ pub async fn require_project_write(
     // Same UUID-or-slug resolution as require_project_read; see the note there.
     let project = crate::db::get_project_by_id_or_slug(&state.db, &params.project_id).await?;
 
+    if req
+        .extensions()
+        .get::<token_auth::AuthContext>()
+        .is_some_and(|token| !token.allows_project(&project.id))
+    {
+        warn!(
+            user_id = %auth_user.user_id,
+            project_id = %project.id,
+            project_slug = %project.slug,
+            "Access denied: API token does not include project"
+        );
+        return Err(Error::NotFound(format!(
+            "Project not found: {}",
+            params.project_id
+        )));
+    }
+
     let perm_service = PermissionService::new(state.db.clone());
 
     if auth_user.role != "admin" {
@@ -219,6 +256,14 @@ pub async fn require_project_write(
 /// Checks if the user has the `admin` global role.
 /// Returns 403 Forbidden if the user is not an admin.
 pub async fn require_admin(req: Request<Body>, next: Next) -> Result<Response, Error> {
+    if req
+        .extensions()
+        .get::<token_auth::AuthContext>()
+        .is_some_and(token_auth::AuthContext::is_project_scoped)
+    {
+        return Err(Error::Forbidden);
+    }
+
     let auth_user = req
         .extensions()
         .get::<crate::middleware::AuthUser>()
@@ -231,6 +276,20 @@ pub async fn require_admin(req: Request<Body>, next: Next) -> Result<Response, E
     }
 
     debug!(user_id = %auth_user.user_id, "Admin access granted");
+
+    Ok(next.run(req).await)
+}
+
+/// Reject project-scoped API tokens from global account-management surfaces.
+/// Sessions and unrestricted API tokens are unaffected.
+pub async fn require_unscoped_auth(req: Request<Body>, next: Next) -> Result<Response, Error> {
+    if req
+        .extensions()
+        .get::<token_auth::AuthContext>()
+        .is_some_and(token_auth::AuthContext::is_project_scoped)
+    {
+        return Err(Error::Forbidden);
+    }
 
     Ok(next.run(req).await)
 }

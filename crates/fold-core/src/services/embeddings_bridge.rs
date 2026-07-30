@@ -5,9 +5,10 @@
 
 use std::sync::Arc;
 
+use chrono::Utc;
 use fold_embeddings::{
     default_dimension, default_endpoint, default_model, EmbeddingCallbacks,
-    EmbeddingConfig as BaseEmbeddingConfig, EmbeddingProviderConfig,
+    EmbeddingConfig as BaseEmbeddingConfig, EmbeddingOutput, EmbeddingProviderConfig,
     EmbeddingService as BaseEmbeddingService, RuntimeEmbeddingProvider,
 };
 use serde_json::json;
@@ -16,9 +17,12 @@ use tracing::{info, warn};
 use crate::config::EmbeddingConfig;
 use crate::db::{
     list_enabled_embedding_providers, seed_embedding_providers_from_env,
-    update_embedding_provider_last_used, DbPool, EmbeddingProviderRow,
+    update_embedding_provider_last_used, DbPool, EmbeddingProviderRow, NewProjectTokenUsage,
+    ProjectTokenUsageKind,
 };
 use crate::error::{Error, Result};
+
+use super::token_usage::{estimate_tokens, normalize_token_usage, ReportedTokenUsage};
 
 /// Database-backed callbacks for the embedding service.
 struct DbCallbacks {
@@ -210,12 +214,45 @@ impl EmbeddingService {
             .map_err(|e| Error::Internal(e.to_string()))
     }
 
+    /// Generate embeddings and attribute the successful provider call to one project.
+    pub async fn embed_for_project(
+        &self,
+        project_id: &str,
+        texts: Vec<String>,
+    ) -> Result<Vec<Vec<f32>>> {
+        Self::validate_project_id(project_id)?;
+        let estimated_input = texts.iter().fold(0_i64, |total, text| {
+            total.saturating_add(estimate_tokens(text))
+        });
+        let output = self
+            .inner
+            .embed_with_usage(texts)
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))?;
+        Ok(self
+            .record_scoped_usage(project_id, estimated_input, output)
+            .await)
+    }
+
     /// Generate embedding for a single text.
     pub async fn embed_single(&self, text: &str) -> Result<Vec<f32>> {
         self.inner
             .embed_single(text)
             .await
             .map_err(|e| Error::Internal(e.to_string()))
+    }
+
+    /// Generate one embedding and attribute the successful provider call to one project.
+    pub async fn embed_single_for_project(&self, project_id: &str, text: &str) -> Result<Vec<f32>> {
+        Self::validate_project_id(project_id)?;
+        let output = self
+            .inner
+            .embed_single_with_usage(text)
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))?;
+        Ok(self
+            .record_scoped_usage(project_id, estimate_tokens(text), output)
+            .await)
     }
 
     /// Generate embedding for a single text using search-priority ordering.
@@ -228,6 +265,23 @@ impl EmbeddingService {
             .map_err(|e| Error::Internal(e.to_string()))
     }
 
+    /// Generate one search embedding and attribute it to one canonical project ID.
+    pub async fn embed_single_for_search_for_project(
+        &self,
+        project_id: &str,
+        text: &str,
+    ) -> Result<Vec<f32>> {
+        Self::validate_project_id(project_id)?;
+        let output = self
+            .inner
+            .embed_single_for_search_with_usage(text)
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))?;
+        Ok(self
+            .record_scoped_usage(project_id, estimate_tokens(text), output)
+            .await)
+    }
+
     /// Generate embeddings in batches for large inputs.
     pub async fn embed_batch(
         &self,
@@ -238,6 +292,70 @@ impl EmbeddingService {
             .embed_batch(texts, batch_size)
             .await
             .map_err(|e| Error::Internal(e.to_string()))
+    }
+
+    /// Generate bounded batches and record each successful provider request once.
+    pub async fn embed_batch_for_project(
+        &self,
+        project_id: &str,
+        texts: Vec<String>,
+        batch_size: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        Self::validate_project_id(project_id)?;
+        let batch_size = batch_size.clamp(1, 100);
+        let mut embeddings = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(batch_size) {
+            embeddings.extend(self.embed_for_project(project_id, chunk.to_vec()).await?);
+        }
+        Ok(embeddings)
+    }
+
+    fn validate_project_id(project_id: &str) -> Result<()> {
+        if project_id.trim().is_empty() {
+            Err(Error::InvalidInput(
+                "A canonical project ID is required for token accounting".to_string(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn record_scoped_usage<T>(
+        &self,
+        project_id: &str,
+        estimated_input: i64,
+        output: EmbeddingOutput<T>,
+    ) -> T {
+        if output.provider_used {
+            if let Some(db) = self.db.as_ref() {
+                let usage = normalize_token_usage(
+                    estimated_input,
+                    0,
+                    ReportedTokenUsage {
+                        input_tokens: output.usage.input_tokens,
+                        output_tokens: Some(0),
+                        total_tokens: output.usage.total_tokens,
+                    },
+                );
+                if let Err(error) = crate::db::record_project_token_usage(
+                    db,
+                    NewProjectTokenUsage {
+                        project_id,
+                        kind: ProjectTokenUsageKind::Semantic,
+                        input_tokens: usage.input_tokens,
+                        output_tokens: usage.output_tokens,
+                        total_tokens: usage.total_tokens,
+                        estimated: usage.estimated,
+                        recorded_at: Utc::now(),
+                    },
+                )
+                .await
+                {
+                    warn!(%error, project_id, "Failed to record project semantic token usage");
+                }
+            }
+        }
+        output.value
     }
 }
 
@@ -279,5 +397,16 @@ mod tests {
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].len(), 768);
         assert_eq!(result[1].len(), 768);
+    }
+
+    #[tokio::test]
+    async fn scoped_embedding_requires_a_project_id_before_work_starts() {
+        let service = EmbeddingService::from_config(&test_config()).unwrap();
+        let error = service
+            .embed_single_for_project("", "must not be embedded")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput(_)));
     }
 }

@@ -81,6 +81,7 @@ fn rss_label() -> String {
         .unwrap_or_else(|| "? MB".to_string())
 }
 
+use crate::db::DbPool;
 use crate::error::{Error, Result};
 use crate::models::{MemoryCreate, MemorySource, MemoryType, Project};
 
@@ -226,6 +227,22 @@ pub type ProgressCallback = Box<dyn Fn(usize, usize, &str) + Send + Sync>;
 
 /// Cancellation flag — set to `true` to stop indexing early.
 pub type CancellationFlag = Arc<std::sync::atomic::AtomicBool>;
+
+/// Durable per-job file checkpoint used by force reindex resumptions.
+#[derive(Clone)]
+pub struct IndexJobCheckpoint {
+    db: DbPool,
+    job_id: String,
+}
+
+impl IndexJobCheckpoint {
+    pub fn new(db: DbPool, job_id: impl Into<String>) -> Self {
+        Self {
+            db,
+            job_id: job_id.into(),
+        }
+    }
+}
 
 /// Result of indexing operation
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -485,6 +502,7 @@ impl IndexerService {
         progress: Option<ProgressCallback>,
         cancel: Option<CancellationFlag>,
         force: bool,
+        checkpoint: Option<IndexJobCheckpoint>,
     ) -> Result<IndexResult> {
         let root_path = project
             .root_path
@@ -570,6 +588,7 @@ impl IndexerService {
                 let project = project.clone();
                 let root = root.clone();
                 let author = author.map(String::from);
+                let checkpoint = checkpoint.clone();
 
                 async move {
                     // Check cancellation before processing each file
@@ -586,7 +605,15 @@ impl IndexerService {
                     }
 
                     match self
-                        .index_file_inner(&file_path, &project, &root, author.as_deref(), force)
+                        .index_file_inner(
+                            &file_path,
+                            &project,
+                            &root,
+                            author.as_deref(),
+                            force,
+                            checkpoint.as_ref(),
+                            Some(&cancel),
+                        )
                         .await
                     {
                         Ok(indexed) => {
@@ -637,7 +664,11 @@ impl IndexerService {
         // - only when the walk saw at least one file — an empty walk usually
         //   means a missing mount or broken clone, not an empty project.
         if !cancel.load(Ordering::Relaxed) && !walked_paths.is_empty() {
-            match self.memory_service.list_indexed_file_paths(&project.id).await {
+            match self
+                .memory_service
+                .list_indexed_file_paths(&project.id)
+                .await
+            {
                 Ok(db_paths) => {
                     let orphans: Vec<String> = db_paths
                         .into_iter()
@@ -835,9 +866,10 @@ impl IndexerService {
         root: &Path,
         author: Option<&str>,
         force: bool,
+        checkpoint: Option<&IndexJobCheckpoint>,
     ) -> Result<bool> {
         let _file_permit = self.acquire_file_slot().await;
-        self.index_file_inner(file_path, project, root, author, force)
+        self.index_file_inner(file_path, project, root, author, force, checkpoint, None)
             .await
     }
 
@@ -849,9 +881,35 @@ impl IndexerService {
         root: &Path,
         author: Option<&str>,
         force: bool,
+        checkpoint: Option<&IndexJobCheckpoint>,
+        cancel: Option<&CancellationFlag>,
     ) -> Result<bool> {
-        let content = fs::read_to_string(file_path).await.map_err(|e| {
-            Error::Internal(format!("Failed to read {}: {}", file_path.display(), e))
+        // Resolve symlinks and traversal before reading. Every indexed file
+        // must remain inside the canonical project root, even if an upstream
+        // queue payload was forged or bypassed HTTP validation.
+        let canonical_root = fs::canonicalize(root).await.map_err(|e| {
+            Error::Internal(format!(
+                "Failed to resolve project root {}: {}",
+                root.display(),
+                e
+            ))
+        })?;
+        let canonical_file = fs::canonicalize(file_path).await.map_err(|e| {
+            Error::Internal(format!("Failed to resolve {}: {}", file_path.display(), e))
+        })?;
+        if !canonical_file.starts_with(&canonical_root) {
+            return Err(Error::Validation(format!(
+                "File is outside the project root: {}",
+                file_path.display()
+            )));
+        }
+
+        let content = fs::read_to_string(&canonical_file).await.map_err(|e| {
+            Error::Internal(format!(
+                "Failed to read {}: {}",
+                canonical_file.display(),
+                e
+            ))
         })?;
 
         // Skip files that exceed the hard limit
@@ -860,23 +918,42 @@ impl IndexerService {
             return Ok(false);
         }
 
-        let rel_path = file_path
-            .strip_prefix(root)
-            .unwrap_or(file_path)
+        let rel_path = canonical_file
+            .strip_prefix(&canonical_root)
+            .expect("canonical file containment checked above")
             .to_string_lossy()
             .replace('\\', "/");
 
+        // Calculate content hash before any provider-backed path so a force
+        // job can resume the same file without repeating completed work.
+        let content_hash_value = Self::content_hash(&content);
+        if let Some(checkpoint) = checkpoint {
+            if crate::db::is_job_item_checkpointed(
+                &checkpoint.db,
+                &checkpoint.job_id,
+                "file",
+                &rel_path,
+                &content_hash_value,
+            )
+            .await?
+            {
+                debug!(file = %rel_path, "Skipping completed force-job file checkpoint");
+                return Ok(false);
+            }
+        }
+
         // Handle fold/ directory files specially - they are agent memories with frontmatter
         if rel_path.starts_with("fold/") && rel_path.ends_with(".md") {
-            return self
+            let result = self
                 .index_fold_memory(&content, &rel_path, project, root)
                 .await;
+            if result.is_ok() {
+                Self::record_checkpoint(checkpoint, &rel_path, &content_hash_value).await?;
+            }
+            return result;
         }
 
         let language = Self::detect_language(&rel_path);
-
-        // Calculate content hash for change detection
-        let content_hash_value = Self::content_hash(&content);
 
         // Generate stable memory ID from path (consistent across machines, survives content changes)
         let memory_id = Self::path_hash(&project.slug, &rel_path);
@@ -893,8 +970,15 @@ impl IndexerService {
                 min_chars,
                 "Skipping tiny file, marking as done"
             );
-            self.write_skip_marker(project, &memory_id, &rel_path, &content_hash_value, "tiny_file")
-                .await;
+            self.write_skip_marker(
+                project,
+                &memory_id,
+                &rel_path,
+                &content_hash_value,
+                "tiny_file",
+            )
+            .await;
+            Self::record_checkpoint(checkpoint, &rel_path, &content_hash_value).await?;
             return Ok(false);
         }
 
@@ -977,6 +1061,9 @@ impl IndexerService {
             let wait_start = std::time::Instant::now();
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(POLL_SECS)).await;
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return Ok(false);
+                }
                 if self.llm.is_available().await {
                     break;
                 }
@@ -991,6 +1078,9 @@ impl IndexerService {
 
         // Slowdown gate: waits out an error-burst pause; true = half speed.
         let half_speed = self.throttle_gate().await;
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Ok(false);
+        }
         let llm_work_start = std::time::Instant::now();
 
         // Unified chunk-first indexing: chunk → summarise each chunk → synthesise overall summary.
@@ -1017,7 +1107,28 @@ impl IndexerService {
             tokio::time::sleep(llm_work_start.elapsed()).await;
         }
 
+        if result.is_ok() {
+            Self::record_checkpoint(checkpoint, &rel_path, &content_hash_value).await?;
+        }
         result
+    }
+
+    async fn record_checkpoint(
+        checkpoint: Option<&IndexJobCheckpoint>,
+        rel_path: &str,
+        content_hash: &str,
+    ) -> Result<()> {
+        if let Some(checkpoint) = checkpoint {
+            crate::db::record_job_item_checkpoint(
+                &checkpoint.db,
+                &checkpoint.job_id,
+                "file",
+                rel_path,
+                content_hash,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Write a lightweight "done, nothing to index" record for a file.
@@ -1129,8 +1240,14 @@ impl IndexerService {
         let chunk_ms = chunk_start.elapsed().as_millis() as u64;
         if code_chunks.is_empty() {
             warn!(file = %rel_path, "CHUNK_FAIL: file produced no chunks");
-            self.write_skip_marker(project, memory_id, rel_path, content_hash_value, "no_chunks")
-                .await;
+            self.write_skip_marker(
+                project,
+                memory_id,
+                rel_path,
+                content_hash_value,
+                "no_chunks",
+            )
+            .await;
             return Ok(false);
         }
 
@@ -1194,7 +1311,13 @@ impl IndexerService {
             let combined = {
                 let _summary_permit = self.acquire_summary_slot().await;
                 self.llm
-                    .try_summarize_file_single_batch(contents, rel_path, language, content.len())
+                    .try_summarize_file_single_batch(
+                        &project.id,
+                        contents,
+                        rel_path,
+                        language,
+                        content.len(),
+                    )
                     .await?
             };
             match combined {
@@ -1207,7 +1330,7 @@ impl IndexerService {
                 None => {
                     let _summary_permit = self.acquire_summary_slot().await;
                     self.llm
-                        .summarize_chunks_batch(contents, 0, total_chunks, rel_path)
+                        .summarize_chunks_batch(&project.id, contents, 0, total_chunks, rel_path)
                         .await
                         .map_err(|e| {
                             Error::Llm(format!(
@@ -1230,6 +1353,7 @@ impl IndexerService {
                             let _summary_permit = self.acquire_summary_slot().await;
                             self.llm
                                 .summarize_chunks_batch(
+                                    &project.id,
                                     &contents,
                                     first_index,
                                     total_chunks,
@@ -1289,6 +1413,7 @@ impl IndexerService {
                 let _summary_permit = self.acquire_summary_slot().await;
                 self.llm
                     .summarize_large_file(
+                        &project.id,
                         rel_path,
                         language,
                         &chunk_summaries,

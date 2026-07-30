@@ -8,19 +8,25 @@
 //! - GET /projects/:id - Get project details
 //! - PUT /projects/:id - Update project
 //! - DELETE /projects/:id - Delete project
+//! - PUT /projects/:id/pause - Pause project work
+//! - DELETE /projects/:id/pause - Resume project work
+//! - GET /projects/:id/health - Get fast project health
+//! - GET /projects/:id/token-usage - Get daily project token usage
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     middleware,
     routing::{get, post, put},
     Json, Router,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::middleware::{require_auth, require_project_read, require_project_write};
+use crate::middleware::{
+    require_auth, require_project_read, require_project_write, ProjectAccessContext,
+};
 use crate::util::parse_datetime;
 use crate::{AppState, Error, Result};
 
@@ -29,9 +35,7 @@ use super::normalize_path;
 /// Validate glob patterns for include/exclude lists.
 fn validate_patterns(patterns: &[String]) -> Result<()> {
     if patterns.len() > 200 {
-        return Err(Error::Validation(
-            "Maximum 200 patterns allowed".into(),
-        ));
+        return Err(Error::Validation("Maximum 200 patterns allowed".into()));
     }
     for pattern in patterns {
         if pattern.len() > 500 {
@@ -46,6 +50,25 @@ fn validate_patterns(patterns: &[String]) -> Result<()> {
                 pattern
             )));
         }
+    }
+    Ok(())
+}
+
+/// Accept only normal relative paths for externally supplied file changes.
+fn validate_changed_file_path(path: &str) -> Result<()> {
+    use std::path::Component;
+
+    let candidate = std::path::Path::new(path);
+    if path.trim().is_empty()
+        || candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(Error::Validation(format!(
+            "File path must be a normal path relative to the project root: {}",
+            path
+        )));
     }
     Ok(())
 }
@@ -81,7 +104,9 @@ fn reject_server_state_root_path(is_admin: bool, root_path: &str) -> Result<()> 
     }
     let repos_path = std::path::PathBuf::from(&config.storage.repos_path);
     forbidden.push(normalize_path(
-        std::env::current_dir().unwrap_or_default().join(&repos_path),
+        std::env::current_dir()
+            .unwrap_or_default()
+            .join(&repos_path),
     ));
 
     for f in &forbidden {
@@ -119,6 +144,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/:id", get(get_project))
         .route("/:id/stats", get(get_project_stats))
         .route("/:id/status", get(get_project_status))
+        .route("/:id/health", get(get_project_health))
+        .route("/:id/token-usage", get(get_project_token_usage))
         .route("/:id/jobs", get(crate::api::status::list_project_jobs))
         .route("/:id/branches", get(list_project_branches))
         .layer(middleware::from_fn_with_state(
@@ -130,6 +157,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
     // Project-scoped write routes
     let write_routes = Router::new()
         .route("/:id", put(update_project).delete(delete_project))
+        .route("/:id/pause", put(pause_project).delete(resume_project))
         .route("/:id/reindex", post(reindex_project))
         .route("/:id/sync", post(sync_project))
         .route("/:id/sync-commits", post(sync_commits))
@@ -354,18 +382,22 @@ pub(crate) async fn setup_project_post_creation(
     // No limit: the first sync backfills the entire commit history.
     if project.is_remote() {
         let job_id = crate::models::new_id();
-        match crate::db::create_project_job_deduplicated(
+        match crate::db::admit_project_work(
             &state.db,
             crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::SyncCommits)
                 .with_project(&project.id),
+            crate::db::DeferredWorkIntent::sync_commits(false),
         )
         .await
         {
-            Ok(r) if r.is_created() => {
-                info!(project_slug = %project.slug, job_id, "Queued auto commit sync for new project")
+            Ok(crate::db::ProjectWorkAdmission::Created(job)) => {
+                info!(project_slug = %project.slug, job_id = %job.id, "Queued auto commit sync for new project")
             }
-            Ok(r) => {
-                info!(project_slug = %project.slug, existing_job_id = %r.job().id, "Commit sync already queued for project")
+            Ok(crate::db::ProjectWorkAdmission::AlreadyQueued(job)) => {
+                info!(project_slug = %project.slug, existing_job_id = %job.id, "Commit sync already queued for project")
+            }
+            Ok(crate::db::ProjectWorkAdmission::Deferred(deferred)) => {
+                info!(project_slug = %project.slug, generation = deferred.generation, "Recorded initial commit sync while project is paused")
             }
             Err(e) => {
                 warn!(error = %e, project_slug = %project.slug, "Failed to queue commit sync job")
@@ -374,20 +406,24 @@ pub(crate) async fn setup_project_post_creation(
 
         // Clone and index all files for remote projects
         let reindex_job_id = crate::models::new_id();
-        match crate::db::create_project_job_deduplicated(
+        match crate::db::admit_project_work(
             &state.db,
             crate::db::CreateJob::new(reindex_job_id.clone(), crate::db::JobType::ReindexRepo)
                 .with_project(&project.id),
+            crate::db::DeferredWorkIntent::reindex(false),
         )
         .await
         {
-            Ok(r) if r.is_created() => {
-                info!(project_slug = %project.slug, job_id = reindex_job_id, "Queued initial reindex for new project");
-                reindex_job = Some(r.into_job());
+            Ok(crate::db::ProjectWorkAdmission::Created(job)) => {
+                info!(project_slug = %project.slug, job_id = %job.id, "Queued initial reindex for new project");
+                reindex_job = Some(job);
             }
-            Ok(r) => {
-                info!(project_slug = %project.slug, existing_job_id = %r.job().id, "Reindex already queued for project");
-                reindex_job = Some(r.into_job());
+            Ok(crate::db::ProjectWorkAdmission::AlreadyQueued(job)) => {
+                info!(project_slug = %project.slug, existing_job_id = %job.id, "Reindex already queued for project");
+                reindex_job = Some(job);
+            }
+            Ok(crate::db::ProjectWorkAdmission::Deferred(deferred)) => {
+                info!(project_slug = %project.slug, generation = deferred.generation, "Recorded initial reindex while project is paused");
             }
             Err(e) => {
                 warn!(error = %e, project_slug = %project.slug, "Failed to queue reindex job")
@@ -517,6 +553,194 @@ pub struct MemorySourceCounts {
     pub file: u64,
     pub agent: u64,
     pub git: u64,
+}
+
+// ============================================================================
+// Project Health, Pause and Token Usage Types
+// ============================================================================
+
+/// Request to stop project work at the next safe processing boundary.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct PauseProjectRequest {
+    /// Optional automatic resume time. RFC 3339 timestamps are normalised to UTC.
+    pub until: Option<DateTime<Utc>>,
+}
+
+/// A convenient retained token-usage range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum TokenUsageRangePreset {
+    #[serde(rename = "24h")]
+    Last24Hours,
+    #[serde(rename = "7d")]
+    Last7Days,
+}
+
+impl TokenUsageRangePreset {
+    fn duration(self) -> Duration {
+        match self {
+            Self::Last24Hours => Duration::hours(24),
+            Self::Last7Days => Duration::days(7),
+        }
+    }
+}
+
+/// Query parameters for the dedicated per-project token-usage endpoint.
+#[derive(Debug, Deserialize, Default)]
+pub struct ProjectTokenUsageQuery {
+    /// Explicit half-open UTC range start.
+    pub from: Option<DateTime<Utc>>,
+    /// Explicit half-open UTC range end.
+    pub until: Option<DateTime<Utc>>,
+    /// Shorthand for a rolling range ending now. Defaults to `24h`.
+    pub range: Option<TokenUsageRangePreset>,
+}
+
+/// Query parameters for the fast project health endpoint.
+#[derive(Debug, Deserialize, Default)]
+pub struct ProjectHealthQuery {
+    /// Include daily token usage. Usage is omitted by default to keep this endpoint cheap.
+    #[serde(default)]
+    pub include_usage: bool,
+    /// Explicit token-usage range start. Supplying bounds implies `include_usage=true`.
+    pub from: Option<DateTime<Utc>>,
+    /// Explicit token-usage range end. Supplying bounds implies `include_usage=true`.
+    pub until: Option<DateTime<Utc>>,
+    /// Token-usage range shorthand. Supplying it implies `include_usage=true`.
+    pub range: Option<TokenUsageRangePreset>,
+}
+
+/// Stable, consumer-facing project activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectActivity {
+    Indexing,
+    Waiting,
+    Pausing,
+    Paused,
+    Idle,
+    Error,
+}
+
+/// Stable status key for rendering project health without parsing descriptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectHealthStatus {
+    Ready,
+    Indexing,
+    Waiting,
+    IndexingPausing,
+    IndexingPaused,
+    LlmNotAvailable,
+    SemanticNotAvailable,
+    IndexingError,
+}
+
+/// The state of a project-level pause request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectPausePhase {
+    Active,
+    Pausing,
+    Paused,
+}
+
+/// Work coalesced while a project is paused.
+#[derive(Debug, Serialize)]
+pub struct ProjectDeferredWork {
+    pub files: bool,
+    pub commits: bool,
+    pub full_reindex: bool,
+    pub full_commit_sync: bool,
+}
+
+/// Public pause details. The identity that requested the pause is deliberately private.
+#[derive(Debug, Serialize)]
+pub struct ProjectPauseDetails {
+    pub paused: bool,
+    pub phase: ProjectPausePhase,
+    pub paused_at: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+    pub automatic_resume: bool,
+    pub deferred_work: ProjectDeferredWork,
+}
+
+/// Project identity safe for frequent health polling.
+#[derive(Debug, Serialize)]
+pub struct ProjectHealthIdentity {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+}
+
+/// Active queue totals only. Historical completed jobs are not scanned.
+#[derive(Debug, Serialize)]
+pub struct ProjectHealthQueue {
+    pub pending: u64,
+    pub running: u64,
+    pub retrying: u64,
+    pub paused: u64,
+    pub waiting: u64,
+    pub failed_last_24_hours: u64,
+}
+
+/// Current indexing progress, when the queue has work to report.
+#[derive(Debug, Serialize)]
+pub struct ProjectIndexingHealth {
+    pub in_progress: bool,
+    pub job_id: Option<String>,
+    pub processed_items: Option<u64>,
+    pub total_items: Option<u64>,
+    pub progress_percent: Option<u32>,
+    pub last_indexed_at: Option<DateTime<Utc>>,
+}
+
+/// A sanitised issue that is safe to show to API consumers.
+#[derive(Debug, Serialize)]
+pub struct ProjectHealthIssue {
+    pub status: ProjectHealthStatus,
+    pub description: String,
+}
+
+/// Summarised project errors. Raw job and provider errors are never exposed here.
+#[derive(Debug, Serialize)]
+pub struct ProjectHealthErrors {
+    pub count_last_24_hours: u64,
+    pub last_error_at: Option<DateTime<Utc>>,
+    pub issues: Vec<ProjectHealthIssue>,
+}
+
+/// Fast project health response backed by bounded database queries and in-memory state.
+#[derive(Debug, Serialize)]
+pub struct ProjectHealthResponse {
+    pub project: ProjectHealthIdentity,
+    pub status: ProjectHealthStatus,
+    pub activity: ProjectActivity,
+    pub description: String,
+    pub pause: ProjectPauseDetails,
+    pub queue: ProjectHealthQueue,
+    pub indexing: ProjectIndexingHealth,
+    pub errors: ProjectHealthErrors,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_usage: Option<crate::db::ProjectTokenUsageRange>,
+    pub checked_at: DateTime<Utc>,
+}
+
+/// Response from requesting a project pause.
+#[derive(Debug, Serialize)]
+pub struct PauseProjectResponse {
+    pub project_id: String,
+    pub pause: ProjectPauseDetails,
+    pub description: String,
+}
+
+/// Response from resuming a project.
+#[derive(Debug, Serialize)]
+pub struct ResumeProjectResponse {
+    pub project_id: String,
+    pub resumed_jobs: u64,
+    pub queued_jobs: u64,
+    pub description: String,
 }
 
 // ============================================================================
@@ -713,9 +937,468 @@ pub struct ProjectTimestamps {
     pub last_memory_created_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, sqlx::FromRow)]
+struct ProjectHealthJobCounts {
+    pending: i64,
+    running: i64,
+    retrying: i64,
+    paused: i64,
+    failed_last_24_hours: i64,
+    last_error_at: Option<String>,
+}
+
+impl ProjectHealthJobCounts {
+    fn waiting(&self) -> i64 {
+        self.pending + self.retrying + self.paused
+    }
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct ProjectHealthCurrentJob {
+    id: String,
+    total_items: Option<i32>,
+    processed_items: i32,
+}
+
+fn resolve_token_usage_range(
+    from: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    preset: Option<TokenUsageRangePreset>,
+    now: DateTime<Utc>,
+) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+    if preset.is_some() && (from.is_some() || until.is_some()) {
+        return Err(Error::Validation(
+            "Use either range or explicit from and until values, not both".into(),
+        ));
+    }
+
+    let (from, until) = match (from, until) {
+        (Some(from), Some(until)) => (from, until),
+        (None, None) => {
+            let duration = preset
+                .unwrap_or(TokenUsageRangePreset::Last24Hours)
+                .duration();
+            (now - duration, now)
+        }
+        _ => {
+            return Err(Error::Validation(
+                "Explicit token usage ranges require both from and until".into(),
+            ));
+        }
+    };
+
+    if from >= until {
+        return Err(Error::Validation(
+            "Token usage from must be earlier than until".into(),
+        ));
+    }
+    if until > now {
+        return Err(Error::Validation(
+            "Token usage until cannot be in the future".into(),
+        ));
+    }
+    if until - from > Duration::days(7) {
+        return Err(Error::Validation(
+            "Token usage ranges cannot exceed seven days".into(),
+        ));
+    }
+    if from < now - Duration::days(7) {
+        return Err(Error::Validation(
+            "Token usage is retained for the last seven days".into(),
+        ));
+    }
+
+    Ok((from, until))
+}
+
+async fn get_project_health_jobs(
+    pool: &crate::db::DbPool,
+    project_id: &str,
+) -> Result<(ProjectHealthJobCounts, Option<ProjectHealthCurrentJob>)> {
+    let counts = sqlx::query_as::<_, ProjectHealthJobCounts>(
+        r#"
+        SELECT
+            COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending,
+            COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0) AS running,
+            COALESCE(SUM(CASE WHEN status = 'retry' THEN 1 ELSE 0 END), 0) AS retrying,
+            COALESCE(SUM(CASE WHEN status = 'paused' THEN 1 ELSE 0 END), 0) AS paused,
+            COALESCE(SUM(CASE
+                WHEN status = 'failed'
+                 AND completed_at >= datetime('now', '-24 hours')
+                THEN 1 ELSE 0 END), 0) AS failed_last_24_hours,
+            MAX(CASE
+                WHEN status = 'failed'
+                 AND completed_at >= datetime('now', '-24 hours')
+                THEN completed_at END) AS last_error_at
+        FROM jobs
+        WHERE project_id = ?
+          AND (
+            status IN ('pending', 'running', 'retry', 'paused')
+            OR (
+                status = 'failed'
+                AND completed_at >= datetime('now', '-24 hours')
+            )
+          )
+        "#,
+    )
+    .bind(project_id)
+    .fetch_one(pool);
+
+    let current = sqlx::query_as::<_, ProjectHealthCurrentJob>(
+        r#"
+        SELECT id, total_items, processed_items
+        FROM jobs
+        WHERE project_id = ?
+          AND status IN ('running', 'paused', 'retry', 'pending')
+        ORDER BY
+            CASE status
+                WHEN 'running' THEN 0
+                WHEN 'paused' THEN 1
+                WHEN 'retry' THEN 2
+                ELSE 3
+            END,
+            priority DESC,
+            datetime(created_at) ASC
+        LIMIT 1
+        "#,
+    )
+    .bind(project_id)
+    .fetch_optional(pool);
+
+    let (counts, current) = tokio::try_join!(counts, current)?;
+    Ok((counts, current))
+}
+
+async fn get_optional_project_token_usage(
+    pool: &crate::db::DbPool,
+    project_id: &str,
+    range: Option<(DateTime<Utc>, DateTime<Utc>)>,
+) -> Result<Option<crate::db::ProjectTokenUsageRange>> {
+    match range {
+        Some((from, until)) => Ok(Some(
+            crate::db::get_project_token_usage_daily(pool, project_id, from, until).await?,
+        )),
+        None => Ok(None),
+    }
+}
+
+fn non_negative_u64(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or_default()
+}
+
+fn project_pause_details(
+    state: &crate::db::ProjectPauseState,
+    running_jobs: i64,
+) -> ProjectPauseDetails {
+    let phase = if !state.paused {
+        ProjectPausePhase::Active
+    } else if running_jobs > 0 {
+        ProjectPausePhase::Pausing
+    } else {
+        ProjectPausePhase::Paused
+    };
+
+    ProjectPauseDetails {
+        paused: state.paused,
+        phase,
+        paused_at: if state.paused {
+            state.paused_at.as_deref().map(parse_datetime)
+        } else {
+            None
+        },
+        until: if state.paused {
+            state.paused_until.as_deref().map(parse_datetime)
+        } else {
+            None
+        },
+        automatic_resume: state.paused && state.paused_until.is_some(),
+        deferred_work: ProjectDeferredWork {
+            files: state.deferred_files,
+            commits: state.deferred_commits,
+            full_reindex: state.force_reindex_pending,
+            full_commit_sync: state.force_commit_sync_pending,
+        },
+    }
+}
+
+fn classify_project_health(
+    pause_phase: ProjectPausePhase,
+    jobs: &ProjectHealthJobCounts,
+    llm_available: bool,
+    semantic_available: bool,
+) -> (ProjectHealthStatus, ProjectActivity) {
+    if pause_phase == ProjectPausePhase::Pausing {
+        return (
+            ProjectHealthStatus::IndexingPausing,
+            ProjectActivity::Pausing,
+        );
+    }
+    if pause_phase == ProjectPausePhase::Paused {
+        return (ProjectHealthStatus::IndexingPaused, ProjectActivity::Paused);
+    }
+
+    let activity = if jobs.running > 0 {
+        ProjectActivity::Indexing
+    } else if !llm_available || !semantic_available || jobs.waiting() > 0 {
+        ProjectActivity::Waiting
+    } else if jobs.failed_last_24_hours > 0 {
+        ProjectActivity::Error
+    } else {
+        ProjectActivity::Idle
+    };
+
+    let status = if !llm_available {
+        ProjectHealthStatus::LlmNotAvailable
+    } else if !semantic_available {
+        ProjectHealthStatus::SemanticNotAvailable
+    } else if jobs.running > 0 {
+        ProjectHealthStatus::Indexing
+    } else if jobs.waiting() > 0 {
+        ProjectHealthStatus::Waiting
+    } else if jobs.failed_last_24_hours > 0 {
+        ProjectHealthStatus::IndexingError
+    } else {
+        ProjectHealthStatus::Ready
+    };
+
+    (status, activity)
+}
+
+fn project_health_description(status: ProjectHealthStatus) -> &'static str {
+    match status {
+        ProjectHealthStatus::Ready => "The project is ready.",
+        ProjectHealthStatus::Indexing => "The project is indexing.",
+        ProjectHealthStatus::Waiting => "Indexing is waiting for queued work to start.",
+        ProjectHealthStatus::IndexingPausing => {
+            "Indexing is stopping at the next safe processing boundary."
+        }
+        ProjectHealthStatus::IndexingPaused => {
+            "Indexing is paused. Queued work will keep its position."
+        }
+        ProjectHealthStatus::LlmNotAvailable => {
+            "The language service is unavailable, so indexing cannot continue."
+        }
+        ProjectHealthStatus::SemanticNotAvailable => {
+            "Semantic indexing is unavailable, so indexing cannot continue."
+        }
+        ProjectHealthStatus::IndexingError => {
+            "Indexing stopped after an error. Check the project job logs for details."
+        }
+    }
+}
+
 // ============================================================================
 // Handlers
 // ============================================================================
+
+/// Pause project work at the next safe processing boundary.
+#[axum::debug_handler]
+async fn pause_project(
+    State(state): State<AppState>,
+    Extension(access): Extension<ProjectAccessContext>,
+    request: Option<Json<PauseProjectRequest>>,
+) -> Result<Json<PauseProjectResponse>> {
+    let until = request.and_then(|Json(request)| request.until);
+    if until.is_some_and(|until| until <= Utc::now()) {
+        return Err(Error::Validation(
+            "Pause until must be strictly in the future".into(),
+        ));
+    }
+    let pause =
+        crate::db::set_project_pause(&state.db, &access.project_id, Some(&access.user_id), until)
+            .await?;
+    let (running_jobs,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE project_id = ? AND status = 'running'")
+            .bind(&access.project_id)
+            .fetch_one(&state.db)
+            .await?;
+    let pause = project_pause_details(&pause, running_jobs);
+    let description = match pause.phase {
+        ProjectPausePhase::Pausing => {
+            "Pause requested. In-flight work will stop at the next safe processing boundary."
+        }
+        ProjectPausePhase::Paused => "The project is paused.",
+        ProjectPausePhase::Active => "The project is active.",
+    };
+
+    Ok(Json(PauseProjectResponse {
+        project_id: access.project_id,
+        pause,
+        description: description.into(),
+    }))
+}
+
+/// Resume project work without changing its queue position.
+#[axum::debug_handler]
+async fn resume_project(
+    State(state): State<AppState>,
+    Extension(access): Extension<ProjectAccessContext>,
+) -> Result<Json<ResumeProjectResponse>> {
+    let resumed = crate::db::resume_project(&state.db, &access.project_id).await?;
+
+    Ok(Json(ResumeProjectResponse {
+        project_id: access.project_id,
+        resumed_jobs: resumed.resumed_jobs,
+        queued_jobs: resumed.queued_jobs.len() as u64,
+        description: "The project is active. Queued work can continue from its previous position."
+            .into(),
+    }))
+}
+
+/// Return daily token usage for one authorised project.
+#[axum::debug_handler]
+async fn get_project_token_usage(
+    State(state): State<AppState>,
+    Extension(access): Extension<ProjectAccessContext>,
+    Query(query): Query<ProjectTokenUsageQuery>,
+) -> Result<Json<crate::db::ProjectTokenUsageRange>> {
+    let (from, until) =
+        resolve_token_usage_range(query.from, query.until, query.range, Utc::now())?;
+    let usage =
+        crate::db::get_project_token_usage_daily(&state.db, &access.project_id, from, until)
+            .await?;
+    Ok(Json(usage))
+}
+
+/// Return fast, sanitised health for one authorised project.
+#[axum::debug_handler]
+async fn get_project_health(
+    State(state): State<AppState>,
+    Extension(access): Extension<ProjectAccessContext>,
+    Query(query): Query<ProjectHealthQuery>,
+) -> Result<Json<ProjectHealthResponse>> {
+    let checked_at = Utc::now();
+    let include_usage = query.include_usage
+        || query.from.is_some()
+        || query.until.is_some()
+        || query.range.is_some();
+    let usage_range = if include_usage {
+        Some(resolve_token_usage_range(
+            query.from,
+            query.until,
+            query.range,
+            checked_at,
+        )?)
+    } else {
+        None
+    };
+
+    let database_checks = async {
+        tokio::try_join!(
+            crate::db::get_project(&state.db, &access.project_id),
+            crate::db::get_project_pause(&state.db, &access.project_id),
+            get_project_health_jobs(&state.db, &access.project_id),
+            get_optional_project_token_usage(&state.db, &access.project_id, usage_range),
+        )
+    };
+    let provider_checks =
+        async { tokio::join!(state.llm.is_available(), state.embeddings.has_providers()) };
+    let (database_result, (llm_available, semantic_available)) =
+        tokio::join!(database_checks, provider_checks);
+    let (project, pause_state, (job_counts, current_job), token_usage) = database_result?;
+
+    let pause = project_pause_details(&pause_state, job_counts.running);
+    let (status, activity) =
+        classify_project_health(pause.phase, &job_counts, llm_available, semantic_available);
+
+    let mut issues = Vec::new();
+    if pause.phase == ProjectPausePhase::Pausing {
+        issues.push(ProjectHealthIssue {
+            status: ProjectHealthStatus::IndexingPausing,
+            description: project_health_description(ProjectHealthStatus::IndexingPausing).into(),
+        });
+    } else if pause.phase == ProjectPausePhase::Paused {
+        issues.push(ProjectHealthIssue {
+            status: ProjectHealthStatus::IndexingPaused,
+            description: project_health_description(ProjectHealthStatus::IndexingPaused).into(),
+        });
+    }
+    if !llm_available {
+        issues.push(ProjectHealthIssue {
+            status: ProjectHealthStatus::LlmNotAvailable,
+            description: project_health_description(ProjectHealthStatus::LlmNotAvailable).into(),
+        });
+    }
+    if !semantic_available {
+        issues.push(ProjectHealthIssue {
+            status: ProjectHealthStatus::SemanticNotAvailable,
+            description: project_health_description(ProjectHealthStatus::SemanticNotAvailable)
+                .into(),
+        });
+    }
+    if job_counts.failed_last_24_hours > 0 {
+        let count = non_negative_u64(job_counts.failed_last_24_hours);
+        let noun = if count == 1 { "job has" } else { "jobs have" };
+        issues.push(ProjectHealthIssue {
+            status: ProjectHealthStatus::IndexingError,
+            description: format!(
+                "{count} indexing {noun} failed in the last 24 hours. Check the project job logs for details."
+            ),
+        });
+    }
+
+    let pending = non_negative_u64(job_counts.pending);
+    let running = non_negative_u64(job_counts.running);
+    let retrying = non_negative_u64(job_counts.retrying);
+    let paused_jobs = non_negative_u64(job_counts.paused);
+    let indexing = match current_job {
+        Some(job) => {
+            let processed_items = u64::try_from(job.processed_items).ok();
+            let total_items = job.total_items.and_then(|value| u64::try_from(value).ok());
+            let progress_percent = total_items.and_then(|total| {
+                if total == 0 {
+                    None
+                } else {
+                    Some(((processed_items.unwrap_or_default().min(total) * 100) / total) as u32)
+                }
+            });
+            ProjectIndexingHealth {
+                in_progress: job_counts.running > 0,
+                job_id: Some(job.id),
+                processed_items,
+                total_items,
+                progress_percent,
+                last_indexed_at: project.last_indexed_at.as_deref().map(parse_datetime),
+            }
+        }
+        None => ProjectIndexingHealth {
+            in_progress: false,
+            job_id: None,
+            processed_items: None,
+            total_items: None,
+            progress_percent: None,
+            last_indexed_at: project.last_indexed_at.as_deref().map(parse_datetime),
+        },
+    };
+
+    Ok(Json(ProjectHealthResponse {
+        project: ProjectHealthIdentity {
+            id: project.id,
+            slug: project.slug,
+            name: project.name,
+        },
+        status,
+        activity,
+        description: project_health_description(status).into(),
+        pause,
+        queue: ProjectHealthQueue {
+            pending,
+            running,
+            retrying,
+            paused: paused_jobs,
+            waiting: pending + retrying + paused_jobs,
+            failed_last_24_hours: non_negative_u64(job_counts.failed_last_24_hours),
+        },
+        indexing,
+        errors: ProjectHealthErrors {
+            count_last_24_hours: non_negative_u64(job_counts.failed_last_24_hours),
+            last_error_at: job_counts.last_error_at.as_deref().map(parse_datetime),
+            issues,
+        },
+        token_usage,
+        checked_at,
+    }))
+}
 
 /// List all projects.
 ///
@@ -729,27 +1412,50 @@ async fn list_projects(
     State(state): State<AppState>,
     Query(query): Query<ListProjectsQuery>,
     axum::extract::Extension(auth): axum::extract::Extension<crate::middleware::AuthUser>,
+    token_auth: Option<axum::extract::Extension<crate::middleware::AuthContext>>,
 ) -> Result<Json<ListProjectsResponse>> {
     let limit = query.limit.min(100);
     let name = query.name.as_deref();
     let group = query.group.as_deref();
+    let project_scope = token_auth
+        .as_ref()
+        .and_then(|axum::extract::Extension(token)| token.project_ids.as_deref());
 
     // Fetch projects and count -- admin sees all, non-admin uses permission-aware query
     let (projects, total) = if auth.is_admin() {
         let projects = crate::db::list_projects_filtered(
-            &state.db, name, group, limit as i64, query.offset as i64,
-        ).await?;
-        let total = crate::db::count_projects_filtered(
-            &state.db, name, group,
-        ).await.unwrap_or(0) as u32;
+            &state.db,
+            name,
+            group,
+            project_scope,
+            limit as i64,
+            query.offset as i64,
+        )
+        .await?;
+        let total = crate::db::count_projects_filtered(&state.db, name, group, project_scope)
+            .await
+            .unwrap_or(0) as u32;
         (projects, total)
     } else {
         let projects = crate::db::list_accessible_projects(
-            &state.db, &auth.user_id, name, group, limit as i64, query.offset as i64,
-        ).await?;
+            &state.db,
+            &auth.user_id,
+            name,
+            group,
+            project_scope,
+            limit as i64,
+            query.offset as i64,
+        )
+        .await?;
         let total = crate::db::count_accessible_projects(
-            &state.db, &auth.user_id, name, group,
-        ).await.unwrap_or(0) as u32;
+            &state.db,
+            &auth.user_id,
+            name,
+            group,
+            project_scope,
+        )
+        .await
+        .unwrap_or(0) as u32;
         (projects, total)
     };
 
@@ -818,32 +1524,43 @@ async fn list_projects(
 async fn list_project_groups(
     State(state): State<AppState>,
     axum::extract::Extension(auth): axum::extract::Extension<crate::middleware::AuthUser>,
+    token_auth: Option<axum::extract::Extension<crate::middleware::AuthContext>>,
 ) -> Result<Json<serde_json::Value>> {
-    let groups: Vec<String> = if auth.is_admin() {
-        crate::db::list_project_groups(&state.db).await?
-    } else {
-        let rows: Vec<(String,)> = sqlx::query_as(
-            r#"
-            SELECT DISTINCT p.project_group FROM projects p
-            WHERE p.project_group IS NOT NULL AND p.project_group != ''
-              AND (
-                p.id IN (SELECT project_id FROM project_members WHERE user_id = ?)
-                OR p.id IN (
-                    SELECT pgm.project_id FROM project_group_members pgm
-                    INNER JOIN group_members gm ON pgm.group_id = gm.group_id
-                    WHERE gm.user_id = ?
-                )
-              )
-            ORDER BY p.project_group ASC
-            "#,
-        )
-        .bind(&auth.user_id)
-        .bind(&auth.user_id)
-        .fetch_all(&state.db)
-        .await
-        .map_err(Error::Database)?;
-        rows.into_iter().map(|(g,)| g).collect()
-    };
+    let project_scope = token_auth
+        .as_ref()
+        .and_then(|axum::extract::Extension(token)| token.project_ids.as_deref());
+    let mut sql = String::from(
+        "SELECT DISTINCT p.project_group FROM projects p \
+         WHERE p.project_group IS NOT NULL AND p.project_group != ''",
+    );
+    if !auth.is_admin() {
+        sql.push_str(
+            " AND (p.id IN (SELECT project_id FROM project_members WHERE user_id = ?) \
+             OR p.id IN (SELECT pgm.project_id FROM project_group_members pgm \
+             INNER JOIN group_members gm ON pgm.group_id = gm.group_id WHERE gm.user_id = ?))",
+        );
+    }
+    if let Some(ids) = project_scope {
+        if ids.is_empty() {
+            sql.push_str(" AND 1=0");
+        } else {
+            let placeholders = vec!["?"; ids.len()].join(", ");
+            sql.push_str(&format!(" AND p.id IN ({})", placeholders));
+        }
+    }
+    sql.push_str(" ORDER BY p.project_group ASC");
+
+    let mut query = sqlx::query_as::<_, (String,)>(&sql);
+    if !auth.is_admin() {
+        query = query.bind(&auth.user_id).bind(&auth.user_id);
+    }
+    if let Some(ids) = project_scope {
+        for id in ids {
+            query = query.bind(id);
+        }
+    }
+    let rows = query.fetch_all(&state.db).await.map_err(Error::Database)?;
+    let groups: Vec<String> = rows.into_iter().map(|(group,)| group).collect();
     Ok(Json(serde_json::json!({ "groups": groups })))
 }
 
@@ -857,8 +1574,16 @@ async fn list_project_groups(
 async fn create_project(
     State(state): State<AppState>,
     axum::extract::Extension(auth): axum::extract::Extension<crate::middleware::AuthUser>,
+    token_auth: Option<axum::extract::Extension<crate::middleware::AuthContext>>,
     Json(request): Json<CreateProjectRequest>,
 ) -> Result<Json<ProjectResponse>> {
+    if token_auth
+        .as_ref()
+        .is_some_and(|axum::extract::Extension(token)| token.is_project_scoped())
+    {
+        return Err(Error::Forbidden);
+    }
+
     // Validate slug format
     if !is_valid_slug(&request.slug) {
         return Err(Error::Validation(
@@ -977,12 +1702,8 @@ async fn create_project(
     };
 
     // Serialise include/exclude patterns to JSON for storage
-    let index_patterns = request
-        .include
-        .map(|p| serde_json::to_string(&p).unwrap());
-    let ignore_patterns = request
-        .exclude
-        .map(|p| serde_json::to_string(&p).unwrap());
+    let index_patterns = request.include.map(|p| serde_json::to_string(&p).unwrap());
+    let ignore_patterns = request.exclude.map(|p| serde_json::to_string(&p).unwrap());
 
     // Create project in database
     let input = crate::db::CreateProject {
@@ -1116,12 +1837,8 @@ async fn update_project(
     let patterns_changed = request.include.is_some() || request.exclude.is_some();
 
     // Serialise include/exclude patterns to JSON for storage
-    let index_patterns_json = request
-        .include
-        .map(|p| serde_json::to_string(&p).unwrap());
-    let ignore_patterns_json = request
-        .exclude
-        .map(|p| serde_json::to_string(&p).unwrap());
+    let index_patterns_json = request.include.map(|p| serde_json::to_string(&p).unwrap());
+    let ignore_patterns_json = request.exclude.map(|p| serde_json::to_string(&p).unwrap());
 
     let input = crate::db::UpdateProject {
         slug: None, // Don't allow slug changes via this endpoint
@@ -1138,20 +1855,33 @@ async fn update_project(
 
     // Queue a reindex job when the branch or patterns change
     if branch_changed || patterns_changed {
-        let reason = if branch_changed { "branch change" } else { "pattern change" };
+        let reason = if branch_changed {
+            "branch change"
+        } else {
+            "pattern change"
+        };
         let job_id = crate::models::new_id();
-        match crate::db::create_project_job_deduplicated(
+        match crate::db::admit_project_work(
             &state.db,
-            crate::db::CreateJob::new(job_id, crate::db::JobType::IndexRepo)
+            crate::db::CreateJob::new(job_id, crate::db::JobType::ReindexRepo)
                 .with_project(project.id.clone()),
+            crate::db::DeferredWorkIntent::reindex(false),
         )
         .await
         {
-            Ok(result) if !result.is_created() => {
+            Ok(crate::db::ProjectWorkAdmission::AlreadyQueued(job)) => {
                 tracing::info!(
-                    existing_job_id = %result.job().id,
+                    existing_job_id = %job.id,
                     reason = reason,
-                    "Skipped reindex after {} -- active job already queued", reason
+                    "Merged reindex request after {} into active project work", reason
+                );
+            }
+            Ok(crate::db::ProjectWorkAdmission::Deferred(deferred)) => {
+                tracing::info!(
+                    project_id = %deferred.project_id,
+                    generation = deferred.generation,
+                    reason = reason,
+                    "Recorded reindex request after {} while project is paused", reason
                 );
             }
             Err(e) => {
@@ -2022,10 +2752,7 @@ pub fn members_routes(state: AppState) -> Router<AppState> {
                 .patch(update_member)
                 .delete(remove_member),
         )
-        .layer(middleware::from_fn_with_state(
-            state,
-            require_project_write,
-        ));
+        .layer(middleware::from_fn_with_state(state, require_project_write));
     read.merge(write)
 }
 
@@ -2281,10 +3008,7 @@ pub fn group_members_routes(state: AppState) -> Router<AppState> {
                 .patch(update_group_member)
                 .delete(remove_group_member),
         )
-        .layer(middleware::from_fn_with_state(
-            state,
-            require_project_write,
-        ));
+        .layer(middleware::from_fn_with_state(state, require_project_write));
     read.merge(write)
 }
 
@@ -2517,10 +3241,7 @@ pub fn config_routes(state: AppState) -> Router<AppState> {
         ));
     let write = Router::new()
         .route("/algorithm", put(update_algorithm_config))
-        .layer(middleware::from_fn_with_state(
-            state,
-            require_project_write,
-        ));
+        .layer(middleware::from_fn_with_state(state, require_project_write));
     read.merge(write)
 }
 
@@ -2666,7 +3387,7 @@ async fn update_algorithm_config(
 /// Response for reindex operation.
 #[derive(Debug, Serialize)]
 pub struct ReindexResponse {
-    pub job_id: Uuid,
+    pub job_id: Option<Uuid>,
     pub status: String,
     pub message: String,
 }
@@ -2698,83 +3419,109 @@ async fn reindex_project(
     // re-summarised and re-embedded. Use after chunker/summariser changes.
     let force = body.map(|Json(b)| b.force).unwrap_or(false);
 
-    // Create background job for reindexing (deduplicated per project)
+    // Admit background work without creating a runnable job while paused.
     let job_id = crate::models::new_id();
-    let result = crate::db::create_project_job_deduplicated(
+    let admission = crate::db::admit_project_work(
         &state.db,
         crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::ReindexRepo)
             .with_project(&project.id)
             .with_payload(serde_json::json!({ "force": force })),
+        crate::db::DeferredWorkIntent::reindex(force),
     )
     .await?;
 
-    // A force reindex also resets the commit-sync cursor and queues a full
-    // commit history re-sync, so commit memories are rebuilt alongside files.
+    // A force reindex also records a full commit history sync. The admission
+    // transaction applies the cursor reset when that work becomes runnable.
     if force && project.is_remote() {
-        crate::db::reset_project_sync_cursor(&state.db, &project.id).await?;
-
         let sync_job_id = crate::models::new_id();
-        match crate::db::create_project_job_deduplicated(
+        match crate::db::admit_project_work(
             &state.db,
             crate::db::CreateJob::new(sync_job_id, crate::db::JobType::SyncCommits)
                 .with_project(&project.id)
                 .with_payload(serde_json::json!({ "force": true })),
+            crate::db::DeferredWorkIntent::sync_commits(true),
         )
         .await
         {
-            Ok(r) if r.is_created() => {
+            Ok(crate::db::ProjectWorkAdmission::Created(job)) => {
                 info!(
                     project_slug = %project.slug,
-                    job_id = %r.job().id,
+                    job_id = %job.id,
                     "Queued full commit re-sync alongside force reindex"
                 )
             }
-            Ok(r) => {
+            Ok(crate::db::ProjectWorkAdmission::AlreadyQueued(job)) => {
                 info!(
                     project_slug = %project.slug,
-                    existing_job_id = %r.job().id,
-                    "Commit sync already queued; cursor reset so it will walk the full history"
+                    existing_job_id = %job.id,
+                    "Merged full commit re-sync into active project work"
                 )
             }
+            Ok(crate::db::ProjectWorkAdmission::Deferred(deferred)) => info!(
+                project_slug = %project.slug,
+                generation = deferred.generation,
+                "Recorded full commit re-sync while project is paused"
+            ),
             Err(e) => {
                 warn!(error = %e, project_slug = %project.slug, "Failed to queue commit re-sync for force reindex")
             }
         }
     }
 
-    let job = result.job();
-    let message = if result.is_created() {
-        info!(
-            project_id = %project.id,
-            project_slug = %project.slug,
-            job_id = %job.id,
-            force,
-            "Queued reindex job for project"
-        );
-        if force {
-            format!(
-                "Force reindex job queued for project {} (every file will be re-summarised)",
-                project.slug
-            )
-        } else {
-            format!("Reindex job queued for project {}", project.slug)
+    let (job_id, status, message) = match admission {
+        crate::db::ProjectWorkAdmission::Created(job) => {
+            info!(
+                project_id = %project.id,
+                project_slug = %project.slug,
+                job_id = %job.id,
+                force,
+                "Queued reindex job for project"
+            );
+            let message = if force {
+                format!(
+                    "Force reindex job queued for project {} (every file will be re-summarised)",
+                    project.slug
+                )
+            } else {
+                format!("Reindex job queued for project {}", project.slug)
+            };
+            (Uuid::parse_str(&job.id).ok(), job.status, message)
         }
-    } else {
-        info!(
-            project_id = %project.id,
-            project_slug = %project.slug,
-            existing_job_id = %job.id,
-            "Reindex already queued for project"
-        );
-        format!(
-            "Reindex already in progress for project {} (job {})",
-            project.slug, job.id
-        )
+        crate::db::ProjectWorkAdmission::AlreadyQueued(job) => {
+            info!(
+                project_id = %project.id,
+                project_slug = %project.slug,
+                existing_job_id = %job.id,
+                "Reindex already queued for project"
+            );
+            let message = format!(
+                "Reindex already in progress for project {} (job {})",
+                project.slug, job.id
+            );
+            (Uuid::parse_str(&job.id).ok(), job.status, message)
+        }
+        crate::db::ProjectWorkAdmission::Deferred(deferred) => {
+            info!(
+                project_id = %project.id,
+                project_slug = %project.slug,
+                generation = deferred.generation,
+                force,
+                "Recorded reindex while project is paused"
+            );
+            (
+                None,
+                "paused".to_string(),
+                format!(
+                    "Reindex recorded for project {}; it will run when the project resumes",
+                    project.slug
+                ),
+            )
+        }
     };
 
     Ok(Json(ReindexResponse {
-        job_id: Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4()),
-        status: job.status.clone(),
+        job_id,
+        status,
         message,
     }))
 }
@@ -2797,39 +3544,63 @@ async fn sync_project(
         "local" => {
             // For local projects, just trigger a reindex (file scan)
             let job_id = crate::models::new_id();
-            let result = crate::db::create_project_job_deduplicated(
+            let admission = crate::db::admit_project_work(
                 &state.db,
                 crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::IndexRepo)
                     .with_project(&project.id),
+                crate::db::DeferredWorkIntent::file_changes(),
             )
             .await?;
 
-            let job = result.job();
-            let message = if result.is_created() {
-                info!(
-                    project_id = %project.id,
-                    project_slug = %project.slug,
-                    job_id = %job.id,
-                    "Queued index job for local project"
-                );
-                format!("Scan job queued for local project {}", project.slug)
-            } else {
-                info!(
-                    project_id = %project.id,
-                    project_slug = %project.slug,
-                    existing_job_id = %job.id,
-                    "Index already queued for local project"
-                );
-                format!(
-                    "Index already in progress for project {} (job {})",
-                    project.slug, job.id
-                )
+            let (job_id, message) = match admission {
+                crate::db::ProjectWorkAdmission::Created(job) => {
+                    info!(
+                        project_id = %project.id,
+                        project_slug = %project.slug,
+                        job_id = %job.id,
+                        "Queued index job for local project"
+                    );
+                    (
+                        Uuid::parse_str(&job.id).ok(),
+                        format!("Scan job queued for local project {}", project.slug),
+                    )
+                }
+                crate::db::ProjectWorkAdmission::AlreadyQueued(job) => {
+                    info!(
+                        project_id = %project.id,
+                        project_slug = %project.slug,
+                        existing_job_id = %job.id,
+                        "Index already queued for local project"
+                    );
+                    (
+                        Uuid::parse_str(&job.id).ok(),
+                        format!(
+                            "Index already in progress for project {} (job {})",
+                            project.slug, job.id
+                        ),
+                    )
+                }
+                crate::db::ProjectWorkAdmission::Deferred(deferred) => {
+                    info!(
+                        project_id = %project.id,
+                        project_slug = %project.slug,
+                        generation = deferred.generation,
+                        "Recorded local scan while project is paused"
+                    );
+                    (
+                        None,
+                        format!(
+                            "Scan recorded for {}; it will run when the project resumes",
+                            project.slug
+                        ),
+                    )
+                }
             };
 
             Ok(Json(SyncResponse {
                 project_id: project_uuid,
                 new_commits: 0,
-                job_id: Some(Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4())),
+                job_id,
                 message,
             }))
         }
@@ -2838,63 +3609,93 @@ async fn sync_project(
             // changed files. Commit memories are handled by the SyncCommits
             // job, which tracks its own cursor (projects.sync_cursor).
             let job_id = crate::models::new_id();
-            let result = crate::db::create_project_job_deduplicated(
+            let admission = crate::db::admit_project_work(
                 &state.db,
                 crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::IndexRepo)
                     .with_project(&project.id),
+                crate::db::DeferredWorkIntent::file_changes(),
             )
             .await?;
 
             // Queue a commit sync (deduplicated): picks up everything newer
             // than the cursor, paginating as far back as needed.
             let sync_job_id = crate::models::new_id();
-            match crate::db::create_project_job_deduplicated(
+            match crate::db::admit_project_work(
                 &state.db,
                 crate::db::CreateJob::new(sync_job_id, crate::db::JobType::SyncCommits)
                     .with_project(&project.id),
+                crate::db::DeferredWorkIntent::sync_commits(false),
             )
             .await
             {
-                Ok(r) if r.is_created() => {
-                    info!(project_slug = %project.slug, job_id = %r.job().id, "Queued commit sync for remote project")
+                Ok(crate::db::ProjectWorkAdmission::Created(job)) => {
+                    info!(project_slug = %project.slug, job_id = %job.id, "Queued commit sync for remote project")
                 }
-                Ok(r) => {
-                    info!(project_slug = %project.slug, existing_job_id = %r.job().id, "Commit sync already queued for remote project")
+                Ok(crate::db::ProjectWorkAdmission::AlreadyQueued(job)) => {
+                    info!(project_slug = %project.slug, existing_job_id = %job.id, "Commit sync already queued for remote project")
                 }
+                Ok(crate::db::ProjectWorkAdmission::Deferred(deferred)) => info!(
+                    project_slug = %project.slug,
+                    generation = deferred.generation,
+                    "Recorded commit sync while project is paused"
+                ),
                 Err(e) => {
                     warn!(error = %e, project_slug = %project.slug, "Failed to queue commit sync job")
                 }
             }
 
-            let job = result.job();
-            let message = if result.is_created() {
-                info!(
-                    project_id = %project.id,
-                    project_slug = %project.slug,
-                    job_id = %job.id,
-                    "Queued index job for remote project"
-                );
-                format!(
-                    "Sync queued for {}: file index and commit sync jobs running in background",
-                    project.slug
-                )
-            } else {
-                info!(
-                    project_id = %project.id,
-                    project_slug = %project.slug,
-                    existing_job_id = %job.id,
-                    "Index already queued for remote project"
-                );
-                format!(
-                    "Sync already in progress for {} (job {})",
-                    project.slug, job.id
-                )
+            let (job_id, message) = match admission {
+                crate::db::ProjectWorkAdmission::Created(job) => {
+                    info!(
+                        project_id = %project.id,
+                        project_slug = %project.slug,
+                        job_id = %job.id,
+                        "Queued index job for remote project"
+                    );
+                    (
+                        Uuid::parse_str(&job.id).ok(),
+                        format!(
+                            "Sync queued for {}: file index and commit sync jobs running in background",
+                            project.slug
+                        ),
+                    )
+                }
+                crate::db::ProjectWorkAdmission::AlreadyQueued(job) => {
+                    info!(
+                        project_id = %project.id,
+                        project_slug = %project.slug,
+                        existing_job_id = %job.id,
+                        "Index already queued for remote project"
+                    );
+                    (
+                        Uuid::parse_str(&job.id).ok(),
+                        format!(
+                            "Sync already in progress for {} (job {})",
+                            project.slug, job.id
+                        ),
+                    )
+                }
+                crate::db::ProjectWorkAdmission::Deferred(deferred) => {
+                    info!(
+                        project_id = %project.id,
+                        project_slug = %project.slug,
+                        generation = deferred.generation,
+                        "Recorded remote sync while project is paused"
+                    );
+                    (
+                        None,
+                        format!(
+                            "Sync recorded for {}; it will run when the project resumes",
+                            project.slug
+                        ),
+                    )
+                }
             };
 
             Ok(Json(SyncResponse {
                 project_id: project_uuid,
                 new_commits: 0,
-                job_id: Some(Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4())),
+                job_id,
                 message,
             }))
         }
@@ -2955,6 +3756,10 @@ async fn notify_changes(
         ));
     }
 
+    for file_path in body.changed.iter().chain(&body.removed) {
+        validate_changed_file_path(file_path)?;
+    }
+
     let job_id = crate::models::new_id();
 
     // If no specific files provided, queue a full scan (IndexRepo without file list)
@@ -2969,48 +3774,74 @@ async fn notify_changes(
 
     let total_items = body.changed.len() + body.removed.len();
 
-    let mut create_job =
-        crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::IndexRepo)
-            .with_project(&project.id);
+    let mut create_job = crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::IndexRepo)
+        .with_project(&project.id);
 
     if let Some(payload) = payload {
         create_job = create_job.with_payload(payload);
         create_job = create_job.with_total_items(total_items as i32);
     }
 
-    let result =
-        crate::db::create_project_job_deduplicated(&state.db, create_job).await?;
+    let admission = crate::db::admit_project_work(
+        &state.db,
+        create_job,
+        crate::db::DeferredWorkIntent::file_changes(),
+    )
+    .await?;
 
-    let job = result.job();
-    let message = if result.is_created() {
-        let desc = if total_items > 0 {
-            format!(
-                "{} changed, {} removed",
-                body.changed.len(),
-                body.removed.len()
+    let (job_id, message) = match admission {
+        crate::db::ProjectWorkAdmission::Created(job) => {
+            let desc = if total_items > 0 {
+                format!(
+                    "{} changed, {} removed",
+                    body.changed.len(),
+                    body.removed.len()
+                )
+            } else {
+                "full scan".to_string()
+            };
+            info!(
+                project_id = %project.id,
+                project_slug = %project.slug,
+                job_id = %job.id,
+                files = total_items,
+                "Queued index job from notify-changes ({desc})"
+            );
+            (
+                Uuid::parse_str(&job.id).ok(),
+                format!("Index job queued for {} ({desc})", project.slug),
             )
-        } else {
-            "full scan".to_string()
-        };
-        info!(
-            project_id = %project.id,
-            project_slug = %project.slug,
-            job_id = %job.id,
-            files = total_items,
-            "Queued index job from notify-changes ({desc})"
-        );
-        format!("Index job queued for {} ({desc})", project.slug)
-    } else {
-        info!(
-            project_id = %project.id,
-            project_slug = %project.slug,
-            existing_job_id = %job.id,
-            "Index already queued, skipping notify-changes"
-        );
-        format!(
-            "Index already in progress for {} (job {})",
-            project.slug, job.id
-        )
+        }
+        crate::db::ProjectWorkAdmission::AlreadyQueued(job) => {
+            info!(
+                project_id = %project.id,
+                project_slug = %project.slug,
+                existing_job_id = %job.id,
+                "Merged notify-changes into active project work"
+            );
+            (
+                Uuid::parse_str(&job.id).ok(),
+                format!(
+                    "Changes merged into the active index job for {} (job {})",
+                    project.slug, job.id
+                ),
+            )
+        }
+        crate::db::ProjectWorkAdmission::Deferred(deferred) => {
+            info!(
+                project_id = %project.id,
+                project_slug = %project.slug,
+                generation = deferred.generation,
+                "Recorded notify-changes while project is paused"
+            );
+            (
+                None,
+                format!(
+                    "Changes recorded for {}; indexing will continue when the project resumes",
+                    project.slug
+                ),
+            )
+        }
     };
 
     // Emit SSE event for real-time UI feedback (same as file watcher)
@@ -3025,17 +3856,11 @@ async fn notify_changes(
         );
     }
 
-    Ok(Json(NotifyChangesResponse {
-        job_id: Some(Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4())),
-        message,
-    }))
+    Ok(Json(NotifyChangesResponse { job_id, message }))
 }
 
 /// Build the public `ProjectResponse` (with a live memory count) for a project.
-async fn build_project_response(
-    state: &AppState,
-    project: crate::db::Project,
-) -> ProjectResponse {
+async fn build_project_response(state: &AppState, project: crate::db::Project) -> ProjectResponse {
     let ignored_commit_authors = project
         .ignored_commit_authors
         .as_ref()
@@ -3134,9 +3959,17 @@ struct RelocateResponse {
 async fn relocate_project(
     State(state): State<AppState>,
     axum::extract::Extension(auth): axum::extract::Extension<crate::middleware::AuthUser>,
+    token_auth: Option<axum::extract::Extension<crate::middleware::AuthContext>>,
     Path(id): Path<String>,
     Json(body): Json<RelocateRequest>,
 ) -> Result<Json<RelocateResponse>> {
+    if token_auth
+        .as_ref()
+        .is_some_and(|extension| extension.0.is_project_scoped())
+    {
+        return Err(Error::Forbidden);
+    }
+
     let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
     let outcome = relocate_project_core(
         &state,
@@ -3267,26 +4100,44 @@ pub(crate) async fn relocate_project_core(
     // move are pruned. Also reachable any time via POST /projects/:id/reindex.
     let (job_id, message) = if reindex {
         let new_job_id = crate::models::new_id();
-        let result = crate::db::create_project_job_deduplicated(
+        let admission = crate::db::admit_project_work(
             &state.db,
             crate::db::CreateJob::new(new_job_id, crate::db::JobType::ReindexRepo)
                 .with_project(&updated.id)
                 .with_payload(serde_json::json!({ "force": false })),
+            crate::db::DeferredWorkIntent::reindex(false),
         )
         .await?;
-        let job = result.job();
-        let message = if result.is_created() {
-            format!(
-                "Relocated {} to {}; incremental reconcile queued (job {})",
-                updated.slug, updated.root_path, job.id
-            )
-        } else {
-            format!(
-                "Relocated {} to {}; an index job was already queued (job {})",
-                updated.slug, updated.root_path, job.id
-            )
-        };
-        (Some(job.id.clone()), message)
+        match admission {
+            crate::db::ProjectWorkAdmission::Created(job) => (
+                Some(job.id.clone()),
+                format!(
+                    "Relocated {} to {}; incremental reconcile queued (job {})",
+                    updated.slug, updated.root_path, job.id
+                ),
+            ),
+            crate::db::ProjectWorkAdmission::AlreadyQueued(job) => (
+                Some(job.id.clone()),
+                format!(
+                    "Relocated {} to {}; an index job was already queued (job {})",
+                    updated.slug, updated.root_path, job.id
+                ),
+            ),
+            crate::db::ProjectWorkAdmission::Deferred(deferred) => {
+                info!(
+                    project_id = %updated.id,
+                    generation = deferred.generation,
+                    "Recorded relocate reconcile while project is paused"
+                );
+                (
+                    None,
+                    format!(
+                        "Relocated {} to {}; reconcile recorded for when the project resumes",
+                        updated.slug, updated.root_path
+                    ),
+                )
+            }
+        }
     } else {
         info!(
             project_id = %updated.id,
@@ -3348,54 +4199,76 @@ async fn sync_commits(
     if let Some(limit) = query.limit {
         payload["limit"] = serde_json::json!(limit);
     }
-    let result = crate::db::create_project_job_deduplicated(
+    let admission = crate::db::admit_project_work(
         &state.db,
         crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::SyncCommits)
             .with_project(&project.id)
             .with_payload(payload),
+        crate::db::DeferredWorkIntent::sync_commits(force),
     )
     .await?;
 
-    let job = result.job();
-    let message = if result.is_created() {
-        info!(
-            project_id = %project.id,
-            project_slug = %project.slug,
-            job_id = %job.id,
-            limit = ?query.limit,
-            force,
-            "Queued commit sync job for project"
-        );
-        match (query.limit, force) {
-            (Some(limit), _) => format!(
-                "Commit sync job queued for {} (capped at {} commits)",
-                project.slug, limit
-            ),
-            (None, true) => format!(
-                "Full commit re-sync queued for {} (existing commit memories will be rewritten)",
-                project.slug
-            ),
-            (None, false) => format!(
-                "Commit sync job queued for {} (all commits since last sync)",
-                project.slug
-            ),
+    let (job_id, status, message) = match admission {
+        crate::db::ProjectWorkAdmission::Created(job) => {
+            info!(
+                project_id = %project.id,
+                project_slug = %project.slug,
+                job_id = %job.id,
+                limit = ?query.limit,
+                force,
+                "Queued commit sync job for project"
+            );
+            let message = match (query.limit, force) {
+                (Some(limit), _) => format!(
+                    "Commit sync job queued for {} (capped at {} commits)",
+                    project.slug, limit
+                ),
+                (None, true) => format!(
+                    "Full commit re-sync queued for {} (existing commit memories will be rewritten)",
+                    project.slug
+                ),
+                (None, false) => format!(
+                    "Commit sync job queued for {} (all commits since last sync)",
+                    project.slug
+                ),
+            };
+            (Uuid::parse_str(&job.id).ok(), job.status, message)
         }
-    } else {
-        info!(
-            project_id = %project.id,
-            project_slug = %project.slug,
-            existing_job_id = %job.id,
-            "Commit sync already queued for project"
-        );
-        format!(
-            "Commit sync already in progress for {} (job {})",
-            project.slug, job.id
-        )
+        crate::db::ProjectWorkAdmission::AlreadyQueued(job) => {
+            info!(
+                project_id = %project.id,
+                project_slug = %project.slug,
+                existing_job_id = %job.id,
+                "Commit sync already queued for project"
+            );
+            let message = format!(
+                "Commit sync already in progress for {} (job {})",
+                project.slug, job.id
+            );
+            (Uuid::parse_str(&job.id).ok(), job.status, message)
+        }
+        crate::db::ProjectWorkAdmission::Deferred(deferred) => {
+            info!(
+                project_id = %project.id,
+                project_slug = %project.slug,
+                generation = deferred.generation,
+                force,
+                "Recorded commit sync while project is paused"
+            );
+            (
+                None,
+                "paused".to_string(),
+                format!(
+                    "Commit sync recorded for {}; it will run when the project resumes",
+                    project.slug
+                ),
+            )
+        }
     };
 
     Ok(Json(ReindexResponse {
-        job_id: Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4()),
-        status: job.status.clone(),
+        job_id,
+        status,
         message,
     }))
 }
@@ -3672,12 +4545,159 @@ async fn delete_webhook(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
+
+    fn health_job_counts(
+        pending: i64,
+        running: i64,
+        retrying: i64,
+        paused: i64,
+        failed: i64,
+    ) -> ProjectHealthJobCounts {
+        ProjectHealthJobCounts {
+            pending,
+            running,
+            retrying,
+            paused,
+            failed_last_24_hours: failed,
+            last_error_at: None,
+        }
+    }
+
+    #[test]
+    fn token_usage_ranges_are_unambiguous_and_retention_bounded() {
+        let now = Utc.with_ymd_and_hms(2026, 7, 30, 12, 0, 0).unwrap();
+        let default = resolve_token_usage_range(None, None, None, now).unwrap();
+        assert_eq!(default, (now - Duration::hours(24), now));
+
+        let week =
+            resolve_token_usage_range(None, None, Some(TokenUsageRangePreset::Last7Days), now)
+                .unwrap();
+        assert_eq!(week, (now - Duration::days(7), now));
+
+        assert!(resolve_token_usage_range(
+            Some(now - Duration::hours(1)),
+            Some(now),
+            Some(TokenUsageRangePreset::Last24Hours),
+            now,
+        )
+        .is_err());
+        assert!(
+            resolve_token_usage_range(Some(now - Duration::hours(1)), None, None, now).is_err()
+        );
+        assert!(resolve_token_usage_range(
+            Some(now - Duration::days(8)),
+            Some(now - Duration::days(1)),
+            None,
+            now,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn pause_and_capability_failures_have_stable_precedence() {
+        let running = health_job_counts(0, 1, 0, 0, 1);
+        assert_eq!(
+            classify_project_health(ProjectPausePhase::Paused, &running, false, false),
+            (ProjectHealthStatus::IndexingPaused, ProjectActivity::Paused)
+        );
+        assert_eq!(
+            classify_project_health(ProjectPausePhase::Pausing, &running, false, false),
+            (
+                ProjectHealthStatus::IndexingPausing,
+                ProjectActivity::Pausing
+            )
+        );
+        assert_eq!(
+            classify_project_health(ProjectPausePhase::Active, &running, false, false),
+            (
+                ProjectHealthStatus::LlmNotAvailable,
+                ProjectActivity::Indexing
+            )
+        );
+        assert_eq!(
+            classify_project_health(ProjectPausePhase::Active, &running, true, false),
+            (
+                ProjectHealthStatus::SemanticNotAvailable,
+                ProjectActivity::Indexing
+            )
+        );
+        assert_eq!(
+            classify_project_health(ProjectPausePhase::Active, &running, true, true),
+            (ProjectHealthStatus::Indexing, ProjectActivity::Indexing)
+        );
+
+        let waiting = health_job_counts(1, 0, 1, 0, 0);
+        assert_eq!(
+            classify_project_health(ProjectPausePhase::Active, &waiting, true, true),
+            (ProjectHealthStatus::Waiting, ProjectActivity::Waiting)
+        );
+        let failed = health_job_counts(0, 0, 0, 0, 1);
+        assert_eq!(
+            classify_project_health(ProjectPausePhase::Active, &failed, true, true),
+            (ProjectHealthStatus::IndexingError, ProjectActivity::Error)
+        );
+    }
+
+    #[test]
+    fn health_keys_and_descriptions_are_consumer_safe() {
+        assert_eq!(
+            serde_json::to_value(ProjectHealthStatus::LlmNotAvailable).unwrap(),
+            serde_json::json!("llm_not_available")
+        );
+        assert_eq!(
+            serde_json::to_value(ProjectHealthStatus::SemanticNotAvailable).unwrap(),
+            serde_json::json!("semantic_not_available")
+        );
+        assert_eq!(
+            serde_json::to_value(ProjectHealthStatus::IndexingPaused).unwrap(),
+            serde_json::json!("indexing_paused")
+        );
+
+        for status in [
+            ProjectHealthStatus::Ready,
+            ProjectHealthStatus::Indexing,
+            ProjectHealthStatus::Waiting,
+            ProjectHealthStatus::IndexingPausing,
+            ProjectHealthStatus::IndexingPaused,
+            ProjectHealthStatus::LlmNotAvailable,
+            ProjectHealthStatus::SemanticNotAvailable,
+            ProjectHealthStatus::IndexingError,
+        ] {
+            let description = project_health_description(status).to_ascii_lowercase();
+            for provider_name in ["openai", "anthropic", "claude", "gemini", "ollama"] {
+                assert!(
+                    !description.contains(provider_name),
+                    "description exposed provider name {provider_name}: {description}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn changed_file_paths_must_stay_relative_to_the_project() {
+        assert!(validate_changed_file_path("src/main.rs").is_ok());
+        assert!(validate_changed_file_path("Cargo.toml").is_ok());
+        assert!(validate_changed_file_path("").is_err());
+        assert!(validate_changed_file_path("../other-project/secret.rs").is_err());
+        assert!(validate_changed_file_path("src/../secret.rs").is_err());
+        assert!(validate_changed_file_path("./src/main.rs").is_err());
+        assert!(validate_changed_file_path("/etc/passwd").is_err());
+
+        #[cfg(windows)]
+        {
+            assert!(validate_changed_file_path(r"..\other-project\secret.rs").is_err());
+            assert!(validate_changed_file_path(r"C:\Windows\win.ini").is_err());
+        }
+    }
 
     #[test]
     fn resolve_absolute_root_path_keeps_absolute_and_normalises() {
         // An absolute path is returned normalised (./ and ../ collapsed).
-        let resolved = resolve_absolute_root_path("/data/workspaces/./a/../b/fold");
-        assert_eq!(resolved, std::path::PathBuf::from("/data/workspaces/b/fold"));
+        let cwd = std::env::current_dir().expect("current directory should be available");
+        let input = cwd.join("data/workspaces/./a/../b/fold");
+        let resolved = resolve_absolute_root_path(&input.to_string_lossy());
+        assert_eq!(resolved, cwd.join("data/workspaces/b/fold"));
     }
 
     #[test]

@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::middleware::AuthUser;
+use crate::middleware::{AuthContext, AuthUser};
 use crate::services::PermissionService;
 use crate::util::parse_datetime;
 use crate::{AppState, Error, Result};
@@ -41,9 +41,17 @@ use crate::{AppState, Error, Result};
 async fn check_job_access(
     state: &AppState,
     user: &AuthUser,
+    token: Option<&AuthContext>,
     project_id: Option<&str>,
     write: bool,
 ) -> Result<()> {
+    if token.is_some_and(|token| {
+        project_id
+            .map(|project_id| !token.allows_project(project_id))
+            .unwrap_or_else(|| token.is_project_scoped())
+    }) {
+        return Err(Error::NotFound("Job not found".into()));
+    }
     if user.is_admin() {
         return Ok(());
     }
@@ -52,14 +60,37 @@ async fn check_job_access(
     };
     let perm = PermissionService::new(state.db.clone());
     let allowed = if write {
-        perm.can_write_project(&user.user_id, pid, &user.role).await?
+        perm.can_write_project(&user.user_id, pid, &user.role)
+            .await?
     } else {
-        perm.can_read_project(&user.user_id, pid, &user.role).await?
+        perm.can_read_project(&user.user_id, pid, &user.role)
+            .await?
     };
     if !allowed {
         return Err(Error::Forbidden);
     }
     Ok(())
+}
+
+/// Project IDs whose jobs may be returned to this caller. `None` means an
+/// unrestricted administrator; `Some([])` means no project jobs are visible.
+async fn allowed_job_project_ids(
+    state: &AppState,
+    user: &AuthUser,
+    token: Option<&AuthContext>,
+) -> Result<Option<Vec<String>>> {
+    if user.is_admin() {
+        return Ok(token.and_then(|token| token.project_ids.clone()));
+    }
+
+    let permission_service = PermissionService::new(state.db.clone());
+    let mut project_ids = permission_service
+        .get_accessible_projects(&user.user_id, &user.role)
+        .await?;
+    if let Some(token) = token {
+        project_ids.retain(|project_id| token.allows_project(project_id));
+    }
+    Ok(Some(project_ids))
 }
 
 // Global metrics (simple counters)
@@ -363,7 +394,17 @@ async fn liveness_check() -> StatusCode {
 /// Returns comprehensive status information including
 /// database stats, queue status, and metrics.
 #[axum::debug_handler]
-async fn system_status(State(state): State<AppState>) -> Result<Json<SystemStatusResponse>> {
+async fn system_status(
+    State(state): State<AppState>,
+    token_auth: Option<axum::extract::Extension<AuthContext>>,
+) -> Result<Json<SystemStatusResponse>> {
+    if token_auth
+        .as_ref()
+        .is_some_and(|extension| extension.0.is_project_scoped())
+    {
+        return Err(Error::Forbidden);
+    }
+
     // Calculate actual uptime from startup time
     let uptime_seconds = get_uptime_seconds();
 
@@ -444,14 +485,34 @@ fn parse_status_filter(status: &Option<String>) -> Vec<crate::db::JobStatus> {
 async fn list_jobs(
     State(state): State<AppState>,
     axum::extract::Extension(auth): axum::extract::Extension<AuthUser>,
+    token_auth: Option<axum::extract::Extension<AuthContext>>,
     Query(query): Query<ListJobsQuery>,
 ) -> Result<Json<ListJobsResponse>> {
     // Resolve the optional project filter (id or slug) to a project id
     let project_id = match query.project.as_deref() {
-        Some(p) => Some(crate::db::get_project_by_id_or_slug(&state.db, p).await?.id),
+        Some(p) => {
+            let project = crate::db::get_project_by_id_or_slug(&state.db, p).await?;
+            check_job_access(
+                &state,
+                &auth,
+                token_auth.as_ref().map(|extension| &extension.0),
+                Some(&project.id),
+                false,
+            )
+            .await
+            .map_err(|_| Error::NotFound(format!("Project not found: {}", p)))?;
+            Some(project.id)
+        }
         None => None,
     };
-    list_jobs_impl(state, auth, query, project_id).await
+    list_jobs_impl(
+        state,
+        auth,
+        token_auth.map(|extension| extension.0),
+        query,
+        project_id,
+    )
+    .await
 }
 
 /// List background jobs for one project.
@@ -461,16 +522,25 @@ async fn list_jobs(
 pub(crate) async fn list_project_jobs(
     State(state): State<AppState>,
     axum::extract::Extension(auth): axum::extract::Extension<AuthUser>,
+    token_auth: Option<axum::extract::Extension<AuthContext>>,
     Path(id): Path<String>,
     Query(query): Query<ListJobsQuery>,
 ) -> Result<Json<ListJobsResponse>> {
     let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
-    list_jobs_impl(state, auth, query, Some(project.id)).await
+    list_jobs_impl(
+        state,
+        auth,
+        token_auth.map(|extension| extension.0),
+        query,
+        Some(project.id),
+    )
+    .await
 }
 
 async fn list_jobs_impl(
     state: AppState,
     auth: AuthUser,
+    token: Option<AuthContext>,
     query: ListJobsQuery,
     project_id: Option<String>,
 ) -> Result<Json<ListJobsResponse>> {
@@ -486,40 +556,29 @@ async fn list_jobs_impl(
         .as_ref()
         .and_then(|t| crate::db::JobType::from_str(t));
 
+    let allowed_project_ids = allowed_job_project_ids(&state, &auth, token.as_ref()).await?;
+    let allowed_project_ids = allowed_project_ids.as_deref();
+
     // Fetch jobs and counts in parallel
     let jobs_fut = crate::db::list_jobs(
         &state.db,
         &db_statuses,
         db_job_type,
         project_id.as_deref(),
+        allowed_project_ids,
         limit,
         offset,
     );
-    let total_fut = crate::db::count_jobs(&state.db, &db_statuses, db_job_type, project_id.as_deref());
-    let counts_fut = crate::db::get_job_status_counts(&state.db);
+    let total_fut = crate::db::count_jobs(
+        &state.db,
+        &db_statuses,
+        db_job_type,
+        project_id.as_deref(),
+        allowed_project_ids,
+    );
+    let counts_fut = crate::db::get_job_status_counts(&state.db, allowed_project_ids);
 
     let (jobs, total, counts) = tokio::try_join!(jobs_fut, total_fut, counts_fut)?;
-
-    // Filter to jobs the caller is allowed to see. Admins see every job
-    // (including global jobs with no project_id); non-admins see only
-    // project-scoped jobs whose project they have read access to.
-    let jobs: Vec<_> = if auth.is_admin() {
-        jobs
-    } else {
-        let perm = PermissionService::new(state.db.clone());
-        let accessible: std::collections::HashSet<String> = perm
-            .get_accessible_projects(&auth.user_id, &auth.role)
-            .await?
-            .into_iter()
-            .collect();
-        jobs.into_iter()
-            .filter(|j| match &j.project_id {
-                Some(pid) => accessible.contains(pid),
-                None => false,
-            })
-            .collect()
-    };
-    let total = if auth.is_admin() { total } else { jobs.len() as i64 };
 
     // Collect unique project_ids and look up project names
     let project_ids: Vec<&str> = jobs
@@ -601,11 +660,19 @@ async fn list_jobs_impl(
 async fn get_job(
     State(state): State<AppState>,
     axum::extract::Extension(auth): axum::extract::Extension<AuthUser>,
+    token_auth: Option<axum::extract::Extension<AuthContext>>,
     Path(path): Path<JobPath>,
 ) -> Result<Json<JobInfo>> {
     let job_id = path.job_id.to_string();
     let job = crate::db::get_job(&state.db, &job_id).await?;
-    check_job_access(&state, &auth, job.project_id.as_deref(), false).await?;
+    check_job_access(
+        &state,
+        &auth,
+        token_auth.as_ref().map(|extension| &extension.0),
+        job.project_id.as_deref(),
+        false,
+    )
+    .await?;
 
     let project_name = if let Some(ref pid) = job.project_id {
         crate::db::get_project(&state.db, pid)
@@ -694,6 +761,7 @@ fn default_logs_limit() -> u32 {
 async fn get_job_logs(
     State(state): State<AppState>,
     axum::extract::Extension(auth): axum::extract::Extension<AuthUser>,
+    token_auth: Option<axum::extract::Extension<AuthContext>>,
     Path(path): Path<JobPath>,
     Query(query): Query<JobLogsQuery>,
 ) -> Result<Json<JobLogsResponse>> {
@@ -701,7 +769,14 @@ async fn get_job_logs(
 
     // Verify job exists AND caller has read access on the job's project.
     let job = crate::db::get_job(&state.db, &job_id).await?;
-    check_job_access(&state, &auth, job.project_id.as_deref(), false).await?;
+    check_job_access(
+        &state,
+        &auth,
+        token_auth.as_ref().map(|extension| &extension.0),
+        job.project_id.as_deref(),
+        false,
+    )
+    .await?;
 
     // Get logs with optional level filter
     let logs = if let Some(level_str) = query.level {
@@ -749,13 +824,21 @@ async fn get_job_logs(
 async fn cancel_job(
     State(state): State<AppState>,
     axum::extract::Extension(auth): axum::extract::Extension<AuthUser>,
+    token_auth: Option<axum::extract::Extension<AuthContext>>,
     Path(path): Path<JobPath>,
 ) -> Result<Json<JobInfo>> {
     let job_id = path.job_id.to_string();
     // Look up the job first so we can check access BEFORE cancelling.
     // Without this, any authenticated user could cancel any job by id.
     let existing = crate::db::get_job(&state.db, &job_id).await?;
-    check_job_access(&state, &auth, existing.project_id.as_deref(), true).await?;
+    check_job_access(
+        &state,
+        &auth,
+        token_auth.as_ref().map(|extension| &extension.0),
+        existing.project_id.as_deref(),
+        true,
+    )
+    .await?;
     let job = crate::db::cancel_job(&state.db, &job_id).await?;
 
     let project_name = if let Some(ref pid) = job.project_id {

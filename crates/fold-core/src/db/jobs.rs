@@ -22,6 +22,9 @@ const BASE_RETRY_DELAY_SECS: i64 = 60;
 /// Maximum retry delay in seconds (1 hour)
 const MAX_RETRY_DELAY_SECS: i64 = 3600;
 
+pub const JOB_BLOCKED_PROVIDER_UNAVAILABLE: &str = "provider_unavailable";
+pub const JOB_BLOCKED_PROJECT_PAUSED: &str = "project_paused";
+
 // ============================================================================
 // Job Types
 // ============================================================================
@@ -151,6 +154,7 @@ pub struct Job {
     pub locked_by: Option<String>, // Worker ID that claimed it
     pub scheduled_at: Option<String>, // For delayed jobs
     pub last_error: Option<String>, // Last error message for retries
+    pub blocked_reason: Option<String>, // Why a paused job is blocked
 }
 
 impl Job {
@@ -473,13 +477,27 @@ pub async fn claim_job(pool: &DbPool, worker_id: &str) -> Result<Option<Job>> {
             locked_at = datetime('now'),
             locked_by = ?
         WHERE id = (
-            SELECT id FROM jobs
-            WHERE status IN ('pending', 'retry')
-            AND (scheduled_at IS NULL OR datetime(scheduled_at) <= datetime('now'))
-            ORDER BY priority DESC, created_at ASC
+            SELECT candidate.id FROM jobs AS candidate
+            WHERE candidate.status IN ('pending', 'retry')
+            AND (candidate.scheduled_at IS NULL OR datetime(candidate.scheduled_at) <= datetime('now'))
+            AND NOT EXISTS (
+                SELECT 1 FROM project_runtime_state AS runtime
+                WHERE runtime.project_id = candidate.project_id
+                  AND runtime.paused_at IS NOT NULL
+                  AND (runtime.paused_until IS NULL
+                       OR julianday(runtime.paused_until) > julianday('now'))
+            )
+            ORDER BY candidate.priority DESC, candidate.created_at ASC
             LIMIT 1
         )
         AND status IN ('pending', 'retry')
+        AND NOT EXISTS (
+            SELECT 1 FROM project_runtime_state AS runtime
+            WHERE runtime.project_id = jobs.project_id
+              AND runtime.paused_at IS NOT NULL
+              AND (runtime.paused_until IS NULL
+                   OR julianday(runtime.paused_until) > julianday('now'))
+        )
         RETURNING *
         "#,
     )
@@ -505,14 +523,28 @@ pub async fn claim_non_indexing_job(pool: &DbPool, worker_id: &str) -> Result<Op
             locked_at = datetime('now'),
             locked_by = ?
         WHERE id = (
-            SELECT id FROM jobs
-            WHERE status IN ('pending', 'retry')
-            AND type NOT IN ('index_repo', 'reindex_repo')
-            AND (scheduled_at IS NULL OR datetime(scheduled_at) <= datetime('now'))
-            ORDER BY priority DESC, created_at ASC
+            SELECT candidate.id FROM jobs AS candidate
+            WHERE candidate.status IN ('pending', 'retry')
+            AND candidate.type NOT IN ('index_repo', 'reindex_repo')
+            AND (candidate.scheduled_at IS NULL OR datetime(candidate.scheduled_at) <= datetime('now'))
+            AND NOT EXISTS (
+                SELECT 1 FROM project_runtime_state AS runtime
+                WHERE runtime.project_id = candidate.project_id
+                  AND runtime.paused_at IS NOT NULL
+                  AND (runtime.paused_until IS NULL
+                       OR julianday(runtime.paused_until) > julianday('now'))
+            )
+            ORDER BY candidate.priority DESC, candidate.created_at ASC
             LIMIT 1
         )
         AND status IN ('pending', 'retry')
+        AND NOT EXISTS (
+            SELECT 1 FROM project_runtime_state AS runtime
+            WHERE runtime.project_id = jobs.project_id
+              AND runtime.paused_at IS NOT NULL
+              AND (runtime.paused_until IS NULL
+                   OR julianday(runtime.paused_until) > julianday('now'))
+        )
         RETURNING *
         "#,
     )
@@ -535,6 +567,13 @@ pub async fn claim_job_by_id(pool: &DbPool, job_id: &str, worker_id: &str) -> Re
             locked_by = ?
         WHERE id = ?
         AND status IN ('pending', 'retry')
+        AND NOT EXISTS (
+            SELECT 1 FROM project_runtime_state AS runtime
+            WHERE runtime.project_id = jobs.project_id
+              AND runtime.paused_at IS NOT NULL
+              AND (runtime.paused_until IS NULL
+                   OR julianday(runtime.paused_until) > julianday('now'))
+        )
         RETURNING *
         "#,
     )
@@ -564,6 +603,24 @@ pub async fn release_job(pool: &DbPool, job_id: &str) -> Result<Job> {
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| Error::NotFound(format!("Job not found or not running: {}", job_id)))
+}
+
+/// Return an owned attempt to the queue without changing its job identity.
+pub async fn yield_job_owned(pool: &DbPool, job_id: &str, worker_id: &str) -> Result<Option<Job>> {
+    sqlx::query_as::<_, Job>(
+        r#"
+        UPDATE jobs SET
+            status = 'pending', locked_at = NULL, locked_by = NULL,
+            scheduled_at = NULL
+        WHERE id = ? AND status = 'running' AND locked_by = ?
+        RETURNING *
+        "#,
+    )
+    .bind(job_id)
+    .bind(worker_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(Error::Database)
 }
 
 /// Schedule a job for retry with exponential backoff.
@@ -605,6 +662,67 @@ pub async fn retry_job(pool: &DbPool, job_id: &str, error: &str) -> Result<Optio
     .map_err(Error::Database)?;
 
     Ok(job)
+}
+
+/// Retry a job only while it is still owned by the calling worker.
+///
+/// This compare-and-set prevents a late worker result from reviving a job that
+/// was cancelled or paused at a safe boundary.
+pub async fn retry_job_owned(
+    pool: &DbPool,
+    job_id: &str,
+    worker_id: &str,
+    error: &str,
+) -> Result<Option<Job>> {
+    let Some(job) = get_job_optional(pool, job_id).await? else {
+        return Ok(None);
+    };
+    if job.status != "running" || job.locked_by.as_deref() != Some(worker_id) {
+        return Ok(None);
+    }
+
+    let retry_count = job.retry_count.unwrap_or(0);
+    let max_retries = job.max_retries.unwrap_or(3);
+    if retry_count >= max_retries {
+        return sqlx::query_as::<_, Job>(
+            r#"
+            UPDATE jobs SET
+                status = 'failed', completed_at = datetime('now'),
+                locked_at = NULL, locked_by = NULL, scheduled_at = NULL,
+                error = ?, last_error = ?, blocked_reason = NULL
+            WHERE id = ? AND status = 'running' AND locked_by = ?
+            RETURNING *
+            "#,
+        )
+        .bind(error)
+        .bind(error)
+        .bind(job_id)
+        .bind(worker_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(Error::Database);
+    }
+
+    let delay_secs =
+        (BASE_RETRY_DELAY_SECS * 2_i64.pow(retry_count as u32)).min(MAX_RETRY_DELAY_SECS);
+    sqlx::query_as::<_, Job>(
+        r#"
+        UPDATE jobs SET
+            status = 'retry', retry_count = COALESCE(retry_count, 0) + 1,
+            last_error = ?, blocked_reason = NULL,
+            scheduled_at = datetime('now', '+' || ? || ' seconds'),
+            locked_at = NULL, locked_by = NULL
+        WHERE id = ? AND status = 'running' AND locked_by = ?
+        RETURNING *
+        "#,
+    )
+    .bind(error)
+    .bind(delay_secs)
+    .bind(job_id)
+    .bind(worker_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(Error::Database)
 }
 
 /// Result of recovering orphaned running jobs during server startup.
@@ -723,8 +841,8 @@ pub async fn update_job_progress(
     sqlx::query_as::<_, Job>(
         r#"
         UPDATE jobs SET
-            processed_items = ?,
-            failed_items = ?
+            processed_items = MAX(processed_items, ?),
+            failed_items = MAX(failed_items, ?)
         WHERE id = ?
         RETURNING *
         "#,
@@ -751,9 +869,9 @@ pub async fn update_job_progress_with_total(
     sqlx::query_as::<_, Job>(
         r#"
         UPDATE jobs SET
-            processed_items = ?,
-            failed_items = ?,
-            total_items = ?
+            processed_items = MAX(processed_items, ?),
+            failed_items = MAX(failed_items, ?),
+            total_items = MAX(COALESCE(total_items, 0), ?)
         WHERE id = ?
         RETURNING *
         "#,
@@ -835,6 +953,31 @@ pub async fn complete_job(pool: &DbPool, id: &str, result: Option<&JobResult>) -
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| Error::NotFound(format!("Job not found: {}", id)))
+}
+
+/// Complete a job only if the caller still owns its running attempt.
+pub async fn complete_job_owned(
+    pool: &DbPool,
+    id: &str,
+    worker_id: &str,
+    result: Option<&JobResult>,
+) -> Result<Option<Job>> {
+    let result_json = result.map(|value| serde_json::to_string(value).unwrap_or_default());
+    sqlx::query_as::<_, Job>(
+        r#"
+        UPDATE jobs SET
+            status = 'completed', completed_at = datetime('now'),
+            locked_at = NULL, locked_by = NULL, result = ?, blocked_reason = NULL
+        WHERE id = ? AND status = 'running' AND locked_by = ?
+        RETURNING *
+        "#,
+    )
+    .bind(result_json)
+    .bind(id)
+    .bind(worker_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(Error::Database)
 }
 
 /// Fail a job permanently (no more retries).
@@ -937,6 +1080,7 @@ pub async fn pause_job(pool: &DbPool, id: &str, reason: &str) -> Result<Job> {
         UPDATE jobs SET
             status = 'paused',
             last_error = ?,
+            blocked_reason = ?,
             locked_at = NULL,
             locked_by = NULL
         WHERE id = ?
@@ -945,10 +1089,69 @@ pub async fn pause_job(pool: &DbPool, id: &str, reason: &str) -> Result<Job> {
         "#,
     )
     .bind(reason)
+    .bind(JOB_BLOCKED_PROVIDER_UNAVAILABLE)
     .bind(id)
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| Error::NotFound(format!("Job not found or not running: {}", id)))
+}
+
+/// Pause a provider-blocked job only while the caller owns its running attempt.
+pub async fn pause_job_owned(
+    pool: &DbPool,
+    id: &str,
+    worker_id: &str,
+    reason: &str,
+) -> Result<Option<Job>> {
+    sqlx::query_as::<_, Job>(
+        r#"
+        UPDATE jobs SET
+            status = 'paused', last_error = ?, blocked_reason = ?,
+            locked_at = NULL, locked_by = NULL
+        WHERE id = ? AND status = 'running' AND locked_by = ?
+        RETURNING *
+        "#,
+    )
+    .bind(reason)
+    .bind(JOB_BLOCKED_PROVIDER_UNAVAILABLE)
+    .bind(id)
+    .bind(worker_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(Error::Database)
+}
+
+/// Yield an owned running job because its project is effectively paused.
+///
+/// The pause predicate is checked in the same statement as the transition, so
+/// a timed or explicit resume racing this boundary lets the worker continue.
+pub async fn pause_job_for_project(
+    pool: &DbPool,
+    id: &str,
+    worker_id: &str,
+) -> Result<Option<Job>> {
+    sqlx::query_as::<_, Job>(
+        r#"
+        UPDATE jobs SET
+            status = 'paused', last_error = 'Indexing paused by project',
+            blocked_reason = ?, locked_at = NULL, locked_by = NULL
+        WHERE id = ? AND status = 'running' AND locked_by = ?
+          AND EXISTS (
+              SELECT 1 FROM project_runtime_state AS runtime
+              WHERE runtime.project_id = jobs.project_id
+                AND runtime.paused_at IS NOT NULL
+                AND (runtime.paused_until IS NULL
+                     OR julianday(runtime.paused_until) > julianday('now'))
+          )
+        RETURNING *
+        "#,
+    )
+    .bind(JOB_BLOCKED_PROJECT_PAUSED)
+    .bind(id)
+    .bind(worker_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(Error::Database)
 }
 
 /// Resume all paused jobs (when providers become available).
@@ -958,10 +1161,12 @@ pub async fn resume_paused_jobs(pool: &DbPool) -> Result<u64> {
         r#"
         UPDATE jobs SET
             status = 'pending',
-            last_error = NULL
-        WHERE status = 'paused'
+            last_error = NULL,
+            blocked_reason = NULL
+        WHERE status = 'paused' AND blocked_reason = ?
         "#,
     )
+    .bind(JOB_BLOCKED_PROVIDER_UNAVAILABLE)
     .execute(pool)
     .await?;
 
@@ -974,13 +1179,22 @@ pub async fn resume_job(pool: &DbPool, id: &str) -> Result<Job> {
         r#"
         UPDATE jobs SET
             status = 'pending',
-            last_error = NULL
+            last_error = NULL,
+            blocked_reason = NULL
         WHERE id = ?
-        AND status = 'paused'
+        AND status = 'paused' AND blocked_reason = ?
+        AND NOT EXISTS (
+            SELECT 1 FROM project_runtime_state AS runtime
+            WHERE runtime.project_id = jobs.project_id
+              AND runtime.paused_at IS NOT NULL
+              AND (runtime.paused_until IS NULL
+                   OR julianday(runtime.paused_until) > julianday('now'))
+        )
         RETURNING *
         "#,
     )
     .bind(id)
+    .bind(JOB_BLOCKED_PROVIDER_UNAVAILABLE)
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| Error::NotFound(format!("Job not found or not paused: {}", id)))
@@ -1099,6 +1313,7 @@ pub async fn list_jobs(
     statuses: &[JobStatus],
     job_type: Option<JobType>,
     project_id: Option<&str>,
+    allowed_project_ids: Option<&[String]>,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Job>> {
@@ -1121,6 +1336,16 @@ pub async fn list_jobs(
     if let Some(pid) = project_id {
         conditions.push("project_id = ?".to_string());
         bindings.push(pid.to_string());
+    }
+
+    if let Some(ids) = allowed_project_ids {
+        if ids.is_empty() {
+            conditions.push("1=0".to_string());
+        } else {
+            let placeholders = vec!["?"; ids.len()].join(", ");
+            conditions.push(format!("project_id IN ({})", placeholders));
+            bindings.extend(ids.iter().cloned());
+        }
     }
 
     let where_clause = if conditions.is_empty() {
@@ -1375,6 +1600,7 @@ pub async fn count_jobs(
     statuses: &[JobStatus],
     job_type: Option<JobType>,
     project_id: Option<&str>,
+    allowed_project_ids: Option<&[String]>,
 ) -> Result<i64> {
     let mut conditions = Vec::new();
     let mut bindings: Vec<String> = Vec::new();
@@ -1395,6 +1621,16 @@ pub async fn count_jobs(
     if let Some(pid) = project_id {
         conditions.push("project_id = ?".to_string());
         bindings.push(pid.to_string());
+    }
+
+    if let Some(ids) = allowed_project_ids {
+        if ids.is_empty() {
+            conditions.push("1=0".to_string());
+        } else {
+            let placeholders = vec!["?"; ids.len()].join(", ");
+            conditions.push(format!("project_id IN ({})", placeholders));
+            bindings.extend(ids.iter().cloned());
+        }
     }
 
     let where_clause = if conditions.is_empty() {
@@ -1428,16 +1664,28 @@ pub struct JobStatusCounts {
 }
 
 /// Get all job status counts in a single query.
-pub async fn get_job_status_counts(pool: &DbPool) -> Result<JobStatusCounts> {
-    let rows: Vec<(String, i64)> = sqlx::query_as(
-        r#"
-        SELECT status, COUNT(*) as cnt
-        FROM jobs
-        GROUP BY status
-        "#,
-    )
-    .fetch_all(pool)
-    .await?;
+pub async fn get_job_status_counts(
+    pool: &DbPool,
+    allowed_project_ids: Option<&[String]>,
+) -> Result<JobStatusCounts> {
+    let mut sql = String::from("SELECT status, COUNT(*) as cnt FROM jobs");
+    if let Some(ids) = allowed_project_ids {
+        if ids.is_empty() {
+            sql.push_str(" WHERE 1=0");
+        } else {
+            let placeholders = vec!["?"; ids.len()].join(", ");
+            sql.push_str(&format!(" WHERE project_id IN ({})", placeholders));
+        }
+    }
+    sql.push_str(" GROUP BY status");
+
+    let mut query = sqlx::query_as::<_, (String, i64)>(&sql);
+    if let Some(ids) = allowed_project_ids {
+        for id in ids {
+            query = query.bind(id);
+        }
+    }
+    let rows = query.fetch_all(pool).await?;
 
     let mut counts = JobStatusCounts {
         total: 0,

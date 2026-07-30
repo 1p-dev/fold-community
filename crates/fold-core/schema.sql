@@ -69,6 +69,32 @@ CREATE INDEX IF NOT EXISTS idx_projects_provider ON projects(provider);
 CREATE INDEX IF NOT EXISTS idx_projects_name ON projects(name);
 CREATE INDEX IF NOT EXISTS idx_projects_group ON projects(project_group);
 
+-- Durable project execution control. A row is created lazily for each project.
+-- Work generations coalesce changes while paused without growing the job queue.
+CREATE TABLE IF NOT EXISTS project_runtime_state (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    paused_at TEXT,
+    paused_until TEXT,
+    paused_by TEXT,
+    pause_version INTEGER NOT NULL DEFAULT 0,
+    file_generation INTEGER NOT NULL DEFAULT 0,
+    file_completed_generation INTEGER NOT NULL DEFAULT 0,
+    file_force_generation INTEGER NOT NULL DEFAULT 0,
+    commit_generation INTEGER NOT NULL DEFAULT 0,
+    commit_completed_generation INTEGER NOT NULL DEFAULT 0,
+    commit_force_generation INTEGER NOT NULL DEFAULT 0,
+    commit_limit INTEGER,
+    commit_unbounded INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_runtime_pause_due
+    ON project_runtime_state(paused_until)
+    WHERE paused_at IS NOT NULL AND paused_until IS NOT NULL;
+
+INSERT OR IGNORE INTO project_runtime_state (project_id)
+SELECT id FROM projects;
+
 -- ============================================================================
 -- Memories (simplified - content stored in fold/)
 -- ============================================================================
@@ -129,6 +155,25 @@ CREATE INDEX IF NOT EXISTS idx_memories_hash ON memories(content_hash);
 CREATE INDEX IF NOT EXISTS idx_memories_file ON memories(project_id, file_path);
 
 -- ============================================================================
+-- Per-project provider token usage (seven-day rolling retention)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS project_token_usage_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    usage_kind TEXT NOT NULL CHECK (usage_kind IN ('llm', 'semantic')),
+    input_tokens INTEGER NOT NULL CHECK (input_tokens >= 0),
+    output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
+    total_tokens INTEGER NOT NULL CHECK (total_tokens >= 0),
+    estimated INTEGER NOT NULL DEFAULT 0 CHECK (estimated IN (0, 1)),
+    recorded_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_token_usage_project_time
+    ON project_token_usage_events(project_id, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_project_token_usage_recorded_at
+    ON project_token_usage_events(recorded_at);
+
+-- ============================================================================
 -- Memory Links (for holographic context reconstruction)
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS memory_links (
@@ -174,6 +219,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     max_retries INTEGER,
     retry_count INTEGER,
     last_error TEXT,
+    blocked_reason TEXT,              -- 'provider_unavailable' | 'project_paused'
     error TEXT,
 
     -- Scheduling
@@ -190,7 +236,23 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 CREATE INDEX IF NOT EXISTS idx_jobs_project ON jobs(project_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_project_status ON jobs(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_jobs_project_status_completed_at
+    ON jobs(project_id, status, completed_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_priority ON jobs(priority, created_at);
+
+-- Safe-boundary checkpoints let force jobs resume without repeating provider work.
+CREATE TABLE IF NOT EXISTS job_item_checkpoints (
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    item_kind TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    completed_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (job_id, item_kind, item_key, input_hash)
+);
+
+CREATE INDEX IF NOT EXISTS idx_job_item_checkpoints_job
+    ON job_item_checkpoints(job_id);
 
 -- ============================================================================
 -- Job Logs

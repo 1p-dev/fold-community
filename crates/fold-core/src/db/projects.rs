@@ -291,7 +291,8 @@ pub struct MetadataRepoConfig {
 
 /// Create a new project.
 pub async fn create_project(pool: &DbPool, input: CreateProject) -> Result<Project> {
-    sqlx::query_as::<_, Project>(
+    let mut tx = pool.begin().await?;
+    let project = sqlx::query_as::<_, Project>(
         r#"
         INSERT INTO projects (id, slug, name, description, provider, root_path, remote_owner, remote_repo, remote_branch, access_token, connected_account_id, project_group, index_patterns, ignore_patterns)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -312,14 +313,20 @@ pub async fn create_project(pool: &DbPool, input: CreateProject) -> Result<Proje
     .bind(&input.project_group)
     .bind(&input.index_patterns)
     .bind(&input.ignore_patterns)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| match e {
         sqlx::Error::Database(ref db_err) if db_err.is_unique_violation() => {
             Error::AlreadyExists(format!("Project with slug '{}' already exists", input.slug))
         }
         _ => Error::Database(e),
-    })
+    })?;
+    sqlx::query("INSERT OR IGNORE INTO project_runtime_state (project_id) VALUES (?)")
+        .bind(&project.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(project)
 }
 
 /// Get a project by ID.
@@ -590,6 +597,7 @@ pub async fn list_projects_filtered(
     pool: &DbPool,
     name: Option<&str>,
     group: Option<&str>,
+    project_ids: Option<&[String]>,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Project>> {
@@ -601,6 +609,14 @@ pub async fn list_projects_filtered(
     if group.is_some() {
         sql.push_str(" AND project_group = ?");
     }
+    if let Some(ids) = project_ids {
+        if ids.is_empty() {
+            sql.push_str(" AND 1=0");
+        } else {
+            let placeholders = vec!["?"; ids.len()].join(", ");
+            sql.push_str(&format!(" AND id IN ({})", placeholders));
+        }
+    }
     sql.push_str(" ORDER BY name ASC LIMIT ? OFFSET ?");
 
     let mut query = sqlx::query_as::<_, Project>(&sql);
@@ -609,6 +625,11 @@ pub async fn list_projects_filtered(
     }
     if let Some(g) = group {
         query = query.bind(g);
+    }
+    if let Some(ids) = project_ids {
+        for id in ids {
+            query = query.bind(id);
+        }
     }
     query = query.bind(limit).bind(offset);
 
@@ -620,6 +641,7 @@ pub async fn count_projects_filtered(
     pool: &DbPool,
     name: Option<&str>,
     group: Option<&str>,
+    project_ids: Option<&[String]>,
 ) -> Result<i64> {
     let mut sql = String::from("SELECT COUNT(*) FROM projects WHERE 1=1");
     if name.is_some() {
@@ -628,6 +650,14 @@ pub async fn count_projects_filtered(
     if group.is_some() {
         sql.push_str(" AND project_group = ?");
     }
+    if let Some(ids) = project_ids {
+        if ids.is_empty() {
+            sql.push_str(" AND 1=0");
+        } else {
+            let placeholders = vec!["?"; ids.len()].join(", ");
+            sql.push_str(&format!(" AND id IN ({})", placeholders));
+        }
+    }
 
     let mut query = sqlx::query_as::<_, (i64,)>(&sql);
     if let Some(n) = name {
@@ -635,6 +665,11 @@ pub async fn count_projects_filtered(
     }
     if let Some(g) = group {
         query = query.bind(g);
+    }
+    if let Some(ids) = project_ids {
+        for id in ids {
+            query = query.bind(id);
+        }
     }
 
     let (count,) = query.fetch_one(pool).await?;
@@ -650,6 +685,7 @@ pub async fn list_accessible_projects(
     user_id: &str,
     name: Option<&str>,
     group: Option<&str>,
+    project_ids: Option<&[String]>,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Project>> {
@@ -673,6 +709,14 @@ pub async fn list_accessible_projects(
     if group.is_some() {
         sql.push_str(" AND p.project_group = ?");
     }
+    if let Some(ids) = project_ids {
+        if ids.is_empty() {
+            sql.push_str(" AND 1=0");
+        } else {
+            let placeholders = vec!["?"; ids.len()].join(", ");
+            sql.push_str(&format!(" AND p.id IN ({})", placeholders));
+        }
+    }
     sql.push_str(" ORDER BY p.name ASC LIMIT ? OFFSET ?");
 
     let mut query = sqlx::query_as::<_, Project>(&sql);
@@ -683,6 +727,11 @@ pub async fn list_accessible_projects(
     }
     if let Some(g) = group {
         query = query.bind(g);
+    }
+    if let Some(ids) = project_ids {
+        for id in ids {
+            query = query.bind(id);
+        }
     }
     query = query.bind(limit).bind(offset);
 
@@ -695,6 +744,7 @@ pub async fn count_accessible_projects(
     user_id: &str,
     name: Option<&str>,
     group: Option<&str>,
+    project_ids: Option<&[String]>,
 ) -> Result<i64> {
     let mut sql = String::from(
         r#"
@@ -716,6 +766,14 @@ pub async fn count_accessible_projects(
     if group.is_some() {
         sql.push_str(" AND p.project_group = ?");
     }
+    if let Some(ids) = project_ids {
+        if ids.is_empty() {
+            sql.push_str(" AND 1=0");
+        } else {
+            let placeholders = vec!["?"; ids.len()].join(", ");
+            sql.push_str(&format!(" AND p.id IN ({})", placeholders));
+        }
+    }
 
     let mut query = sqlx::query_as::<_, (i64,)>(&sql);
     query = query.bind(user_id).bind(user_id);
@@ -724,6 +782,11 @@ pub async fn count_accessible_projects(
     }
     if let Some(g) = group {
         query = query.bind(g);
+    }
+    if let Some(ids) = project_ids {
+        for id in ids {
+            query = query.bind(id);
+        }
     }
 
     let (count,) = query.fetch_one(pool).await?;

@@ -432,7 +432,7 @@ async fn get_context(
 
     // Generate summary using LLM (only if we have context and LLM is available)
     let summary = if !context.is_empty() {
-        match generate_context_summary(&state, &request.task, &context).await {
+        match generate_context_summary(&state, &project.id, &request.task, &context).await {
             Ok(s) => Some(s),
             Err(e) => {
                 tracing::warn!("Failed to generate context summary: {}", e);
@@ -461,6 +461,7 @@ async fn get_context(
 /// Generate a summary of the context using LLM.
 async fn generate_context_summary(
     state: &AppState,
+    project_id: &str,
     task: &str,
     context: &[ContextItem],
 ) -> Result<String> {
@@ -484,7 +485,7 @@ async fn generate_context_summary(
 
     state
         .llm
-        .complete(&prompt, 500)
+        .complete_for_project(project_id, &prompt, 500)
         .await
         .map_err(|e| Error::Llm(e.to_string()))
 }

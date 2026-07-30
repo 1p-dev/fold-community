@@ -89,7 +89,10 @@ fn protected_routes(state: AppState) -> Router<AppState> {
         // Nested project resources
         .nest("/:project_id/memories", memories::routes(state.clone()))
         .nest("/:project_id/files", files::routes(state.clone()))
-        .nest("/:project_id/config", projects::config_routes(state.clone()))
+        .nest(
+            "/:project_id/config",
+            projects::config_routes(state.clone()),
+        )
         // Search and context endpoints
         .merge(search::routes(state.clone()))
         // Apply token authentication to all protected routes
@@ -121,16 +124,22 @@ fn global_memories_routes(state: AppState) -> Router<AppState> {
 
 /// User management routes (authenticated users can list, admins can CRUD).
 fn users_routes(state: AppState) -> Router<AppState> {
-    Router::<AppState>::new()
+    let routes = Router::<AppState>::new()
         .merge(users::routes(state.clone()))
-        .layer(axum::middleware::from_fn_with_state(state, require_auth))
+        .layer(axum::middleware::from_fn(
+            crate::middleware::require_unscoped_auth,
+        ));
+    routes.layer(axum::middleware::from_fn_with_state(state, require_auth))
 }
 
 /// Group management routes (authenticated users can list, admins can CRUD).
 fn groups_routes(state: AppState) -> Router<AppState> {
-    Router::<AppState>::new()
+    let routes = Router::<AppState>::new()
         .merge(groups::routes(state.clone()))
-        .layer(axum::middleware::from_fn_with_state(state, require_auth))
+        .layer(axum::middleware::from_fn(
+            crate::middleware::require_unscoped_auth,
+        ));
+    routes.layer(axum::middleware::from_fn_with_state(state, require_auth))
 }
 
 /// Status routes (token auth required).

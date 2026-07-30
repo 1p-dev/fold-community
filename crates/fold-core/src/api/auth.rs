@@ -32,7 +32,7 @@ use std::sync::OnceLock;
 use tokio::sync::RwLock;
 
 use crate::db;
-use crate::middleware::{require_auth, require_session, AuthUser};
+use crate::middleware::{require_auth, require_session, AuthContext, AuthUser};
 use crate::{AppState, Error, Result};
 
 // ============================================================================
@@ -791,6 +791,17 @@ async fn bootstrap(
 // API Token Management Handlers
 // ============================================================================
 
+/// Scoped project credentials cannot inspect, create, or revoke credentials.
+/// Otherwise they could escape their own scope by minting an unrestricted
+/// token, or interfere with a more privileged sibling token.
+fn require_unscoped_token_or_session(token: Option<&AuthContext>) -> Result<()> {
+    if token.is_some_and(AuthContext::is_project_scoped) {
+        Err(Error::Forbidden)
+    } else {
+        Ok(())
+    }
+}
+
 /// List all API tokens for the authenticated user.
 ///
 /// GET /auth/tokens
@@ -801,7 +812,10 @@ async fn bootstrap(
 async fn list_tokens(
     State(state): State<AppState>,
     Extension(user): Extension<AuthUser>,
+    token_auth: Option<Extension<AuthContext>>,
 ) -> Result<Json<ListTokensResponse>> {
+    require_unscoped_token_or_session(token_auth.as_ref().map(|extension| &extension.0))?;
+
     let tokens: Vec<(
         String,
         String,
@@ -854,8 +868,11 @@ async fn list_tokens(
 async fn create_token(
     State(state): State<AppState>,
     Extension(user): Extension<AuthUser>,
+    token_auth: Option<Extension<AuthContext>>,
     Json(request): Json<CreateTokenRequest>,
 ) -> Result<Json<CreateTokenResponse>> {
+    require_unscoped_token_or_session(token_auth.as_ref().map(|extension| &extension.0))?;
+
     // Validate name
     let name = request.name.trim();
     if name.is_empty() {
@@ -946,8 +963,11 @@ async fn create_token(
 async fn revoke_token(
     State(state): State<AppState>,
     Extension(user): Extension<AuthUser>,
+    token_auth: Option<Extension<AuthContext>>,
     Path(token_id): Path<String>,
 ) -> Result<Json<serde_json::Value>> {
+    require_unscoped_token_or_session(token_auth.as_ref().map(|extension| &extension.0))?;
+
     // Verify the token belongs to the user
     let token_exists: Option<(String,)> =
         sqlx::query_as("SELECT id FROM api_tokens WHERE id = ? AND user_id = ?")
@@ -979,8 +999,11 @@ async fn revoke_token(
 async fn admin_list_user_tokens(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthUser>,
+    token_auth: Option<Extension<AuthContext>>,
     Path(user_id): Path<String>,
 ) -> Result<Json<ListTokensResponse>> {
+    require_unscoped_token_or_session(token_auth.as_ref().map(|extension| &extension.0))?;
+
     // Only admins can list tokens for other users
     if !auth.is_admin() {
         return Err(Error::Forbidden);
@@ -1031,8 +1054,11 @@ async fn admin_list_user_tokens(
 async fn admin_revoke_user_token(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthUser>,
+    token_auth: Option<Extension<AuthContext>>,
     Path((user_id, token_id)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>> {
+    require_unscoped_token_or_session(token_auth.as_ref().map(|extension| &extension.0))?;
+
     // Only admins can revoke tokens for other users
     if !auth.is_admin() {
         return Err(Error::Forbidden);
@@ -1082,7 +1108,10 @@ async fn admin_revoke_user_token(
 async fn list_connections(
     State(state): State<AppState>,
     Extension(user): Extension<AuthUser>,
+    token_auth: Option<Extension<AuthContext>>,
 ) -> Result<Json<serde_json::Value>> {
+    require_unscoped_token_or_session(token_auth.as_ref().map(|extension| &extension.0))?;
+
     let accounts = db::list_user_connected_accounts(&state.db, &user.user_id).await?;
 
     let connections: Vec<serde_json::Value> = accounts
@@ -1116,8 +1145,11 @@ async fn list_connections(
 async fn delete_connection(
     State(state): State<AppState>,
     Extension(user): Extension<AuthUser>,
+    token_auth: Option<Extension<AuthContext>>,
     Path(connection_id): Path<String>,
 ) -> Result<Json<serde_json::Value>> {
+    require_unscoped_token_or_session(token_auth.as_ref().map(|extension| &extension.0))?;
+
     let deleted = db::delete_connected_account(&state.db, &connection_id, &user.user_id).await?;
 
     if !deleted {
@@ -1155,9 +1187,12 @@ fn default_per_page() -> u32 {
 async fn list_connection_repos(
     State(state): State<AppState>,
     Extension(user): Extension<AuthUser>,
+    token_auth: Option<Extension<AuthContext>>,
     Path(connection_id): Path<String>,
     Query(query): Query<ListReposQuery>,
 ) -> Result<Json<serde_json::Value>> {
+    require_unscoped_token_or_session(token_auth.as_ref().map(|extension| &extension.0))?;
+
     // Get the full connected account (for token refresh + installation_id)
     let account = db::get_connected_account_for_user(&state.db, &connection_id, &user.user_id)
         .await?
@@ -1226,8 +1261,11 @@ async fn list_connection_repos(
 async fn list_connection_repo_branches(
     State(state): State<AppState>,
     Extension(user): Extension<AuthUser>,
+    token_auth: Option<Extension<AuthContext>>,
     Path((connection_id, owner, repo)): Path<(String, String, String)>,
 ) -> Result<Json<serde_json::Value>> {
+    require_unscoped_token_or_session(token_auth.as_ref().map(|extension| &extension.0))?;
+
     let account = db::get_connected_account_for_user(&state.db, &connection_id, &user.user_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("Connection {}", connection_id)))?;
@@ -1274,6 +1312,7 @@ async fn resolve_connect_user(
     // 1. Try query param token
     if let Some(token) = query_token {
         if let Ok(ctx) = crate::middleware::validate_token_public(state, token).await {
+            require_unscoped_token_or_session(Some(&ctx))?;
             if let Ok(user) = crate::db::get_user(&state.db, &ctx.user_id).await {
                 return Ok(AuthUser {
                     user_id: user.id,

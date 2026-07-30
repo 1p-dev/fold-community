@@ -526,31 +526,41 @@ impl FileWatcher {
             "removed": removed_files,
         });
 
-        match db::create_project_job_deduplicated(
+        match db::admit_project_work(
             &inner.db,
             db::CreateJob::new(job_id.clone(), db::JobType::IndexRepo)
                 .with_project(&batch.project_id)
                 .with_total_items(total_items as i32)
                 .with_payload(payload),
+            db::DeferredWorkIntent::file_changes(),
         )
         .await
         {
-            Ok(result) if result.is_created() => {
+            Ok(db::ProjectWorkAdmission::Created(job)) => {
                 info!(
-                    job_id = %result.job().id,
+                    job_id = %job.id,
                     project_id = %batch.project_id,
                     project_name = %batch.project_name,
                     files = total_items,
                     "Created indexing job from file watcher"
                 );
             }
-            Ok(result) => {
+            Ok(db::ProjectWorkAdmission::AlreadyQueued(job)) => {
                 debug!(
-                    existing_job_id = %result.job().id,
+                    existing_job_id = %job.id,
                     project_id = %batch.project_id,
                     project_name = %batch.project_name,
                     files = total_items,
-                    "Skipped file watcher job -- active job already queued"
+                    "Merged file watcher changes into active project work"
+                );
+            }
+            Ok(db::ProjectWorkAdmission::Deferred(deferred)) => {
+                info!(
+                    project_id = %batch.project_id,
+                    project_name = %batch.project_name,
+                    generation = deferred.generation,
+                    files = total_items,
+                    "Recorded file watcher changes while project is paused"
                 );
             }
             Err(e) => {
