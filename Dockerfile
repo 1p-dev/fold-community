@@ -32,6 +32,7 @@ RUN cargo chef cook --release --recipe-path recipe.json -p fold-core
 # Copy source and build (dependencies already compiled)
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY migrations ./migrations
 RUN cargo build --release --bin fold-core
 
 # ============================================================================
