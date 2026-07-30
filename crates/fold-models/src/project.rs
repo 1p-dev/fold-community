@@ -194,7 +194,7 @@ fn default_ignore_patterns() -> Vec<String> {
 }
 
 /// Safety ignore patterns that ALWAYS apply, even when the user provides custom excludes.
-/// These prevent indexing of large generated/dependency directories.
+/// These prevent indexing of generated content, dependencies, and sensitive key material.
 pub fn safety_ignore_patterns() -> Vec<String> {
     vec![
         // Hidden directories (dot-prefixed)
@@ -300,6 +300,32 @@ pub fn safety_ignore_patterns() -> Vec<String> {
         "**/*.pyc",
         "**/*.pyo",
         "**/*.pdb",
+        // Certificates, private keys, and credential stores
+        "**/*.key",
+        "**/*.pem",
+        "**/*.crt",
+        "**/*.cer",
+        "**/*.der",
+        "**/*.csr",
+        "**/*.p7b",
+        "**/*.p7c",
+        "**/*.p8",
+        "**/*.p12",
+        "**/*.pfx",
+        "**/*.ppk",
+        "**/*.pvk",
+        "**/*.snk",
+        "**/*.jks",
+        "**/*.keystore",
+        "**/*.kdb",
+        "**/*.kdbx",
+        "**/*.gpg",
+        "**/*.pgp",
+        "**/*.asc",
+        "**/id_rsa",
+        "**/id_dsa",
+        "**/id_ecdsa",
+        "**/id_ed25519",
         // Archives and packages
         "**/*.zip",
         "**/*.tar",
@@ -733,5 +759,44 @@ mod tests {
     fn test_project_collection_name() {
         let project = Project::new("My Test Project".to_string());
         assert_eq!(project.collection_name("fold_"), "fold_my-test-project");
+    }
+
+    #[test]
+    fn test_effective_ignores_include_sensitive_key_material() {
+        let project = Project::new("Test Project".to_string());
+        let patterns = project.effective_ignore_patterns();
+
+        for expected in [
+            "**/*.key",
+            "**/*.pem",
+            "**/*.crt",
+            "**/*.cer",
+            "**/*.der",
+            "**/*.csr",
+            "**/*.p7b",
+            "**/*.p7c",
+            "**/*.p8",
+            "**/*.p12",
+            "**/*.pfx",
+            "**/*.ppk",
+            "**/*.pvk",
+            "**/*.snk",
+            "**/*.jks",
+            "**/*.keystore",
+            "**/*.kdb",
+            "**/*.kdbx",
+            "**/*.gpg",
+            "**/*.pgp",
+            "**/*.asc",
+            "**/id_rsa",
+            "**/id_dsa",
+            "**/id_ecdsa",
+            "**/id_ed25519",
+        ] {
+            assert!(
+                patterns.iter().any(|pattern| pattern == expected),
+                "missing safety ignore pattern: {expected}"
+            );
+        }
     }
 }
