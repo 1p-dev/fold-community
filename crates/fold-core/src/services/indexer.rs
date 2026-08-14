@@ -1164,6 +1164,7 @@ impl IndexerService {
                 project,
                 author,
                 job_id,
+                git_dates,
             )
             .await;
 
@@ -1259,6 +1260,7 @@ impl IndexerService {
     /// 4. Create the Memory record with the file-level summary
     /// 5. Store chunks (with LLM-generated titles) and embed everything
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     async fn index_file_chunked(
         &self,
         content: &str,
@@ -1271,6 +1273,7 @@ impl IndexerService {
         project: &Project,
         author: Option<&str>,
         job_id: &str,
+        git_dates: Option<&HashMap<String, fold_git::GitFileDates>>,
     ) -> Result<bool> {
         let file_rss_start = process_memory_mb().unwrap_or(0.0);
         let file_start = std::time::Instant::now();
