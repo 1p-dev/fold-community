@@ -30,6 +30,7 @@
 //! }
 //! ```
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -651,6 +652,100 @@ pub async fn get_file_dates_async(repo_root: PathBuf, file_path: PathBuf) -> Opt
         .flatten()
 }
 
+/// Get first and last commit dates for many files in a single history walk.
+///
+/// Walks the history once from HEAD, diffing each commit against its first
+/// parent (or the empty tree for a root commit), and records the earliest
+/// and latest author dates per touched path. `paths` filters the result,
+/// keeping the map bounded by the caller's live file list rather than every
+/// path that ever existed in history.
+///
+/// Replaces per-file `get_file_dates` calls on the indexing path, where N
+/// files would otherwise mean N full-history walks. git2 prunes unchanged
+/// subtrees by OID when diffing, so the walk costs roughly one pass over
+/// the history's changes.
+///
+/// Returns `None` when the repo cannot be opened or HEAD is missing. Paths
+/// in the returned map are relative to the repo root with forward slashes.
+/// A path absent from the map has no git history.
+pub fn get_repo_file_dates(
+    repo_root: &Path,
+    paths: &HashSet<String>,
+) -> Option<HashMap<String, GitFileDates>> {
+    let repo = GitRepo::open(repo_root).ok()?;
+
+    let mut revwalk = repo.revwalk().ok()?;
+    revwalk.push_head().ok()?;
+    revwalk.set_sorting(Sort::TIME).ok()?;
+
+    let mut dates: HashMap<String, GitFileDates> = HashMap::new();
+
+    for oid in revwalk.flatten() {
+        let commit = match repo.find_commit(oid) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let tree = match commit.tree() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        // First parent only, matching the per-file helpers.
+        let parent_tree = if commit.parent_count() > 0 {
+            match commit.parent(0).and_then(|p| p.tree()) {
+                Ok(t) => Some(t),
+                Err(_) => continue,
+            }
+        } else {
+            None
+        };
+        let diff = match repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None) {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        let Some(when) = Utc
+            .timestamp_opt(commit.author().when().seconds(), 0)
+            .single()
+        else {
+            continue;
+        };
+        for delta in diff.deltas() {
+            // A deleted path is not in this commit's tree; the per-file
+            // helpers skip those commits too.
+            if delta.status() == Delta::Deleted {
+                continue;
+            }
+            let Some(path) = delta.new_file().path() else {
+                continue;
+            };
+            let path = path.to_string_lossy().replace('\\', "/");
+            if !paths.contains(&path) {
+                continue;
+            }
+            // min/max rather than relying on walk order: TIME sorting is
+            // not monotonic under clock skew.
+            let entry = dates.entry(path).or_insert(GitFileDates {
+                first_commit: None,
+                last_commit: None,
+            });
+            entry.first_commit = Some(entry.first_commit.map_or(when, |p| p.min(when)));
+            entry.last_commit = Some(entry.last_commit.map_or(when, |p| p.max(when)));
+        }
+    }
+
+    Some(dates)
+}
+
+/// Async wrapper for `get_repo_file_dates` that runs in a blocking task.
+pub async fn get_repo_file_dates_async(
+    repo_root: PathBuf,
+    paths: HashSet<String>,
+) -> Option<HashMap<String, GitFileDates>> {
+    tokio::task::spawn_blocking(move || get_repo_file_dates(&repo_root, &paths))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// A file changed by a commit.
 #[derive(Debug, Clone)]
 pub struct CommitFileChange {
@@ -747,6 +842,81 @@ mod tests {
     fn test_default() {
         let service = GitLocalService::default();
         assert_eq!(service.base_dir(), Path::new("/data/repos"));
+    }
+
+    /// Commit `files` (path, content) to the repo with the given timestamp.
+    fn commit_files(repo: &GitRepo, files: &[(&str, &str)], epoch: i64) -> Oid {
+        let workdir = repo.workdir().unwrap();
+        for (path, content) in files {
+            let full = workdir.join(path);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&full, content).unwrap();
+        }
+        let mut index = repo.index().unwrap();
+        for (path, _) in files {
+            index.add_path(Path::new(path)).unwrap();
+        }
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::new("test", "test@test", &git2::Time::new(epoch, 0)).unwrap();
+        let parent = repo
+            .head()
+            .ok()
+            .and_then(|h| h.peel_to_commit().ok())
+            .map(|c| vec![c])
+            .unwrap_or_default();
+        let parents: Vec<&git2::Commit> = parent.iter().collect();
+        repo.commit(Some("HEAD"), &sig, &sig, "commit", &tree, &parents)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_get_repo_file_dates_single_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = GitRepo::init(dir.path()).unwrap();
+
+        let t1 = 1_600_000_000;
+        let t2 = 1_600_100_000;
+        let t3 = 1_600_200_000;
+        commit_files(&repo, &[("a.txt", "one"), ("sub/b.txt", "two")], t1);
+        commit_files(&repo, &[("a.txt", "one changed")], t2);
+        commit_files(&repo, &[("c.txt", "three")], t3);
+
+        let paths: HashSet<String> = ["a.txt", "sub/b.txt", "c.txt", "untracked.txt"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let dates = get_repo_file_dates(dir.path(), &paths).unwrap();
+
+        let a = &dates["a.txt"];
+        assert_eq!(a.first_commit.unwrap().timestamp(), t1);
+        assert_eq!(a.last_commit.unwrap().timestamp(), t2);
+
+        let b = &dates["sub/b.txt"];
+        assert_eq!(b.first_commit.unwrap().timestamp(), t1);
+        assert_eq!(b.last_commit.unwrap().timestamp(), t1);
+
+        let c = &dates["c.txt"];
+        assert_eq!(c.first_commit.unwrap().timestamp(), t3);
+        assert_eq!(c.last_commit.unwrap().timestamp(), t3);
+
+        // No git history for this path, so no entry.
+        assert!(!dates.contains_key("untracked.txt"));
+
+        // Matches the per-file helper on the same repo.
+        let per_file = get_file_dates(dir.path(), &dir.path().join("a.txt")).unwrap();
+        assert_eq!(per_file.first_commit, a.first_commit);
+        assert_eq!(per_file.last_commit, a.last_commit);
+    }
+
+    #[test]
+    fn test_get_repo_file_dates_not_a_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: HashSet<String> = HashSet::new();
+        assert!(get_repo_file_dates(dir.path(), &paths).is_none());
     }
 
     #[test]

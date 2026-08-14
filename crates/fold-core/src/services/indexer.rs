@@ -557,6 +557,29 @@ impl IndexerService {
             .collect();
 
         stats.total_files = files.len();
+
+        // Resolve git dates for every file in one history walk instead of a
+        // full revwalk per file (O(files x commits) otherwise). Files absent
+        // from the map have no git history; per-file processing must not
+        // fall back to its own walk.
+        let git_dates: Option<Arc<HashMap<String, fold_git::GitFileDates>>> =
+            if fold_git::GitLocalService::is_git_repo(&root) {
+                let walk_start = std::time::Instant::now();
+                let map =
+                    fold_git::get_repo_file_dates_async(root.clone(), walked_paths.clone()).await;
+                if let Some(ref map) = map {
+                    debug!(
+                        project = %project.slug,
+                        dated_files = map.len(),
+                        duration_ms = walk_start.elapsed().as_millis() as u64,
+                        "Resolved git dates in a single history walk"
+                    );
+                }
+                map.map(Arc::new)
+            } else {
+                None
+            };
+
         info!(
             project = %project.slug,
             files = files.len(),
@@ -591,6 +614,7 @@ impl IndexerService {
                 let author = author.map(String::from);
                 let job_id = job_id.to_string();
                 let checkpoint = checkpoint.clone();
+                let git_dates = git_dates.clone();
 
                 async move {
                     // Check cancellation before processing each file
@@ -616,6 +640,7 @@ impl IndexerService {
                             &job_id,
                             checkpoint.as_ref(),
                             Some(&cancel),
+                            git_dates.as_deref(),
                         )
                         .await
                     {
@@ -740,15 +765,25 @@ impl IndexerService {
     async fn resolve_file_dates(
         file_path: &Path,
         repo_root: &Path,
+        rel_path: &str,
         llm_date: Option<&str>,
+        git_dates: Option<&HashMap<String, fold_git::GitFileDates>>,
     ) -> ResolvedDates {
         let mut created_candidates: Vec<DateTime<Utc>> = Vec::new();
         let mut updated_at: Option<DateTime<Utc>> = None;
 
         // 1. Git history (most reliable for cloned repos where filesystem dates are meaningless)
-        if let Some(git_dates) =
-            fold_git::get_file_dates_async(repo_root.to_path_buf(), file_path.to_path_buf()).await
-        {
+        let resolved_git_dates = match git_dates {
+            // Job-level map from a single history walk. A miss means the
+            // file has no git history; do not fall back to a per-file walk.
+            Some(map) => map.get(rel_path).cloned(),
+            // Single-file path (watcher, direct calls): walk for this file.
+            None => {
+                fold_git::get_file_dates_async(repo_root.to_path_buf(), file_path.to_path_buf())
+                    .await
+            }
+        };
+        if let Some(git_dates) = resolved_git_dates {
             if let Some(first) = git_dates.first_commit {
                 created_candidates.push(first);
             }
@@ -874,12 +909,16 @@ impl IndexerService {
     ) -> Result<bool> {
         let _file_permit = self.acquire_file_slot().await;
         self.index_file_inner(
-            file_path, project, root, author, force, job_id, checkpoint, None,
+            file_path, project, root, author, force, job_id, checkpoint, None, None,
         )
         .await
     }
 
     /// Index a single file after the caller has acquired a global file slot.
+    ///
+    /// `git_dates` is the job-level map from a single history walk. `None`
+    /// (the single-file path) falls back to a per-file walk.
+    #[allow(clippy::too_many_arguments)]
     async fn index_file_inner(
         &self,
         file_path: &Path,
@@ -890,6 +929,7 @@ impl IndexerService {
         job_id: &str,
         checkpoint: Option<&IndexJobCheckpoint>,
         cancel: Option<&CancellationFlag>,
+        git_dates: Option<&HashMap<String, fold_git::GitFileDates>>,
     ) -> Result<bool> {
         // Resolve symlinks and traversal before reading. Every indexed file
         // must remain inside the canonical project root, even if an upstream
@@ -1477,7 +1517,14 @@ impl IndexerService {
             return Err(Error::Llm("LLM returned empty summary".to_string()));
         }
 
-        let resolved = Self::resolve_file_dates(file_path, root, created_date.as_deref()).await;
+        let resolved = Self::resolve_file_dates(
+            file_path,
+            root,
+            &rel_path,
+            created_date.as_deref(),
+            git_dates,
+        )
+        .await;
 
         // Step 5-6: Only create a file-level sentinel memory when there are
         // multiple chunks. For single-chunk files the chunk IS the file —
