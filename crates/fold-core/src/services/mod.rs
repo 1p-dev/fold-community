@@ -74,7 +74,10 @@ pub use git_local::GitLocalService;
 pub use github::{get_valid_token, refresh_github_token, GitHubService};
 pub use gitlab::GitLabService;
 pub use graph::GraphService;
-pub use indexer::{IndexJobCheckpoint, IndexerService, ProgressCallback};
+pub use indexer::{
+    FileIndexError, IndexJobCheckpoint, IndexResult, IndexerService, ProgressCallback,
+    MAX_FILE_ERROR_DETAILS,
+};
 pub use job_worker::JobWorker;
 pub use linker::LinkerService;
 pub use llm::LlmService;

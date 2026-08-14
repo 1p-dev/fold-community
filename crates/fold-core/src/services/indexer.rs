@@ -244,6 +244,19 @@ impl IndexJobCheckpoint {
     }
 }
 
+/// Cap on per-file failure details retained per pass. `errors` keeps the
+/// full count; only the first failures carry a path and message, so a
+/// multi-thousand-file failure burst cannot flood the job log.
+pub const MAX_FILE_ERROR_DETAILS: usize = 50;
+
+/// A single file that failed to index, with the reason.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FileIndexError {
+    /// Path relative to the project root.
+    pub path: String,
+    pub error: String,
+}
+
 /// Result of indexing operation
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct IndexResult {
@@ -255,6 +268,47 @@ pub struct IndexResult {
     /// exists in the walk (deleted, renamed, or newly excluded).
     pub orphans_removed: usize,
     pub duration_seconds: f64,
+    /// First [`MAX_FILE_ERROR_DETAILS`] per-file failures.
+    #[serde(default)]
+    pub error_details: Vec<FileIndexError>,
+}
+
+impl IndexResult {
+    /// True when at least one file needed indexing and every one failed.
+    /// Skipped (unchanged) files do not count as attempts.
+    pub fn all_attempted_failed(&self) -> bool {
+        self.errors > 0 && self.indexed_files == 0
+    }
+
+    /// Per-file diagnostic lines for the job log: one line per captured
+    /// failure, plus a trailing note when the capture cap truncated.
+    pub fn error_log_lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .error_details
+            .iter()
+            .map(|d| format!("Failed to index {}: {}", d.path, d.error))
+            .collect();
+        let suppressed = self.errors.saturating_sub(self.error_details.len());
+        if suppressed > 0 {
+            lines.push(format!(
+                "{} further file failures not shown (first {} logged; see server logs for the rest)",
+                suppressed,
+                self.error_details.len()
+            ));
+        }
+        lines
+    }
+
+    /// Error message for a pass where every attempted file failed.
+    pub fn all_failed_error(&self) -> String {
+        match self.error_details.first() {
+            Some(d) => format!(
+                "All {} files that needed indexing failed; first error: {}: {}",
+                self.errors, d.path, d.error
+            ),
+            None => format!("All {} files that needed indexing failed", self.errors),
+        }
+    }
 }
 
 /// Resolved dates for a file from git, LLM, and filesystem sources.
@@ -526,6 +580,7 @@ impl IndexerService {
             errors: 0,
             orphans_removed: 0,
             duration_seconds: 0.0,
+            error_details: Vec::new(),
         };
 
         // Find all matching files
@@ -594,6 +649,7 @@ impl IndexerService {
         let skipped_count = Arc::new(AtomicUsize::new(0));
         let error_count = Arc::new(AtomicUsize::new(0));
         let processed_count = Arc::new(AtomicUsize::new(0));
+        let error_details = Arc::new(std::sync::Mutex::new(Vec::<FileIndexError>::new()));
 
         let total_files = files.len();
         let progress = Arc::new(progress);
@@ -606,6 +662,7 @@ impl IndexerService {
                 let indexed_count = Arc::clone(&indexed_count);
                 let skipped_count = Arc::clone(&skipped_count);
                 let error_count = Arc::clone(&error_count);
+                let error_details = Arc::clone(&error_details);
                 let processed_count = Arc::clone(&processed_count);
                 let progress = Arc::clone(&progress);
                 let cancel = Arc::clone(&cancel);
@@ -658,6 +715,17 @@ impl IndexerService {
                                 "CHUNK_FAIL: error indexing file"
                             );
                             error_count.fetch_add(1, Ordering::Relaxed);
+                            let mut details = error_details.lock().unwrap();
+                            if details.len() < MAX_FILE_ERROR_DETAILS {
+                                details.push(FileIndexError {
+                                    path: file_path
+                                        .strip_prefix(&root)
+                                        .unwrap_or(&file_path)
+                                        .display()
+                                        .to_string(),
+                                    error: e.to_string(),
+                                });
+                            }
                         }
                     }
 
@@ -684,6 +752,7 @@ impl IndexerService {
         stats.indexed_files = indexed_count.load(Ordering::Relaxed);
         stats.skipped_files = skipped_count.load(Ordering::Relaxed);
         stats.errors = error_count.load(Ordering::Relaxed);
+        stats.error_details = std::mem::take(&mut *error_details.lock().unwrap());
 
         // Orphan cleanup: remove memories for files no longer in the walk
         // (deleted, renamed, or newly excluded). Strictly guarded:
@@ -1863,5 +1932,96 @@ impl IndexerService {
     pub async fn clear_cache(&self, project_slug: &str) {
         let mut hashes = self.file_hashes.write().await;
         hashes.remove(project_slug);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result_with(indexed: usize, skipped: usize, errors: usize) -> IndexResult {
+        IndexResult {
+            total_files: indexed + skipped + errors,
+            indexed_files: indexed,
+            skipped_files: skipped,
+            errors,
+            orphans_removed: 0,
+            duration_seconds: 0.0,
+            error_details: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn all_attempted_failed_requires_errors_and_no_successes() {
+        assert!(result_with(0, 0, 5).all_attempted_failed());
+        // Skipped files are not attempts; failures alongside skips still count.
+        assert!(result_with(0, 200, 5).all_attempted_failed());
+        assert!(!result_with(1, 0, 5).all_attempted_failed());
+        assert!(!result_with(0, 10, 0).all_attempted_failed());
+        assert!(!result_with(0, 0, 0).all_attempted_failed());
+    }
+
+    #[test]
+    fn error_log_lines_lists_each_captured_failure() {
+        let mut result = result_with(0, 0, 2);
+        result.error_details = vec![
+            FileIndexError {
+                path: "src/a.rs".into(),
+                error: "provider timeout".into(),
+            },
+            FileIndexError {
+                path: "src/b.rs".into(),
+                error: "parse failure".into(),
+            },
+        ];
+        let lines = result.error_log_lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "Failed to index src/a.rs: provider timeout");
+        assert_eq!(lines[1], "Failed to index src/b.rs: parse failure");
+    }
+
+    #[test]
+    fn error_log_lines_notes_suppressed_failures_past_the_cap() {
+        let mut result = result_with(0, 0, MAX_FILE_ERROR_DETAILS + 14);
+        result.error_details = (0..MAX_FILE_ERROR_DETAILS)
+            .map(|i| FileIndexError {
+                path: format!("file{}.rs", i),
+                error: "boom".into(),
+            })
+            .collect();
+        let lines = result.error_log_lines();
+        assert_eq!(lines.len(), MAX_FILE_ERROR_DETAILS + 1);
+        let last = lines.last().unwrap();
+        assert!(last.contains("14 further file failures"), "got: {}", last);
+    }
+
+    #[test]
+    fn all_failed_error_names_the_first_failure() {
+        let mut result = result_with(0, 0, 64);
+        assert_eq!(
+            result.all_failed_error(),
+            "All 64 files that needed indexing failed"
+        );
+        result.error_details = vec![FileIndexError {
+            path: "memory/note.md".into(),
+            error: "embedding provider unavailable".into(),
+        }];
+        let msg = result.all_failed_error();
+        assert!(msg.contains("All 64 files"), "got: {}", msg);
+        assert!(
+            msg.contains("memory/note.md: embedding provider unavailable"),
+            "got: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn index_result_deserialises_without_error_details() {
+        // Older serialised results (job payloads, API clients) lack the field.
+        let json = r#"{"total_files":3,"indexed_files":1,"skipped_files":1,
+            "errors":1,"orphans_removed":0,"duration_seconds":1.5}"#;
+        let result: IndexResult = serde_json::from_str(json).unwrap();
+        assert_eq!(result.errors, 1);
+        assert!(result.error_details.is_empty());
     }
 }

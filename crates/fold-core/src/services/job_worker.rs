@@ -1000,6 +1000,8 @@ impl JobWorker {
         let total = files.len();
         let mut indexed = 0i32;
         let mut failed = 0i32;
+        let mut first_error: Option<String> = None;
+        let mut logged_errors = 0usize;
 
         for (i, file_path) in files.iter().enumerate() {
             self.check_run_control(job_id).await?;
@@ -1026,6 +1028,23 @@ impl JobWorker {
                 Err(e) => {
                     failed += 1;
                     warn!(job_id, file = %file_path, error = %e, "Failed to index file");
+                    if first_error.is_none() {
+                        first_error = Some(format!("{}: {}", file_path, e));
+                    }
+                    // Per-file diagnostics in the job log, capped so a large
+                    // failure burst cannot flood the table.
+                    if logged_errors < crate::services::MAX_FILE_ERROR_DETAILS {
+                        logged_errors += 1;
+                        self.log_job_with_context(
+                            job_id,
+                            "index_repo",
+                            Some(&project.id),
+                            Some(&project.name),
+                            LogLevel::Error,
+                            &format!("Failed to index {}: {}", file_path, e),
+                        )
+                        .await?;
+                    }
                 }
             }
 
@@ -1055,18 +1074,46 @@ impl JobWorker {
             }
         }
 
-        // Log completion
+        let suppressed = (failed as usize).saturating_sub(logged_errors);
+        if suppressed > 0 {
+            self.log_job_with_context(
+                job_id,
+                "index_repo",
+                Some(&project.id),
+                Some(&project.name),
+                LogLevel::Error,
+                &format!(
+                    "{} further file failures not shown (first {} logged; see server logs for the rest)",
+                    suppressed, logged_errors
+                ),
+            )
+            .await?;
+        }
+
+        // Log completion. The summary must report actual outcomes, not the
+        // walk total — "Indexed 169 files" with 98 silent failures was the
+        // misleading shape behind customer reports.
         self.log_job(
             job_id,
             LogLevel::Info,
             &format!(
-                "Indexed {} files, deleted {} memories from {}",
-                total,
+                "Indexed {} files ({} failed), deleted {} memories from {}",
+                indexed,
+                failed,
                 deleted,
                 project.full_name()
             ),
         )
         .await?;
+
+        // Never complete with a null error when nothing was ingested.
+        if indexed == 0 && failed > 0 {
+            return Err(Error::Internal(format!(
+                "All {} files failed to index; first error: {}",
+                failed,
+                first_error.unwrap_or_default()
+            )));
+        }
 
         Ok(())
     }
@@ -1418,6 +1465,20 @@ impl JobWorker {
 
         match result {
             Ok(result) => {
+                // Surface each captured file failure through the job log so
+                // the API exposes actionable diagnostics, not just a count.
+                for line in result.error_log_lines() {
+                    self.log_job_with_context(
+                        job_id,
+                        "reindex_repo",
+                        Some(&project.id),
+                        Some(&project.name),
+                        LogLevel::Error,
+                        &line,
+                    )
+                    .await?;
+                }
+
                 self.log_job(
                     job_id,
                     LogLevel::Info,
@@ -1438,6 +1499,13 @@ impl JobWorker {
                     result.errors as i32,
                 )
                 .await?;
+
+                // A pass where every attempted file failed must not read as
+                // success with a null error (the shape behind issue reports
+                // of failed_items > 0, error: null).
+                if result.all_attempted_failed() {
+                    return Err(Error::Internal(result.all_failed_error()));
+                }
             }
             Err(e) => {
                 self.log_job(job_id, LogLevel::Error, &format!("Reindex failed: {}", e))
