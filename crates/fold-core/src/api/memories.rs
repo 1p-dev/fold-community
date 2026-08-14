@@ -1148,10 +1148,17 @@ async fn download_source_file(
         return Err(Error::Validation("Invalid file path".into()));
     }
 
-    // Read the file
-    let content = tokio::fs::read(&canonical_path)
+    // Stream the file rather than reading it into memory: source files have
+    // no size cap here, and buffering a large one can OOM the container.
+    let file = tokio::fs::File::open(&canonical_path)
         .await
         .map_err(|e| Error::NotFound(format!("Failed to read source file: {}", e)))?;
+    let file_size = file
+        .metadata()
+        .await
+        .map(|m| m.len())
+        .map_err(|e| Error::Internal(format!("Failed to stat source file: {}", e)))?;
+    let stream = tokio_util::io::ReaderStream::new(file);
 
     // Determine content type based on file extension
     let content_type = mime_guess::from_path(&file_path)
@@ -1172,7 +1179,8 @@ async fn download_source_file(
             header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"{}\"", filename),
         )
-        .body(Body::from(content))
+        .header(header::CONTENT_LENGTH, file_size)
+        .body(Body::from_stream(stream))
         .map_err(|e| Error::Internal(format!("Failed to build response: {}", e)))?;
 
     Ok(response)

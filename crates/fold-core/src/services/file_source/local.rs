@@ -13,6 +13,10 @@ use super::{
 };
 use crate::error::Result;
 
+/// Maximum file size served by `get_file` (10MB). Matches the files API cap
+/// and stops a single large file from being buffered into memory whole.
+const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024;
+
 /// Local filesystem file source provider.
 pub struct LocalFileSource {
     base_path: Option<PathBuf>,
@@ -108,6 +112,11 @@ impl FileSourceProvider for LocalFileSource {
         }
 
         let metadata = fs::metadata(&file_path).await?;
+        if metadata.len() > MAX_FILE_SIZE {
+            return Err(crate::error::Error::FileTooLarge {
+                max_size: MAX_FILE_SIZE as usize,
+            });
+        }
         let modified_at = metadata.modified().ok().map(DateTime::<Utc>::from);
 
         let content = fs::read_to_string(&file_path).await.ok();

@@ -911,6 +911,25 @@ impl IndexerService {
             )));
         }
 
+        // Check the size from metadata before reading. Reading first and
+        // checking afterwards pulls the whole file into memory, so a single
+        // oversized artifact (a log dump, a bundled asset) can OOM-kill the
+        // container before the limit is ever applied.
+        let file_size = fs::metadata(&canonical_file)
+            .await
+            .map_err(|e| {
+                Error::Internal(format!(
+                    "Failed to stat {}: {}",
+                    canonical_file.display(),
+                    e
+                ))
+            })?
+            .len();
+        if file_size > MAX_FILE_SIZE as u64 {
+            debug!(file = %file_path.display(), size = file_size, "Skipping file over 2MB");
+            return Ok(false);
+        }
+
         let content = fs::read_to_string(&canonical_file).await.map_err(|e| {
             Error::Internal(format!(
                 "Failed to read {}: {}",
@@ -919,7 +938,7 @@ impl IndexerService {
             ))
         })?;
 
-        // Skip files that exceed the hard limit
+        // Re-check after reading in case the file grew between stat and read
         if content.len() > MAX_FILE_SIZE {
             debug!(file = %file_path.display(), size = content.len(), "Skipping file over 2MB");
             return Ok(false);
