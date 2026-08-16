@@ -533,6 +533,10 @@ pub struct ProjectStatsResponse {
     pub memories_by_type: MemoryTypeCounts,
     /// Memories by source (file, agent, git)
     pub memories_by_source: MemorySourceCounts,
+    /// Files the indexer saw but skipped (no indexable content).
+    pub files_skipped: u64,
+    /// Skipped-file counts keyed by reason ("tiny_file", "no_chunks").
+    pub skipped_by_reason: std::collections::HashMap<String, u64>,
     /// Total number of links between memories.
     pub total_links: u64,
     /// Total number of vectors in Qdrant.
@@ -2253,6 +2257,16 @@ async fn get_project_stats(
             .unwrap_or(0) as u64,
     };
 
+    // Files seen by the indexer but skipped (no indexable content)
+    let skipped_by_reason: std::collections::HashMap<String, u64> =
+        crate::db::count_skipped_files_by_reason(&state.db, &project.id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(reason, count)| (reason, count.max(0) as u64))
+            .collect();
+    let files_skipped: u64 = skipped_by_reason.values().sum();
+
     // Get total links
     let total_links = crate::db::count_project_links(&state.db, &project.id)
         .await
@@ -2272,6 +2286,8 @@ async fn get_project_stats(
         total_memories,
         memories_by_type,
         memories_by_source,
+        files_skipped,
+        skipped_by_reason,
         total_links,
         total_vectors,
     }))

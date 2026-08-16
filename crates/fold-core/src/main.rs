@@ -104,6 +104,35 @@ async fn main() -> Result<()> {
     api::mcp::start_session_cleanup();
     tracing::debug!("MCP session cleanup task started");
 
+    // One-time healing sweep (issue #37): remove Qdrant vectors mistakenly
+    // created for indexer skip markers. Guarded by a maintenance flag so it
+    // runs exactly once; if it fails (e.g. Qdrant unreachable) the flag
+    // stays unset and the sweep retries on the next startup.
+    {
+        let memory = state.memory.clone();
+        let db = state.db.clone();
+        tokio::spawn(async move {
+            const FLAG: &str = "purge_skip_marker_vectors_v1";
+            match db::maintenance_flag_done(&db, FLAG).await {
+                Ok(true) => {}
+                Ok(false) => match memory.purge_skip_marker_vectors().await {
+                    Ok(purged) => {
+                        if let Err(e) = db::set_maintenance_flag(&db, FLAG).await {
+                            tracing::warn!(error = %e, "Failed to record skip-marker purge flag");
+                        } else {
+                            tracing::info!(purged, "Skip-marker vector purge complete");
+                        }
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "Skip-marker vector purge incomplete; will retry on next startup"
+                    ),
+                },
+                Err(e) => tracing::warn!(error = %e, "Failed to check maintenance flag"),
+            }
+        });
+    }
+
     // Build router
     let app = Router::new()
         .merge(api::routes(state.clone()))

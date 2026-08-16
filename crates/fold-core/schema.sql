@@ -518,6 +518,14 @@ CREATE TABLE IF NOT EXISTS algorithm_config (
 CREATE INDEX IF NOT EXISTS idx_algorithm_config_project ON algorithm_config(project_id);
 
 -- ============================================================================
+-- Maintenance flags (run-once startup tasks record completion here)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS maintenance_flags (
+    name TEXT PRIMARY KEY,
+    completed_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- ============================================================================
 -- Attachments (files attached to memories)
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS attachments (

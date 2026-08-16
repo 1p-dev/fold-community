@@ -1109,6 +1109,15 @@ async fn execute_project_stats(state: &AppState, args: Value) -> Result<String> 
         "git": db::count_project_memories_by_source(&state.db, &project.id, "git").await.unwrap_or(0),
     });
 
+    // Files seen by the indexer but skipped (no indexable content)
+    let skipped_by_reason: std::collections::HashMap<String, i64> =
+        db::count_skipped_files_by_reason(&state.db, &project.id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    let files_skipped: i64 = skipped_by_reason.values().sum();
+
     // Get total links
     let total_links = db::count_project_links(&state.db, &project.id)
         .await
@@ -1130,6 +1139,8 @@ async fn execute_project_stats(state: &AppState, args: Value) -> Result<String> 
         "total_memories": total_memories,
         "memories_by_type": by_type,
         "memories_by_source": by_source,
+        "files_skipped": files_skipped,
+        "skipped_by_reason": skipped_by_reason,
         "total_links": total_links,
         "total_vectors": total_vectors,
         "include_patterns": project.index_patterns_vec(),

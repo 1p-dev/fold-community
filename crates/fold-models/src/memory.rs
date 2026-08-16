@@ -9,6 +9,11 @@ use sqlx::FromRow;
 
 use crate::{new_id, now};
 
+/// Placeholder content of indexer skip markers: rows that exist only so
+/// change detection remembers a file with nothing to index. These rows must
+/// never be embedded or surfaced in semantic search results.
+pub const SKIP_MARKER_CONTENT: &str = "(no indexable content)";
+
 /// Source of a memory - how it was created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -530,6 +535,19 @@ impl Memory {
             .as_ref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default()
+    }
+
+    /// True for indexer skip markers: placeholder rows whose only job is
+    /// change detection for files with nothing to index. They carry no real
+    /// content and are excluded from semantic search results.
+    pub fn is_index_skip_marker(&self) -> bool {
+        if self.content.as_deref().map(str::trim) == Some(SKIP_MARKER_CONTENT) {
+            return true;
+        }
+        let metadata = self.metadata_map();
+        ["tiny_file", "no_chunks"]
+            .iter()
+            .any(|key| metadata.get(*key).and_then(|v| v.as_bool()).unwrap_or(false))
     }
 
     /// Get the content storage type.

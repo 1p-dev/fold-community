@@ -321,6 +321,17 @@ impl ProjectService {
         .fetch_one(&self.db)
         .await?;
 
+        // Skip markers are change-detection bookkeeping, not indexed content:
+        // report them separately and keep them out of the indexed count.
+        let skipped_by_reason: std::collections::HashMap<String, i64> =
+            crate::db::count_skipped_files_by_reason(&self.db, id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+        let files_skipped: i64 = skipped_by_reason.values().sum();
+        let indexed_files = indexed_files - files_skipped;
+
         // Get last indexed time
         let last_indexed: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
             r#"
@@ -383,6 +394,8 @@ impl ProjectService {
             total_memories,
             memories_by_type,
             indexed_files,
+            files_skipped,
+            skipped_by_reason,
             last_indexed,
             active_team_members,
             last_activity,

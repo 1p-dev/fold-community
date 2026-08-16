@@ -24,6 +24,7 @@ use crate::db::{self, DbPool};
 use crate::error::{Error, Result};
 use crate::models::{
     Memory, MemoryCreate, MemorySearchResult, MemorySource, MemoryType, MemoryUpdate,
+    SKIP_MARKER_CONTENT,
 };
 
 use super::decay::{
@@ -208,7 +209,7 @@ impl MemoryService {
         }
 
         let trimmed = content.trim();
-        if trimmed.is_empty() || trimmed == "(no indexable content)" {
+        if trimmed.is_empty() || trimmed == SKIP_MARKER_CONTENT {
             debug!("Skipping LLM analysis for empty/placeholder content");
             return Ok(ContentAnalysis::default());
         }
@@ -781,6 +782,55 @@ Return JSON:
         }
         self.add_with_indexing_job(project_id, project_slug, Some(job_id), data, auto_metadata)
             .await
+    }
+
+    /// Persist an indexer skip marker: a SQLite-only row recording the
+    /// content hash and index version of a file with nothing to index.
+    ///
+    /// Deliberately bypasses `add_with_indexing_job`: no LLM analysis, no
+    /// embedding, no Qdrant vector, no evolution. The row exists purely so
+    /// change detection skips the file on later passes; semantic search
+    /// excludes it (see `Memory::is_index_skip_marker`).
+    pub async fn add_index_skip_marker(
+        &self,
+        project_id: &str,
+        memory_id: &str,
+        rel_path: &str,
+        metadata: HashMap<String, Value>,
+    ) -> Result<()> {
+        let content_hash = {
+            let mut hasher = Sha256::new();
+            hasher.update(SKIP_MARKER_CONTENT.as_bytes());
+            hex::encode(hasher.finalize())
+        };
+        let now = Utc::now();
+        let memory = Memory {
+            id: memory_id.to_string(),
+            project_id: project_id.to_string(),
+            slug: None,
+            memory_type: MemoryType::Codebase.as_str().to_string(),
+            source: Some(MemorySource::File.as_str().to_string()),
+            content: Some(SKIP_MARKER_CONTENT.to_string()),
+            content_hash: Some(content_hash),
+            content_storage: None,
+            title: None,
+            author: None,
+            keywords: None,
+            tags: None,
+            context: None,
+            file_path: Some(rel_path.to_string()),
+            language: None,
+            line_start: None,
+            line_end: None,
+            status: None,
+            assignee: None,
+            metadata: Some(serde_json::to_string(&metadata).unwrap()),
+            created_at: now,
+            updated_at: now,
+            retrieval_count: 0,
+            last_accessed: None,
+        };
+        insert_memory_row(&self.db, &memory).await
     }
 
     async fn add_with_indexing_job(
@@ -1461,6 +1511,71 @@ Return JSON:
         Ok(count)
     }
 
+    /// One-time healing sweep: remove Qdrant vectors that were mistakenly
+    /// created for indexer skip markers (issue #37). The SQLite rows stay —
+    /// change detection needs them — only the vectors go.
+    ///
+    /// Returns the number of vectors removed. Returns `Err` when any
+    /// project's deletion failed (e.g. Qdrant unreachable) so the caller
+    /// can leave its run-once flag unset and retry on a later startup.
+    pub async fn purge_skip_marker_vectors(&self) -> Result<u64> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            r#"
+            SELECT m.id, p.slug
+            FROM memories m
+            JOIN projects p ON p.id = m.project_id
+            WHERE m.content = ?
+               OR json_extract(m.metadata, '$.tiny_file') = 1
+               OR json_extract(m.metadata, '$.no_chunks') = 1
+            "#,
+        )
+        .bind(SKIP_MARKER_CONTENT)
+        .fetch_all(&self.db)
+        .await?;
+
+        if rows.is_empty() {
+            return Ok(0);
+        }
+
+        let mut by_project: HashMap<String, Vec<String>> = HashMap::new();
+        for (id, slug) in rows {
+            by_project.entry(slug).or_default().push(id);
+        }
+
+        let mut purged = 0u64;
+        let mut failures = 0u64;
+        for (slug, ids) in by_project {
+            // `collection_info` errors only when Qdrant is unreachable; a
+            // project that was never embedded reports exists=false and has
+            // nothing to purge.
+            match self.qdrant.collection_info(&slug).await {
+                Ok(info) if !info.exists => continue,
+                Ok(_) => {}
+                Err(e) => {
+                    failures += 1;
+                    warn!(project = %slug, error = %e, "Skip-marker purge: Qdrant unreachable");
+                    continue;
+                }
+            }
+            let count = ids.len() as u64;
+            match self.qdrant.delete_batch(&slug, ids).await {
+                Ok(()) => purged += count,
+                Err(e) => {
+                    failures += 1;
+                    warn!(project = %slug, error = %e, "Skip-marker purge: failed to delete vectors");
+                }
+            }
+        }
+
+        if failures > 0 {
+            return Err(Error::VectorStore(format!(
+                "Skip-marker vector purge incomplete: {} project(s) failed",
+                failures
+            )));
+        }
+        Ok(purged)
+    }
+
     /// Flush all memories whose file_path matches a regex pattern.
     ///
     /// Queries distinct file paths for the project, filters with the regex,
@@ -1758,6 +1873,13 @@ Return JSON:
                 None => continue,
             };
 
+            // Indexer skip markers are change-detection bookkeeping, not
+            // content; their stray vectors (issue #37) must not surface as
+            // search hits.
+            if memory.is_index_skip_marker() {
+                continue;
+            }
+
             // Resolve content (fold/ for local agent memories, SQLite for everything else)
             self.resolve_memory_content(&mut memory, &project, &project_root)
                 .await;
@@ -1835,6 +1957,11 @@ Return JSON:
                 None => continue,
             };
 
+            // Never surface indexer skip markers (see search_inner).
+            if memory.is_index_skip_marker() {
+                continue;
+            }
+
             self.resolve_memory_content(&mut memory, &project, &project_root)
                 .await;
             let content = memory.content.clone().unwrap_or_default();
@@ -1857,6 +1984,9 @@ Return JSON:
                 if let Ok(Some(mut neighbour)) =
                     self.get_without_tracking(project_id, &link_id).await
                 {
+                    if neighbour.is_index_skip_marker() {
+                        continue;
+                    }
                     self.resolve_memory_content(&mut neighbour, &project, &project_root)
                         .await;
                     let neighbour_content = neighbour.content.clone().unwrap_or_default();

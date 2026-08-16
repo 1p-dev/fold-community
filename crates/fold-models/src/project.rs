@@ -434,6 +434,10 @@ pub struct ProjectStats {
     pub total_memories: i64,
     pub memories_by_type: HashMap<String, i64>,
     pub indexed_files: i64,
+    /// Files the indexer saw but skipped (no indexable content).
+    pub files_skipped: i64,
+    /// Skipped-file counts keyed by reason ("tiny_file", "no_chunks").
+    pub skipped_by_reason: HashMap<String, i64>,
     pub last_indexed: Option<DateTime<Utc>>,
     pub active_team_members: i64,
     pub last_activity: Option<DateTime<Utc>>,

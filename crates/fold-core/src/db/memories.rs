@@ -826,6 +826,30 @@ pub async fn count_project_memories(pool: &DbPool, project_id: &str) -> Result<i
     Ok(count)
 }
 
+/// Count indexer skip markers (files seen but not indexed) by reason.
+/// Returns (reason, count) pairs; reasons are "tiny_file" and "no_chunks".
+pub async fn count_skipped_files_by_reason(
+    pool: &DbPool,
+    project_id: &str,
+) -> Result<Vec<(String, i64)>> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        r#"
+        SELECT CASE WHEN json_extract(metadata, '$.tiny_file') = 1
+                    THEN 'tiny_file' ELSE 'no_chunks' END AS reason,
+               COUNT(*)
+        FROM memories
+        WHERE project_id = ?
+          AND (json_extract(metadata, '$.tiny_file') = 1
+               OR json_extract(metadata, '$.no_chunks') = 1)
+        GROUP BY reason
+        "#,
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
 /// Count memories for multiple projects in a single query.
 /// Returns a map of project_id -> count.
 pub async fn count_memories_batch(

@@ -1093,31 +1093,6 @@ impl IndexerService {
         // Generate stable memory ID from path (consistent across machines, survives content changes)
         let memory_id = Self::path_hash(&project.slug, &rel_path);
 
-        // Tiny files (including empty ones) carry no indexable signal: mark
-        // them done with a lightweight skip record — no LLM, no embedding —
-        // so they are never revisited, instead of being re-checked on every
-        // pass. Configurable via INDEXING_MIN_FILE_CHARS.
-        let min_chars = crate::config::config().indexing.min_file_chars;
-        if content.trim().chars().count() < min_chars {
-            debug!(
-                file = %rel_path,
-                chars = content.trim().chars().count(),
-                min_chars,
-                "Skipping tiny file, marking as done"
-            );
-            self.write_skip_marker(
-                project,
-                &memory_id,
-                &rel_path,
-                &content_hash_value,
-                "tiny_file",
-                job_id,
-            )
-            .await;
-            Self::record_checkpoint(checkpoint, &rel_path, &content_hash_value).await?;
-            return Ok(false);
-        }
-
         if force {
             debug!(file = %rel_path, "Force mode: bypassing content-hash change detection");
         } else {
@@ -1180,6 +1155,25 @@ impl IndexerService {
                     );
                 }
             }
+        }
+
+        // Tiny files (including empty ones) carry no indexable signal: mark
+        // them done with a lightweight skip record — no LLM, no embedding —
+        // so they are never revisited. Runs after change detection so an
+        // unchanged tiny file short-circuits above instead of rewriting its
+        // marker on every pass. Configurable via INDEXING_MIN_FILE_CHARS.
+        let min_chars = crate::config::config().indexing.min_file_chars;
+        if content.trim().chars().count() < min_chars {
+            debug!(
+                file = %rel_path,
+                chars = content.trim().chars().count(),
+                min_chars,
+                "Skipping tiny file, marking as done"
+            );
+            self.write_skip_marker(project, &memory_id, &rel_path, &content_hash_value, "tiny_file")
+                .await;
+            Self::record_checkpoint(checkpoint, &rel_path, &content_hash_value).await?;
+            return Ok(false);
         }
 
         // Generate summary using LLM. When the provider trips the error-count
@@ -1272,8 +1266,11 @@ impl IndexerService {
     /// Write a lightweight "done, nothing to index" record for a file.
     ///
     /// Stores the content hash and index version (so change detection skips
-    /// the file on later passes) without any LLM call or Qdrant vector.
-    /// `reason` lands in the metadata: "tiny_file" | "no_chunks".
+    /// the file on later passes) as a SQLite-only row: no LLM call, no
+    /// embedding, no Qdrant vector (issue #37). Existing memories for the
+    /// path — a file that shrank below the indexing threshold, or an old
+    /// marker with a stray vector — are removed first so nothing stale
+    /// survives. `reason` lands in the metadata: "tiny_file".
     async fn write_skip_marker(
         &self,
         project: &Project,
@@ -1281,7 +1278,6 @@ impl IndexerService {
         rel_path: &str,
         content_hash_value: &str,
         reason: &str,
-        job_id: &str,
     ) {
         // In-memory cache (survives within this server session)
         {
@@ -1291,8 +1287,13 @@ impl IndexerService {
                 .or_insert_with(HashMap::new);
             project_hashes.insert(rel_path.to_string(), content_hash_value.to_string());
         }
-        // Lightweight DB record (survives server restarts).
-        // skip_embedding=true so no Qdrant vector is created.
+        if let Err(e) = self
+            .memory_service
+            .delete_by_file_path(&project.id, &project.slug, rel_path)
+            .await
+        {
+            warn!(file = %rel_path, error = %e, "Failed to clean up old memories before skip marker");
+        }
         let mut skip_metadata = HashMap::new();
         skip_metadata.insert(
             "content_hash".to_string(),
@@ -1303,22 +1304,85 @@ impl IndexerService {
             "index_version".to_string(),
             serde_json::Value::Number(INDEX_FORMAT_VERSION.into()),
         );
-        let skip_create = MemoryCreate {
-            id: Some(memory_id.to_string()),
-            memory_type: MemoryType::Codebase,
-            content: "(no indexable content)".to_string(),
-            file_path: Some(rel_path.to_string()),
-            source: Some(MemorySource::File),
-            metadata: skip_metadata,
-            ..Default::default()
-        };
         if let Err(e) = self
             .memory_service
-            .add_for_indexing_job(&project.id, &project.slug, job_id, skip_create, true)
+            .add_index_skip_marker(&project.id, memory_id, rel_path, skip_metadata)
             .await
         {
             warn!(file = %rel_path, error = %e, "Failed to persist skip marker");
         }
+    }
+
+    /// Index a file's raw content as a single memory, without chunking or
+    /// LLM summarisation.
+    ///
+    /// Used when the chunker produces nothing for a file that passed
+    /// min_file_chars (e.g. a one-line note): such files have real content
+    /// that should be searchable, so the content is embedded as its own
+    /// summary instead of being written off with a skip marker.
+    #[allow(clippy::too_many_arguments)]
+    async fn index_file_raw(
+        &self,
+        content: &str,
+        rel_path: &str,
+        language: &str,
+        memory_id: &str,
+        content_hash_value: &str,
+        file_path: &Path,
+        root: &Path,
+        project: &Project,
+        author: Option<&str>,
+        job_id: &str,
+        git_dates: Option<&HashMap<String, fold_git::GitFileDates>>,
+    ) -> Result<bool> {
+        let resolved = Self::resolve_file_dates(file_path, root, rel_path, None, git_dates).await;
+
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "content_hash".to_string(),
+            serde_json::Value::String(content_hash_value.to_string()),
+        );
+        metadata.insert("raw_content".to_string(), serde_json::Value::Bool(true));
+        metadata.insert(
+            "index_version".to_string(),
+            serde_json::Value::Number(INDEX_FORMAT_VERSION.into()),
+        );
+
+        let title = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
+        let create = MemoryCreate {
+            id: Some(memory_id.to_string()),
+            memory_type: MemoryType::Codebase,
+            content: content.to_string(),
+            author: author.map(String::from),
+            title: Some(title),
+            context: Some(format!("Source file: {} (raw content, no chunks)", rel_path)),
+            file_path: Some(rel_path.to_string()),
+            language: if language.is_empty() {
+                None
+            } else {
+                Some(language.to_string())
+            },
+            source: Some(MemorySource::File),
+            metadata,
+            created_at: resolved.created_at,
+            updated_at: resolved.updated_at,
+            ..Default::default()
+        };
+
+        self.memory_service
+            .add_for_indexing_job(&project.id, &project.slug, job_id, create, false)
+            .await?;
+
+        // Update hash cache
+        {
+            let mut hashes = self.file_hashes.write().await;
+            let project_hashes = hashes
+                .entry(project.slug.clone())
+                .or_insert_with(HashMap::new);
+            project_hashes.insert(rel_path.to_string(), content_hash_value.to_string());
+        }
+
+        Ok(true)
     }
 
     /// Index a file using the chunk-first approach.
@@ -1381,17 +1445,27 @@ impl IndexerService {
         let mut code_chunks = self.chunker.chunk(content, language);
         let chunk_ms = chunk_start.elapsed().as_millis() as u64;
         if code_chunks.is_empty() {
-            warn!(file = %rel_path, "CHUNK_FAIL: file produced no chunks");
-            self.write_skip_marker(
-                project,
-                memory_id,
-                rel_path,
-                content_hash_value,
-                "no_chunks",
-                job_id,
-            )
-            .await;
-            return Ok(false);
+            // The file passed min_file_chars, so it has real content even
+            // though the chunker found nothing (e.g. a one-line note). Index
+            // the raw content as a single memory — the same embedding cost
+            // the old skip marker spent on its placeholder, but the content
+            // becomes searchable (issue #37).
+            info!(file = %rel_path, "No chunks produced, indexing raw content directly");
+            return self
+                .index_file_raw(
+                    content,
+                    rel_path,
+                    language,
+                    memory_id,
+                    content_hash_value,
+                    file_path,
+                    root,
+                    project,
+                    author,
+                    job_id,
+                    git_dates,
+                )
+                .await;
         }
 
         let total_chunks = code_chunks.len();
