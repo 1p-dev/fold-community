@@ -43,6 +43,19 @@ use fold_qdrant::{QdrantService, SearchFilter};
 const COMMIT_HALF_LIFE_DAYS: f64 = 180.0;
 const COMMIT_STRENGTH_WEIGHT: f64 = 0.08;
 
+/// Outcome of the one-time missing-embedding reconciliation (issue #39).
+#[derive(Debug, Default)]
+pub struct HealMissingEmbeddingsReport {
+    /// Projects that held at least one row with no vector.
+    pub projects_affected: usize,
+    /// File paths whose rows were cleared for reindexing.
+    pub files_cleared: usize,
+    /// Agent/git memories re-embedded in place.
+    pub memories_reembedded: usize,
+    /// Reindex jobs queued for affected projects.
+    pub reindex_jobs_queued: usize,
+}
+
 /// Derive a deterministic memory ID from both the owning project and slug.
 fn project_scoped_slug_id(project_id: &str, slug: &str) -> String {
     fold_storage::slug_to_id(&format!("fold-memory-slug:v1:{project_id}\0{slug}"))
@@ -750,6 +763,13 @@ Return JSON:
     // CRUD Operations
     // =========================================================================
 
+    /// Check if the embedding service is currently usable (providers
+    /// configured and the failure breaker closed or optimistic). Used by the
+    /// indexer to stall instead of failing files during a provider outage.
+    pub async fn embeddings_available(&self) -> bool {
+        self.embeddings.is_available().await
+    }
+
     /// Add a memory with automatic analysis and evolution.
     ///
     /// Content storage depends on source:
@@ -979,32 +999,12 @@ Return JSON:
             last_accessed: None,
         };
 
-        // Only write to fold/ directory for agent memories on local projects
-        if uses_fold_storage {
-            // Ensure fold directory is initialised
-            if !self.fold_storage.is_initialised(&project_root).await {
-                info!(
-                    project_id = %project_id,
-                    project_slug = %project_slug,
-                    "Initialising fold directory for project"
-                );
-                self.fold_storage
-                    .init_fold_directory(&project_root, project_id, project_slug, &project.name)
-                    .await
-                    .map_err(|e| {
-                        Error::Internal(format!("Failed to init fold directory: {}", e))
-                    })?;
-            }
-
-            self.fold_storage
-                .write_memory(&project_root, &memory, &data.content)
-                .await?;
-        }
-
-        // Insert metadata into SQLite (content included for file/git memories)
-        self.insert_memory(&memory).await?;
-
-        // Generate embedding (use embedding_content if provided, otherwise content)
+        // Generate the embedding BEFORE persisting anything. A memory row
+        // without a vector is worse than no row at all: it looks indexed,
+        // never appears in semantic search, and its content_hash satisfies
+        // change detection so nothing ever retries it (issue #39). With the
+        // embedding first, a provider outage leaves no state behind and the
+        // caller can simply retry.
         let embed_source = data.embedding_content.as_deref().unwrap_or(&data.content);
         let embed_text = self.build_embedding_text(&memory, embed_source);
         let embedding = match indexing_job_id {
@@ -1048,6 +1048,36 @@ Return JSON:
         self.qdrant
             .upsert(project_slug, &memory.id, embedding.clone(), payload)
             .await?;
+
+        // Vector stored — now persist the durable copies. Failure past this
+        // point can leave an orphan vector in Qdrant, which is harmless:
+        // search hydration drops hits with no SQLite row, and a retried add
+        // or reindex upserts over the same deterministic ID.
+
+        // Only write to fold/ directory for agent memories on local projects
+        if uses_fold_storage {
+            // Ensure fold directory is initialised
+            if !self.fold_storage.is_initialised(&project_root).await {
+                info!(
+                    project_id = %project_id,
+                    project_slug = %project_slug,
+                    "Initialising fold directory for project"
+                );
+                self.fold_storage
+                    .init_fold_directory(&project_root, project_id, project_slug, &project.name)
+                    .await
+                    .map_err(|e| {
+                        Error::Internal(format!("Failed to init fold directory: {}", e))
+                    })?;
+            }
+
+            self.fold_storage
+                .write_memory(&project_root, &memory, &data.content)
+                .await?;
+        }
+
+        // Insert metadata into SQLite (content included for file/git memories)
+        self.insert_memory(&memory).await?;
 
         // Process memory evolution (agentic linking) - only for agent memories
         // File/git memories don't need evolution as they're indexed content
@@ -1574,6 +1604,228 @@ Return JSON:
             )));
         }
         Ok(purged)
+    }
+
+    /// One-time reconciliation for indexes damaged before atomic writes
+    /// (issue #39): memories whose SQLite row exists but whose vector never
+    /// reached Qdrant, because an embedding provider outage struck between
+    /// the row insert and the embed. Such rows look indexed, never match
+    /// semantic search, and satisfy change detection so nothing retries them.
+    ///
+    /// Healing per row kind:
+    /// - file-source rows: delete every row for the affected file path so
+    ///   the next index pass rebuilds the file, and queue one reindex job
+    ///   per affected project (deduplicated against active jobs).
+    /// - agent/git rows: re-embed in place from stored content — their
+    ///   content is the embedding source, so nothing is lost.
+    ///
+    /// Skip markers are excluded: they have no vectors by design. Returns
+    /// `Err` when any project could not be reconciled (Qdrant or the
+    /// embedding provider unreachable) so the caller's run-once flag stays
+    /// unset and the pass retries on a later startup.
+    pub async fn heal_missing_embeddings(&self) -> Result<HealMissingEmbeddingsReport> {
+        let projects: Vec<(String, String)> = sqlx::query_as("SELECT id, slug FROM projects")
+            .fetch_all(&self.db)
+            .await?;
+
+        let mut report = HealMissingEmbeddingsReport::default();
+        let mut failures = 0u64;
+
+        for (project_id, slug) in projects {
+            let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+                r#"
+                SELECT id, file_path, source FROM memories
+                WHERE project_id = ?
+                  AND (content IS NULL OR content != ?)
+                  AND COALESCE(json_extract(metadata, '$.tiny_file'), 0) != 1
+                  AND COALESCE(json_extract(metadata, '$.no_chunks'), 0) != 1
+                "#,
+            )
+            .bind(&project_id)
+            .bind(SKIP_MARKER_CONTENT)
+            .fetch_all(&self.db)
+            .await?;
+
+            if rows.is_empty() {
+                continue;
+            }
+
+            // Enumerate every vector id in the project's collection. A
+            // missing collection means nothing was ever embedded — every
+            // row above is unsearchable and gets healed.
+            let mut vector_ids: HashSet<String> = HashSet::new();
+            match self.qdrant.collection_info(&slug).await {
+                Ok(info) if !info.exists => {}
+                Ok(_) => {
+                    let mut offset: Option<String> = None;
+                    loop {
+                        let (page, next) = match self.qdrant.scroll(&slug, 1000, offset, None).await
+                        {
+                            Ok(r) => r,
+                            Err(e) => {
+                                failures += 1;
+                                warn!(project = %slug, error = %e, "Embedding heal: vector scroll failed");
+                                break;
+                            }
+                        };
+                        vector_ids.extend(page.into_iter().map(|p| p.id));
+                        match next {
+                            Some(n) => offset = Some(n),
+                            None => break,
+                        }
+                    }
+                }
+                Err(e) => {
+                    failures += 1;
+                    warn!(project = %slug, error = %e, "Embedding heal: Qdrant unreachable");
+                    continue;
+                }
+            }
+
+            let missing: Vec<&(String, Option<String>, Option<String>)> = rows
+                .iter()
+                .filter(|(id, _, _)| !vector_ids.contains(id))
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+
+            report.projects_affected += 1;
+            info!(
+                project = %slug,
+                missing = missing.len(),
+                total_rows = rows.len(),
+                "Embedding heal: found memories with no vector"
+            );
+
+            let project = match crate::db::get_project(&self.db, &project_id).await {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!(project = %slug, error = %e, "Embedding heal: project lookup failed");
+                    failures += 1;
+                    continue;
+                }
+            };
+            let project_root = std::path::PathBuf::from(&project.root_path);
+
+            // File-source rows heal by clearing the whole file, because a
+            // chunk's original embedding text (raw content + summary) is not
+            // stored — only a fresh index pass can rebuild it faithfully.
+            let mut file_paths: HashSet<String> = HashSet::new();
+            for (id, file_path, source) in missing.iter() {
+                let is_file_row =
+                    source.as_deref() == Some("file") && file_path.as_deref().is_some();
+                if is_file_row {
+                    file_paths.insert(file_path.clone().expect("checked above"));
+                    continue;
+                }
+
+                // Agent and git rows: content is the embedding source, so
+                // re-embed in place.
+                let mut memory = match self.get_without_tracking(&project_id, id).await? {
+                    Some(m) => m,
+                    None => continue,
+                };
+                self.resolve_memory_content(&mut memory, &project, &project_root)
+                    .await;
+                let content = match memory.content.clone().filter(|c| !c.is_empty()) {
+                    Some(c) => c,
+                    None => {
+                        warn!(memory_id = %id, "Embedding heal: no content to re-embed, skipping");
+                        continue;
+                    }
+                };
+
+                let embed_text = self.build_embedding_text(&memory, &content);
+                let embedding = match self
+                    .embeddings
+                    .embed_single_for_project(&project_id, &embed_text)
+                    .await
+                {
+                    Ok(e) => e,
+                    Err(e) => {
+                        // Provider down — the whole pass retries on a later
+                        // startup; don't churn through the remaining rows.
+                        warn!(error = %e, "Embedding heal: provider unavailable, aborting pass");
+                        return Err(e);
+                    }
+                };
+
+                let mut payload: HashMap<String, Value> = HashMap::new();
+                payload.insert("memory_id".to_string(), json!(memory.id));
+                payload.insert("project_id".to_string(), json!(memory.project_id));
+                payload.insert("type".to_string(), json!(memory.memory_type));
+                if let Some(ref t) = memory.title {
+                    payload.insert("title".to_string(), json!(t));
+                }
+                if let Some(ref a) = memory.author {
+                    payload.insert("author".to_string(), json!(a));
+                }
+                if let Some(ref fp) = memory.file_path {
+                    payload.insert("file_path".to_string(), json!(fp));
+                }
+                payload.insert(
+                    "created_at".to_string(),
+                    json!(memory.created_at.to_rfc3339()),
+                );
+
+                if let Err(e) = self
+                    .qdrant
+                    .create_collection(&slug, self.embeddings.dimension().await)
+                    .await
+                    .and(
+                        self.qdrant
+                            .upsert(&slug, &memory.id, embedding, payload)
+                            .await,
+                    )
+                {
+                    warn!(memory_id = %id, error = %e, "Embedding heal: vector upsert failed");
+                    failures += 1;
+                    continue;
+                }
+                report.memories_reembedded += 1;
+            }
+
+            for path in &file_paths {
+                match self.delete_by_file_path(&project_id, &slug, path).await {
+                    Ok(_) => report.files_cleared += 1,
+                    Err(e) => {
+                        warn!(project = %slug, file = %path, error = %e, "Embedding heal: failed to clear file");
+                        failures += 1;
+                    }
+                }
+            }
+
+            if !file_paths.is_empty() {
+                let job = crate::db::CreateJob::new(
+                    crate::models::new_id(),
+                    crate::db::JobType::ReindexRepo,
+                )
+                .with_project(project_id.clone());
+                match crate::db::create_project_job_deduplicated(&self.db, job).await {
+                    Ok(_) => {
+                        report.reindex_jobs_queued += 1;
+                        info!(
+                            project = %slug,
+                            files = file_paths.len(),
+                            "Embedding heal: cleared unsearchable files and queued reindex"
+                        );
+                    }
+                    Err(e) => {
+                        warn!(project = %slug, error = %e, "Embedding heal: failed to queue reindex job");
+                        failures += 1;
+                    }
+                }
+            }
+        }
+
+        if failures > 0 {
+            return Err(Error::Internal(format!(
+                "Embedding heal incomplete: {} failure(s); will retry on next startup",
+                failures
+            )));
+        }
+        Ok(report)
     }
 
     /// Flush all memories whose file_path matches a regex pattern.

@@ -133,6 +133,46 @@ async fn main() -> Result<()> {
         });
     }
 
+    // One-time healing sweep (issue #39): reconcile memories whose SQLite
+    // row exists but whose vector never reached Qdrant (embedding provider
+    // outage during indexing, before writes were made atomic). File rows are
+    // cleared and their projects queued for reindex; agent/git rows are
+    // re-embedded in place. Same flag semantics as the sweep above: failure
+    // (Qdrant or provider unreachable) leaves the flag unset for a retry on
+    // the next startup.
+    {
+        let memory = state.memory.clone();
+        let db = state.db.clone();
+        tokio::spawn(async move {
+            const FLAG: &str = "heal_missing_embeddings_v1";
+            match db::maintenance_flag_done(&db, FLAG).await {
+                Ok(true) => {}
+                Ok(false) => match memory.heal_missing_embeddings().await {
+                    Ok(report) => {
+                        if let Err(e) = db::set_maintenance_flag(&db, FLAG).await {
+                            tracing::warn!(error = %e, "Failed to record embedding heal flag");
+                        } else if report.projects_affected == 0 {
+                            tracing::info!("Embedding heal: no unsearchable memories found");
+                        } else {
+                            tracing::info!(
+                                projects = report.projects_affected,
+                                files_cleared = report.files_cleared,
+                                reembedded = report.memories_reembedded,
+                                reindex_jobs = report.reindex_jobs_queued,
+                                "Embedding heal complete"
+                            );
+                        }
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "Embedding heal incomplete; will retry on next startup"
+                    ),
+                },
+                Err(e) => tracing::warn!(error = %e, "Failed to check maintenance flag"),
+            }
+        });
+    }
+
     // Build router
     let app = Router::new()
         .merge(api::routes(state.clone()))

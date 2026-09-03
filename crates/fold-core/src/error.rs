@@ -55,6 +55,12 @@ pub enum Error {
     #[error("Embedding error: {0}")]
     Embedding(String),
 
+    /// The embedding provider is temporarily unreachable (outage, quota,
+    /// revoked credentials). Transient by contract: callers should pause and
+    /// retry rather than treat affected work as permanently failed.
+    #[error("Embedding provider unavailable: {0}")]
+    EmbeddingUnavailable(String),
+
     #[error("LLM error: {0}")]
     Llm(String),
 
@@ -123,6 +129,9 @@ impl Error {
             // 501
             Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
 
+            // 503 — transient dependency outage; the caller can retry later
+            Self::EmbeddingUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+
             // 502
             Self::GitHub(_) | Self::GitLab(_) | Self::Llm(_) => StatusCode::BAD_GATEWAY,
 
@@ -151,6 +160,7 @@ impl Error {
             Self::Database(_) => "DATABASE_ERROR",
             Self::VectorStore(_) => "VECTOR_STORE_ERROR",
             Self::Embedding(_) => "EMBEDDING_ERROR",
+            Self::EmbeddingUnavailable(_) => "EMBEDDING_UNAVAILABLE",
             Self::Llm(_) => "LLM_ERROR",
             Self::GitHub(_) => "GITHUB_ERROR",
             Self::GitLab(_) => "GITLAB_ERROR",

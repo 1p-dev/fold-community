@@ -655,6 +655,13 @@ impl IndexerService {
         let progress = Arc::new(progress);
         let cancel = cancel.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
 
+        // Raised when a file exhausts the embedding wait-for-recovery
+        // patience: the provider outage is sustained, so walking further
+        // files would only summarise content it cannot store. The walk
+        // stops scheduling and index_project returns EmbeddingUnavailable,
+        // which the job worker turns into a paused job that auto-resumes.
+        let embeddings_stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
         // Each job may schedule up to its local window. The shared semaphore
         // bounds actual file processing across every active project job.
         stream::iter(files.into_iter().enumerate())
@@ -672,10 +679,12 @@ impl IndexerService {
                 let job_id = job_id.to_string();
                 let checkpoint = checkpoint.clone();
                 let git_dates = git_dates.clone();
+                let embeddings_stalled = Arc::clone(&embeddings_stalled);
 
                 async move {
                     // Check cancellation before processing each file
-                    if cancel.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) || embeddings_stalled.load(Ordering::Relaxed)
+                    {
                         return;
                     }
 
@@ -683,7 +692,8 @@ impl IndexerService {
 
                     // Cancellation may have happened while this file waited
                     // for a global slot.
-                    if cancel.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) || embeddings_stalled.load(Ordering::Relaxed)
+                    {
                         return;
                     }
 
@@ -709,6 +719,9 @@ impl IndexerService {
                             }
                         }
                         Err(e) => {
+                            if matches!(&e, Error::EmbeddingUnavailable(_)) {
+                                embeddings_stalled.store(true, Ordering::Relaxed);
+                            }
                             warn!(
                                 file = %file_path.display(),
                                 error = %e,
@@ -753,6 +766,29 @@ impl IndexerService {
         stats.skipped_files = skipped_count.load(Ordering::Relaxed);
         stats.errors = error_count.load(Ordering::Relaxed);
         stats.error_details = std::mem::take(&mut *error_details.lock().unwrap());
+
+        // A sustained embedding outage stops the pass. Completed files are
+        // durable (change detection skips them on the next attempt), the
+        // stalled ones left no partial state, and the error tells the job
+        // worker to pause until the provider recovers. Orphan cleanup must
+        // not run on this incomplete walk.
+        if embeddings_stalled.load(Ordering::Relaxed) {
+            warn!(
+                project = %project.slug,
+                indexed = stats.indexed_files,
+                total = stats.total_files,
+                "Index pass stalled: embedding provider unavailable"
+            );
+            return Err(Error::EmbeddingUnavailable(format!(
+                "index pass for {} stalled after {} of {} files ({} indexed, {} skipped); \
+                 the job will pause and resume when the embedding provider recovers",
+                project.slug,
+                processed_count.load(Ordering::Relaxed),
+                stats.total_files,
+                stats.indexed_files,
+                stats.skipped_files
+            )));
+        }
 
         // Orphan cleanup: remove memories for files no longer in the walk
         // (deleted, renamed, or newly excluded). Strictly guarded:
@@ -1080,7 +1116,7 @@ impl IndexerService {
         // Handle fold/ directory files specially - they are agent memories with frontmatter
         if rel_path.starts_with("fold/") && rel_path.ends_with(".md") {
             let result = self
-                .index_fold_memory(&content, &rel_path, project, root, job_id)
+                .index_fold_memory(&content, &rel_path, project, root, job_id, cancel)
                 .await;
             if result.is_ok() {
                 Self::record_checkpoint(checkpoint, &rel_path, &content_hash_value).await?;
@@ -1170,8 +1206,14 @@ impl IndexerService {
                 min_chars,
                 "Skipping tiny file, marking as done"
             );
-            self.write_skip_marker(project, &memory_id, &rel_path, &content_hash_value, "tiny_file")
-                .await;
+            self.write_skip_marker(
+                project,
+                &memory_id,
+                &rel_path,
+                &content_hash_value,
+                "tiny_file",
+            )
+            .await;
             Self::record_checkpoint(checkpoint, &rel_path, &content_hash_value).await?;
             return Ok(false);
         }
@@ -1228,6 +1270,7 @@ impl IndexerService {
                 author,
                 job_id,
                 git_dates,
+                cancel,
             )
             .await;
 
@@ -1313,6 +1356,75 @@ impl IndexerService {
         }
     }
 
+    /// Store one indexed memory, stalling in place while the embedding
+    /// provider is unavailable.
+    ///
+    /// Mirrors the LLM wait-for-recovery in `index_file_inner` (the v0.5.18
+    /// lesson: transient dependency outages must pause work, not convert
+    /// into per-item failures). The add is atomic — a failed attempt
+    /// persists nothing — so re-attempting is always safe, and the file's
+    /// LLM summaries stay in hand instead of being re-bought on a retry
+    /// pass. Re-attempts are gated on the embedding breaker turning
+    /// optimistic (about once a minute), so a stalled walk probes the
+    /// provider instead of hammering it. When the patience window expires
+    /// the EmbeddingUnavailable error propagates, the walk stops, and the
+    /// job pauses until the provider recovers.
+    async fn add_for_indexing_with_embed_wait(
+        &self,
+        project: &Project,
+        job_id: &str,
+        create: MemoryCreate,
+        auto_metadata: bool,
+        cancel: Option<&CancellationFlag>,
+    ) -> Result<crate::models::Memory> {
+        const EMBED_WAIT_PATIENCE_SECS: u64 = 300;
+        const EMBED_WAIT_POLL_SECS: u64 = 5;
+
+        let wait_start = std::time::Instant::now();
+        let mut logged = false;
+        loop {
+            match self
+                .memory_service
+                .add_for_indexing_job(
+                    &project.id,
+                    &project.slug,
+                    job_id,
+                    create.clone(),
+                    auto_metadata,
+                )
+                .await
+            {
+                Err(Error::EmbeddingUnavailable(msg)) => {
+                    let cancelled = cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+                    if cancelled || wait_start.elapsed().as_secs() > EMBED_WAIT_PATIENCE_SECS {
+                        return Err(Error::EmbeddingUnavailable(msg));
+                    }
+                    if !logged {
+                        warn!(
+                            error = %msg,
+                            "Embedding provider unavailable, waiting for recovery before storing memory"
+                        );
+                        logged = true;
+                    }
+                    // Hold until the breaker turns optimistic, cancellation
+                    // wins, or patience runs out (checked at the top of the
+                    // next iteration).
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(EMBED_WAIT_POLL_SECS))
+                            .await;
+                        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+                            || wait_start.elapsed().as_secs() > EMBED_WAIT_PATIENCE_SECS
+                            || self.memory_service.embeddings_available().await
+                        {
+                            break;
+                        }
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
     /// Index a file's raw content as a single memory, without chunking or
     /// LLM summarisation.
     ///
@@ -1334,6 +1446,7 @@ impl IndexerService {
         author: Option<&str>,
         job_id: &str,
         git_dates: Option<&HashMap<String, fold_git::GitFileDates>>,
+        cancel: Option<&CancellationFlag>,
     ) -> Result<bool> {
         let resolved = Self::resolve_file_dates(file_path, root, rel_path, None, git_dates).await;
 
@@ -1355,7 +1468,10 @@ impl IndexerService {
             content: content.to_string(),
             author: author.map(String::from),
             title: Some(title),
-            context: Some(format!("Source file: {} (raw content, no chunks)", rel_path)),
+            context: Some(format!(
+                "Source file: {} (raw content, no chunks)",
+                rel_path
+            )),
             file_path: Some(rel_path.to_string()),
             language: if language.is_empty() {
                 None
@@ -1369,8 +1485,7 @@ impl IndexerService {
             ..Default::default()
         };
 
-        self.memory_service
-            .add_for_indexing_job(&project.id, &project.slug, job_id, create, false)
+        self.add_for_indexing_with_embed_wait(project, job_id, create, false, cancel)
             .await?;
 
         // Update hash cache
@@ -1407,6 +1522,7 @@ impl IndexerService {
         author: Option<&str>,
         job_id: &str,
         git_dates: Option<&HashMap<String, fold_git::GitFileDates>>,
+        cancel: Option<&CancellationFlag>,
     ) -> Result<bool> {
         let file_rss_start = process_memory_mb().unwrap_or(0.0);
         let file_start = std::time::Instant::now();
@@ -1464,6 +1580,7 @@ impl IndexerService {
                     author,
                     job_id,
                     git_dates,
+                    cancel,
                 )
                 .await;
         }
@@ -1725,8 +1842,7 @@ impl IndexerService {
             };
 
             let memory = self
-                .memory_service
-                .add_for_indexing_job(&project.id, &project.slug, job_id, create, false)
+                .add_for_indexing_with_embed_wait(project, job_id, create, false, cancel)
                 .await?;
 
             info!(
@@ -1845,8 +1961,7 @@ impl IndexerService {
             };
 
             match self
-                .memory_service
-                .add_for_indexing_job(&project.id, &project.slug, job_id, chunk_create, false)
+                .add_for_indexing_with_embed_wait(project, job_id, chunk_create, false, cancel)
                 .await
             {
                 Ok(chunk_mem) => {
@@ -1858,12 +1973,30 @@ impl IndexerService {
                     );
                 }
                 Err(e) => {
+                    // A partially stored file must not survive: the rows
+                    // already written carry the current content_hash, so
+                    // change detection would skip the file forever while its
+                    // remaining chunks stay unsearchable (issue #39). Clear
+                    // the file's state so the next pass retries it whole,
+                    // and fail the file so the pass counts it.
                     warn!(
                         file = %rel_path,
                         chunk = i + 1,
                         error = %e,
-                        "Failed to create chunk memory (non-fatal)"
+                        "Failed to create chunk memory; clearing partial file state for retry"
                     );
+                    if let Err(del) = self
+                        .memory_service
+                        .delete_by_file_path(&project.id, &project.slug, rel_path)
+                        .await
+                    {
+                        warn!(
+                            file = %rel_path,
+                            error = %del,
+                            "Failed to clear partial file state after chunk failure"
+                        );
+                    }
+                    return Err(e);
                 }
             }
         }
@@ -1910,6 +2043,7 @@ impl IndexerService {
         project: &Project,
         _root: &Path,
         job_id: &str,
+        cancel: Option<&CancellationFlag>,
     ) -> Result<bool> {
         // Parse the frontmatter to extract memory metadata
         let (storage_memory, body) = match self.fold_storage.parse_memory_file(content) {
@@ -1976,8 +2110,7 @@ impl IndexerService {
         // Add memory to database and vector store
         // auto_metadata=true will analyse content for keywords/context
         let memory = self
-            .memory_service
-            .add_for_indexing_job(&project.id, &project.slug, job_id, create, true)
+            .add_for_indexing_with_embed_wait(project, job_id, create, true, cancel)
             .await?;
 
         info!(

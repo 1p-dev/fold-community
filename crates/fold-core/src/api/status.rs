@@ -210,6 +210,12 @@ pub struct EmbeddingStatus {
     pub model: String,
     pub loaded: bool,
     pub dimension: u32,
+    /// False while the failure breaker is open (recent calls all failed).
+    pub available: bool,
+    /// Last all-provider failure message, if any.
+    pub error: Option<String>,
+    /// Consecutive all-provider failures (resets on success).
+    pub error_count: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -355,9 +361,13 @@ async fn readiness_check(State(state): State<AppState>) -> impl IntoResponse {
     }
     checks.push(qdrant_check);
 
-    // Check embeddings model
+    // Check embeddings model. Degraded embeddings (provider outage, or
+    // hash-fallback mode) must NOT fail readiness: the pod can still serve
+    // every non-semantic endpoint, and pulling the whole fleet out of
+    // rotation during a provider outage turns a degraded dependency into a
+    // total outage. The check row still reports the degraded state.
     let embedding_check = check_embeddings(&state).await;
-    if embedding_check.status != HealthStatus::Healthy {
+    if embedding_check.status == HealthStatus::Unhealthy {
         all_healthy = false;
     }
     checks.push(embedding_check);
@@ -430,13 +440,17 @@ async fn system_status(
         memory_usage_mb: get_memory_usage_mb(),
     };
 
-    // Determine overall status
-    let status = if database.connected && qdrant.connected {
-        HealthStatus::Healthy
-    } else if database.connected || qdrant.connected {
+    // Determine overall status. An embedding-provider outage degrades the
+    // service (semantic search and indexing pause) but does not make it
+    // unhealthy — most endpoints still work and the condition self-heals
+    // when the provider recovers. Before issue #40 this stayed "healthy"
+    // through a 26-hour 100%-failure window.
+    let status = if !database.connected && !qdrant.connected {
+        HealthStatus::Unhealthy
+    } else if !database.connected || !qdrant.connected || !embeddings.available {
         HealthStatus::Degraded
     } else {
-        HealthStatus::Unhealthy
+        HealthStatus::Healthy
     };
 
     Ok(Json(SystemStatusResponse {
@@ -990,10 +1004,25 @@ async fn check_embeddings(state: &AppState) -> DependencyCheck {
 
     // Check if embeddings service has providers configured
     let has_providers = state.embeddings.has_providers().await;
+    let in_error_state = has_providers && state.embeddings.is_in_error_state().await;
     let latency_ms = start.elapsed().as_millis() as u64;
 
     // Embeddings are healthy if providers are configured OR if we're in fallback mode
-    let (status, message) = if has_providers {
+    let (status, message) = if in_error_state {
+        // Providers configured but recent calls all failed (outage, quota,
+        // revoked credentials). Indexing pauses and search returns 503
+        // until a probe succeeds.
+        let detail = state
+            .embeddings
+            .get_error_info()
+            .await
+            .map(|(msg, count)| format!(" ({} consecutive failures; last: {})", count, msg))
+            .unwrap_or_default();
+        (
+            HealthStatus::Degraded,
+            Some(format!("Embedding provider unavailable{}", detail)),
+        )
+    } else if has_providers {
         (HealthStatus::Healthy, None)
     } else {
         // Degraded - will use hash-based fallback
@@ -1066,10 +1095,19 @@ async fn get_embedding_status(state: &AppState) -> Result<EmbeddingStatus> {
         .map(|p| format!("{}/{}", p.name, p.model))
         .unwrap_or_else(|| "hash-placeholder".to_string());
 
+    let in_error_state = state.embeddings.is_in_error_state().await;
+    let (error, error_count) = match state.embeddings.get_error_info().await {
+        Some((msg, count)) => (Some(msg), count),
+        None => (None, 0),
+    };
+
     Ok(EmbeddingStatus {
         model,
         loaded: true,
         dimension: state.embeddings.dimension().await as u32,
+        available: !in_error_state,
+        error,
+        error_count,
     })
 }
 

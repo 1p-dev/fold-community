@@ -25,9 +25,10 @@ use super::token_usage::{estimate_tokens, normalize_token_usage, ReportedTokenUs
 use super::ClaudeCodeService;
 use crate::config::LlmConfig;
 use crate::db::{
-    list_enabled_llm_providers, seed_claudecode_provider_async, seed_llm_providers_from_env,
-    update_llm_provider_last_used, DbPool, LlmProviderRow, NewProjectTokenUsage,
-    ProjectTokenUsageKind, ProjectTokenUsageOperation,
+    list_enabled_llm_providers, reconcile_llm_provider_keys_from_env,
+    seed_claudecode_provider_async, seed_llm_providers_from_env, update_llm_provider_last_used,
+    DbPool, LlmProviderRow, NewProjectTokenUsage, ProjectTokenUsageKind,
+    ProjectTokenUsageOperation,
 };
 use crate::error::{Error, Result};
 use crate::models::{CodeSummary, CommitInfo, Memory, SuggestedLink};
@@ -279,6 +280,19 @@ impl LlmService {
             .user_agent(concat!("fold/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("Failed to create HTTP client");
+
+        // Reconcile stored API keys with the environment on every startup —
+        // seeding only runs on an empty table, so a rotated env secret never
+        // reaches an existing row otherwise (issue #40). Credential only;
+        // API-set enabled/priority/config are preserved.
+        match reconcile_llm_provider_keys_from_env(&db, &config.providers).await {
+            Ok(0) => {}
+            Ok(n) => info!(
+                reconciled = n,
+                "LLM provider API keys updated from environment"
+            ),
+            Err(e) => warn!(error = %e, "Failed to reconcile LLM provider keys from env"),
+        }
 
         // Try to load providers from database
         let db_providers = list_enabled_llm_providers(&db).await?;

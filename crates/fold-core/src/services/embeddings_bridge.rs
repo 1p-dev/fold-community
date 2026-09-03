@@ -16,7 +16,8 @@ use tracing::{info, warn};
 
 use crate::config::EmbeddingConfig;
 use crate::db::{
-    list_enabled_embedding_providers, seed_embedding_providers_from_env,
+    list_enabled_embedding_providers, reconcile_embedding_provider_keys_from_env,
+    record_embedding_provider_error, seed_embedding_providers_from_env,
     update_embedding_provider_last_used, DbPool, EmbeddingProviderRow, NewProjectTokenUsage,
     ProjectTokenUsageKind, ProjectTokenUsageOperation,
 };
@@ -33,6 +34,12 @@ struct DbCallbacks {
 impl EmbeddingCallbacks for DbCallbacks {
     async fn on_provider_used(&self, provider_id: &str) {
         let _ = update_embedding_provider_last_used(&self.db, provider_id).await;
+    }
+
+    async fn on_provider_error(&self, provider_id: &str, error: &str) {
+        // Persist per-provider failure counters so a broken provider is
+        // distinguishable from a healthy idle one via the API (issue #40).
+        let _ = record_embedding_provider_error(&self.db, provider_id, error).await;
     }
 }
 
@@ -82,6 +89,20 @@ impl EmbeddingService {
     ///
     /// On first run, seeds providers from environment variables.
     pub async fn new(db: DbPool, config: &EmbeddingConfig) -> Result<Self> {
+        // Reconcile stored API keys with the environment on every startup.
+        // Seeding only runs when the table is empty, so a rotated env secret
+        // otherwise never reaches the stored row and fold keeps presenting
+        // the revoked key forever (issue #40). Only the credential is
+        // reconciled — enabled/priority/model set via the API are preserved.
+        match reconcile_embedding_provider_keys_from_env(&db, &config.providers).await {
+            Ok(0) => {}
+            Ok(n) => info!(
+                reconciled = n,
+                "Embedding provider API keys updated from environment"
+            ),
+            Err(e) => warn!(error = %e, "Failed to reconcile embedding provider keys from env"),
+        }
+
         // Try to load providers from database
         let db_providers = list_enabled_embedding_providers(&db).await?;
 
@@ -206,12 +227,42 @@ impl EmbeddingService {
         self.inner.has_providers().await
     }
 
+    /// Check if the embedding service is currently usable: providers are
+    /// configured and the failure breaker is not open. Turns optimistic
+    /// periodically while open so a real call can act as the probe.
+    pub async fn is_available(&self) -> bool {
+        self.inner.is_available().await
+    }
+
+    /// True while recent embedding calls have all failed (breaker open).
+    pub async fn is_in_error_state(&self) -> bool {
+        self.inner.is_in_error_state().await
+    }
+
+    /// Issue one tiny live embedding to test provider health. Success resets
+    /// the breaker. Only for availability checks, never hot paths.
+    pub async fn probe(&self) -> bool {
+        self.inner.probe().await
+    }
+
+    /// Last all-provider failure message and consecutive failure count.
+    pub async fn get_error_info(&self) -> Option<(String, u32)> {
+        self.inner.get_error_info().await
+    }
+
+    /// Map an embedding-service failure to the transient unavailable error.
+    ///
+    /// The inner service only errors after every configured provider failed,
+    /// which by contract means the dependency is down (outage, quota, bad
+    /// credentials) — a state that recovers, so callers pause and retry
+    /// rather than recording permanent failures.
+    fn unavailable(e: fold_embeddings::Error) -> Error {
+        Error::EmbeddingUnavailable(e.to_string())
+    }
+
     /// Generate embeddings for multiple texts.
     pub async fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
-        self.inner
-            .embed(texts)
-            .await
-            .map_err(|e| Error::Internal(e.to_string()))
+        self.inner.embed(texts).await.map_err(Self::unavailable)
     }
 
     /// Generate embeddings and attribute the successful provider call to one project.
@@ -228,7 +279,7 @@ impl EmbeddingService {
             .inner
             .embed_with_usage(texts)
             .await
-            .map_err(|e| Error::Internal(e.to_string()))?;
+            .map_err(Self::unavailable)?;
         Ok(self
             .record_scoped_usage(
                 project_id,
@@ -245,7 +296,7 @@ impl EmbeddingService {
         self.inner
             .embed_single(text)
             .await
-            .map_err(|e| Error::Internal(e.to_string()))
+            .map_err(Self::unavailable)
     }
 
     /// Generate one embedding and attribute the successful provider call to one project.
@@ -255,7 +306,7 @@ impl EmbeddingService {
             .inner
             .embed_single_with_usage(text)
             .await
-            .map_err(|e| Error::Internal(e.to_string()))?;
+            .map_err(Self::unavailable)?;
         Ok(self
             .record_scoped_usage(
                 project_id,
@@ -284,7 +335,7 @@ impl EmbeddingService {
             .inner
             .embed_single_with_usage(text)
             .await
-            .map_err(|e| Error::Internal(e.to_string()))?;
+            .map_err(Self::unavailable)?;
         Ok(self
             .record_scoped_usage(
                 project_id,
@@ -303,7 +354,7 @@ impl EmbeddingService {
         self.inner
             .embed_single_for_search(text)
             .await
-            .map_err(|e| Error::Internal(e.to_string()))
+            .map_err(Self::unavailable)
     }
 
     /// Generate one search embedding and attribute it to one canonical project ID.
@@ -317,7 +368,7 @@ impl EmbeddingService {
             .inner
             .embed_single_for_search_with_usage(text)
             .await
-            .map_err(|e| Error::Internal(e.to_string()))?;
+            .map_err(Self::unavailable)?;
         Ok(self
             .record_scoped_usage(
                 project_id,
@@ -338,7 +389,7 @@ impl EmbeddingService {
         self.inner
             .embed_batch(texts, batch_size)
             .await
-            .map_err(|e| Error::Internal(e.to_string()))
+            .map_err(Self::unavailable)
     }
 
     /// Generate bounded batches and record each successful provider request once.

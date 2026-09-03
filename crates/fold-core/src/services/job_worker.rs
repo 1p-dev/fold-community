@@ -40,6 +40,20 @@ const STALE_CHECK_INTERVAL_SECS: u64 = 60;
 /// How often to check for provider availability and resume paused jobs (seconds)
 const PROVIDER_CHECK_INTERVAL_SECS: u64 = 30;
 
+/// True for the `PAUSED:*` control sentinel that run control and the
+/// provider gates raise. Matched on the variant's inner message — the
+/// Display form carries an "Internal error: " prefix, so string comparison
+/// on `to_string()` silently never matches (paused jobs used to be recorded
+/// as failed executions and emitted job_failed events).
+fn is_paused_sentinel(e: &Error) -> bool {
+    matches!(e, Error::Internal(msg) if msg.starts_with("PAUSED:"))
+}
+
+/// True for the `CANCELLED` control sentinel raised by run control.
+fn is_cancelled_sentinel(e: &Error) -> bool {
+    matches!(e, Error::Internal(msg) if msg == "CANCELLED")
+}
+
 /// Background job worker service.
 #[derive(Clone)]
 pub struct JobWorker {
@@ -276,11 +290,24 @@ impl JobWorker {
     }
 
     /// Check if LLM and embedding providers are available.
+    ///
+    /// Configuration alone is not availability: during the 2026-09 Gemini
+    /// billing outage every provider was configured yet returned 403 for a
+    /// day (issue #39). When the embedding breaker is open, only a live
+    /// probe may report recovery — otherwise paused jobs would flap between
+    /// resume and re-pause on optimism alone. The probe costs one tiny
+    /// embedding call and runs only while the breaker is open.
     async fn check_providers_available(&self) -> bool {
-        let llm_available = self.inner.llm.is_available().await;
-        let embeddings_available = self.inner.embeddings.has_providers().await;
-
-        llm_available && embeddings_available
+        if !self.inner.llm.is_available().await {
+            return false;
+        }
+        if !self.inner.embeddings.has_providers().await {
+            return false;
+        }
+        if self.inner.embeddings.is_in_error_state().await {
+            return self.inner.embeddings.probe().await;
+        }
+        true
     }
 
     /// Run provider availability check loop.
@@ -452,8 +479,8 @@ impl JobWorker {
             if let Some(exec) = execution {
                 let (status, error) = match &result {
                     Ok(()) => ("success", None),
-                    Err(ref e) if e.to_string().starts_with("PAUSED:") => ("paused", None),
-                    Err(ref e) if e.to_string() == "CANCELLED" => ("cancelled", None),
+                    Err(e) if is_paused_sentinel(e) => ("paused", None),
+                    Err(e) if is_cancelled_sentinel(e) => ("cancelled", None),
                     Err(e) => ("failed", Some(e.to_string())),
                 };
                 let _ = db::complete_job_execution(
@@ -478,7 +505,7 @@ impl JobWorker {
                         project_name.as_deref(),
                     );
                 }
-                Err(ref e) if e.to_string().starts_with("PAUSED:") => {
+                Err(ref e) if is_paused_sentinel(e) => {
                     // Paused jobs retain identity and are resumed by their owning condition.
                     info!(job_id = %job_id, duration_ms, reason = %e, "Job paused");
                     // Emit job paused event
@@ -489,7 +516,7 @@ impl JobWorker {
                         project_name.as_deref(),
                     );
                 }
-                Err(ref e) if e.to_string() == "CANCELLED" => {
+                Err(ref e) if is_cancelled_sentinel(e) => {
                     // Job was cancelled by user, don't retry
                     info!(job_id = %job_id, duration_ms, "Job cancelled by user");
                 }
@@ -683,6 +710,45 @@ impl JobWorker {
                 warn!(job_id, job_type, "Unknown job type");
                 Err(Error::Internal(format!("Unknown job type: {}", job_type)))
             }
+        };
+
+        // A sustained embedding outage is not a job failure: the work is
+        // durable up to the stall and resumes exactly where it left off.
+        // Pause the job (same shape as the claim-time provider gate) so the
+        // provider check loop auto-resumes it once a live probe succeeds,
+        // instead of burning bounded retries against a dead provider.
+        let result = match result {
+            Err(e) if matches!(e, Error::EmbeddingUnavailable(_)) => {
+                warn!(job_id, job_type, error = %e, "Embedding provider unavailable - pausing job");
+                self.log_job(
+                    job_id,
+                    LogLevel::Warn,
+                    &format!(
+                        "Paused: {}. The job resumes automatically when the provider recovers.",
+                        e
+                    ),
+                )
+                .await?;
+
+                *self.inner.providers_available.write().await = false;
+
+                let paused = db::pause_job_owned(
+                    &self.inner.db,
+                    job_id,
+                    &self.inner.worker_id,
+                    &e.to_string(),
+                )
+                .await?;
+
+                if paused.is_none() {
+                    // Lost ownership or a cancel raced the pause; let run
+                    // control decide the terminal state.
+                    self.check_run_control(job_id).await?;
+                }
+
+                Err(Error::Internal("PAUSED:providers_unavailable".to_string()))
+            }
+            other => other,
         };
 
         // Mark complete on success (retry handled by caller on error)
@@ -1024,6 +1090,14 @@ impl JobWorker {
                 Ok(_) => {
                     indexed += 1;
                     debug!(job_id, file = %file_path, "Indexed file");
+                }
+                // A sustained provider outage (the file already waited out
+                // the indexer's recovery patience) stalls every remaining
+                // file too. Stop here so the job pauses and auto-resumes;
+                // completed files are skipped by change detection on resume.
+                Err(e) if matches!(e, Error::EmbeddingUnavailable(_)) => {
+                    warn!(job_id, file = %file_path, error = %e, "Embedding provider unavailable, stopping index pass");
+                    return Err(e);
                 }
                 Err(e) => {
                     failed += 1;
@@ -1508,8 +1582,15 @@ impl JobWorker {
                 }
             }
             Err(e) => {
-                self.log_job(job_id, LogLevel::Error, &format!("Reindex failed: {}", e))
-                    .await?;
+                // A provider stall is pause-bound, not a failure — the pause
+                // intercept in process_job logs the resume promise.
+                if matches!(e, Error::EmbeddingUnavailable(_)) {
+                    self.log_job(job_id, LogLevel::Warn, &format!("Reindex stalled: {}", e))
+                        .await?;
+                } else {
+                    self.log_job(job_id, LogLevel::Error, &format!("Reindex failed: {}", e))
+                        .await?;
+                }
                 return Err(e);
             }
         }
@@ -2073,4 +2154,30 @@ fn hostname() -> String {
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .unwrap_or_else(|_| "unknown".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_sentinels_match_on_variant_not_display() {
+        let paused = Error::Internal("PAUSED:providers_unavailable".to_string());
+        let cancelled = Error::Internal("CANCELLED".to_string());
+        assert!(is_paused_sentinel(&paused));
+        assert!(is_cancelled_sentinel(&cancelled));
+
+        // The Display form carries an "Internal error: " prefix, so the old
+        // `to_string().starts_with("PAUSED:")` comparison silently never
+        // matched. Keep the sentinel checks on the variant's inner message.
+        assert!(paused.to_string().starts_with("Internal error: "));
+
+        assert!(!is_paused_sentinel(&Error::EmbeddingUnavailable(
+            "x".into()
+        )));
+        assert!(!is_paused_sentinel(&Error::Internal("CANCELLED".into())));
+        assert!(!is_cancelled_sentinel(&Error::Internal(
+            "PAUSED:project".into()
+        )));
+    }
 }

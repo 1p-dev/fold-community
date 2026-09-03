@@ -872,6 +872,87 @@ pub async fn seed_embedding_providers_from_env(
     Ok(results)
 }
 
+/// Reconcile stored embedding provider API keys with the environment.
+///
+/// Seeding only runs when the table is empty, so a rotated env secret never
+/// reaches an existing row — fold keeps presenting the revoked key until an
+/// operator PUTs the provider by hand (issue #40). In env-seeded
+/// deployments the environment is the operator's source of truth for the
+/// credential, so a differing non-empty env key overwrites the stored one.
+/// Nothing else is touched: enabled, priority, and config set via the API
+/// are preserved, and OAuth providers (`auth_type != 'api_key'`) are never
+/// altered. Returns the number of rows updated; each update is logged.
+pub async fn reconcile_embedding_provider_keys_from_env(
+    pool: &DbPool,
+    providers: &[crate::config::EmbeddingProvider],
+) -> Result<u32> {
+    let mut updated = 0u32;
+    for provider in providers {
+        if provider.api_key.trim().is_empty() {
+            continue;
+        }
+        let result = sqlx::query(
+            r#"
+            UPDATE embedding_providers
+            SET api_key = ?, updated_at = datetime('now')
+            WHERE name = ? AND auth_type = 'api_key'
+              AND (api_key IS NULL OR api_key != ?)
+            "#,
+        )
+        .bind(&provider.api_key)
+        .bind(&provider.name)
+        .bind(&provider.api_key)
+        .execute(pool)
+        .await?;
+        if result.rows_affected() > 0 {
+            tracing::warn!(
+                provider = %provider.name,
+                "Stored embedding provider API key differed from environment; updated to the env value"
+            );
+            updated += result.rows_affected() as u32;
+        }
+    }
+    Ok(updated)
+}
+
+/// Reconcile stored LLM provider API keys with the environment.
+///
+/// Same contract as [`reconcile_embedding_provider_keys_from_env`]; the LLM
+/// seeding path has the identical gap (the claudecode OAuth row already
+/// gets its token refreshed on every startup — API-key rows never did).
+pub async fn reconcile_llm_provider_keys_from_env(
+    pool: &DbPool,
+    providers: &[crate::config::LlmProvider],
+) -> Result<u32> {
+    let mut updated = 0u32;
+    for provider in providers {
+        if provider.api_key.trim().is_empty() {
+            continue;
+        }
+        let result = sqlx::query(
+            r#"
+            UPDATE llm_providers
+            SET api_key = ?, updated_at = datetime('now')
+            WHERE name = ? AND auth_type = 'api_key'
+              AND (api_key IS NULL OR api_key != ?)
+            "#,
+        )
+        .bind(&provider.api_key)
+        .bind(&provider.name)
+        .bind(&provider.api_key)
+        .execute(pool)
+        .await?;
+        if result.rows_affected() > 0 {
+            tracing::warn!(
+                provider = %provider.name,
+                "Stored LLM provider API key differed from environment; updated to the env value"
+            );
+            updated += result.rows_affected() as u32;
+        }
+    }
+    Ok(updated)
+}
+
 /// Seed Claude Code provider from ~/.claude credentials.
 /// This reads the OAuth token from Claude Code's local credentials file.
 pub async fn seed_claudecode_provider_async(
@@ -1052,6 +1133,84 @@ mod tests {
         let pool = init_pool(":memory:").await.unwrap();
         migrate(&pool).await.unwrap();
         pool
+    }
+
+    #[tokio::test]
+    async fn reconcile_updates_only_differing_api_key_rows() {
+        let pool = setup_test_db().await;
+
+        // Seeded row holding the original (now rotated-away) key.
+        upsert_embedding_provider(
+            &pool,
+            CreateEmbeddingProvider {
+                name: "gemini".to_string(),
+                enabled: true,
+                priority: 1,
+                search_priority: None,
+                auth_type: "api_key".to_string(),
+                api_key: Some("key-april".to_string()),
+                config: serde_json::json!({"model": "gemini-embedding-001"}),
+            },
+        )
+        .await
+        .unwrap();
+
+        let env = vec![crate::config::EmbeddingProvider {
+            name: "gemini".to_string(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            model: "gemini-embedding-001".to_string(),
+            api_key: "key-rotated".to_string(),
+            priority: 1,
+            search_priority: None,
+        }];
+
+        // Rotated env key overwrites the stored one.
+        let updated = reconcile_embedding_provider_keys_from_env(&pool, &env)
+            .await
+            .unwrap();
+        assert_eq!(updated, 1);
+        let stored: String =
+            sqlx::query_scalar("SELECT api_key FROM embedding_providers WHERE name = 'gemini'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, "key-rotated");
+
+        // Matching key: no-op.
+        let updated = reconcile_embedding_provider_keys_from_env(&pool, &env)
+            .await
+            .unwrap();
+        assert_eq!(updated, 0);
+
+        // Empty env key never clobbers a stored one.
+        let mut env_empty = env.clone();
+        env_empty[0].api_key = "  ".to_string();
+        let updated = reconcile_embedding_provider_keys_from_env(&pool, &env_empty)
+            .await
+            .unwrap();
+        assert_eq!(updated, 0);
+
+        // OAuth rows are never altered even under the same name.
+        upsert_embedding_provider(
+            &pool,
+            CreateEmbeddingProvider {
+                name: "custom-oauth".to_string(),
+                enabled: true,
+                priority: 2,
+                search_priority: None,
+                auth_type: "oauth".to_string(),
+                api_key: Some("oauth-token".to_string()),
+                config: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        let mut env_oauth = env.clone();
+        env_oauth[0].name = "custom-oauth".to_string();
+        let updated = reconcile_embedding_provider_keys_from_env(&pool, &env_oauth)
+            .await
+            .unwrap();
+        assert_eq!(updated, 0);
     }
 
     #[tokio::test]

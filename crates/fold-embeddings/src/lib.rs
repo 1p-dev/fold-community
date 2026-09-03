@@ -30,8 +30,9 @@
 //! # }
 //! ```
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,13 @@ const RETRY_DELAY_MS: u64 = 500;
 
 /// Maximum texts per batch for API calls
 const MAX_BATCH_SIZE: usize = 100;
+
+/// Consecutive all-provider failures before `is_available` reports an outage.
+/// Mirrors the LLM service's breaker so both dependency gates behave alike.
+const ERROR_THRESHOLD: u32 = 3;
+
+/// Minimum seconds between optimistic retries once the breaker is open.
+const HEALTH_CHECK_INTERVAL_SECS: u64 = 60;
 
 // ============================================================================
 // Error types
@@ -368,6 +376,13 @@ impl<T> EmbeddingOutput<T> {
 pub trait EmbeddingCallbacks: Send + Sync {
     /// Called after a provider is successfully used.
     async fn on_provider_used(&self, provider_id: &str);
+
+    /// Called after a provider call fails (per provider attempt, before
+    /// fallback). Default is a no-op so implementations that only track
+    /// successes keep compiling. Implement it to persist error counters —
+    /// a provider failing 100% of requests must not look idle-and-healthy
+    /// (issue #40).
+    async fn on_provider_error(&self, _provider_id: &str, _error: &str) {}
 }
 
 /// No-op implementation for when no callbacks are needed.
@@ -398,6 +413,12 @@ struct EmbeddingServiceInner {
     client: Client,
     initialized: RwLock<bool>,
     callbacks: Option<Arc<dyn EmbeddingCallbacks>>,
+    /// Consecutive all-provider failures (reset on any success).
+    error_count: AtomicU32,
+    /// Last all-provider failure message, for status surfaces.
+    last_error: RwLock<Option<String>>,
+    /// When the breaker last let a call through (or recorded a failure).
+    last_health_check: RwLock<Option<Instant>>,
 }
 
 impl EmbeddingService {
@@ -442,6 +463,9 @@ impl EmbeddingService {
                 client,
                 initialized: RwLock::new(false),
                 callbacks,
+                error_count: AtomicU32::new(0),
+                last_error: RwLock::new(None),
+                last_health_check: RwLock::new(None),
             }),
         })
     }
@@ -479,6 +503,9 @@ impl EmbeddingService {
                 client,
                 initialized: RwLock::new(false),
                 callbacks,
+                error_count: AtomicU32::new(0),
+                last_error: RwLock::new(None),
+                last_health_check: RwLock::new(None),
             }),
         })
     }
@@ -519,6 +546,78 @@ impl EmbeddingService {
     pub async fn has_providers(&self) -> bool {
         let guard = self.inner.providers.read().await;
         !guard.is_empty()
+    }
+
+    /// Check if the embedding service is currently usable.
+    ///
+    /// Returns false when no providers are configured OR when recent calls
+    /// have all failed (breaker open). While the breaker is open it turns
+    /// optimistic once per [`HEALTH_CHECK_INTERVAL_SECS`], letting one real
+    /// call through as the probe; a success resets the breaker. Mirrors the
+    /// LLM service's `is_available`.
+    pub async fn is_available(&self) -> bool {
+        if !self.has_providers().await {
+            return false;
+        }
+
+        if self.inner.error_count.load(Ordering::Relaxed) >= ERROR_THRESHOLD {
+            let last_check = self.inner.last_health_check.read().await;
+            if let Some(last) = *last_check {
+                if last.elapsed().as_secs() < HEALTH_CHECK_INTERVAL_SECS {
+                    return false;
+                }
+            }
+            // Optimistic window: don't reset here — the next successful
+            // call clears the breaker.
+        }
+
+        true
+    }
+
+    /// True while recent calls have all failed (breaker open), regardless of
+    /// the optimism window. Callers that want certainty should follow up with
+    /// [`probe`].
+    pub async fn is_in_error_state(&self) -> bool {
+        self.has_providers().await
+            && self.inner.error_count.load(Ordering::Relaxed) >= ERROR_THRESHOLD
+    }
+
+    /// Issue one tiny live embedding to test provider health.
+    ///
+    /// Success resets the breaker (via the normal success path); failure
+    /// re-arms it. Intended for the job worker's provider check loop while
+    /// the breaker is open — never call this on a hot path.
+    pub async fn probe(&self) -> bool {
+        self.embed_single("fold embedding health probe")
+            .await
+            .is_ok()
+    }
+
+    /// Last all-provider failure message and the consecutive failure count.
+    pub async fn get_error_info(&self) -> Option<(String, u32)> {
+        let error = self.inner.last_error.read().await;
+        error
+            .as_ref()
+            .map(|msg| (msg.clone(), self.inner.error_count.load(Ordering::Relaxed)))
+    }
+
+    /// Record an all-provider failure into the breaker.
+    async fn record_error(&self, error: &str) {
+        {
+            let mut last_error = self.inner.last_error.write().await;
+            *last_error = Some(error.to_string());
+        }
+        self.inner.error_count.fetch_add(1, Ordering::Relaxed);
+        let mut last_check = self.inner.last_health_check.write().await;
+        *last_check = Some(Instant::now());
+    }
+
+    /// Clear the breaker after a successful call.
+    async fn clear_error(&self) {
+        if self.inner.error_count.swap(0, Ordering::Relaxed) > 0 {
+            let mut last_error = self.inner.last_error.write().await;
+            *last_error = None;
+        }
     }
 
     /// Lazily initialize the service.
@@ -591,6 +690,7 @@ impl EmbeddingService {
                             callbacks.on_provider_used(&provider.id).await;
                         }
                     }
+                    self.clear_error().await;
                     return Ok(output);
                 }
                 Err(e) => {
@@ -599,6 +699,13 @@ impl EmbeddingService {
                         error = %e,
                         "Embedding provider failed, trying next"
                     );
+                    if !provider.id.is_empty() {
+                        if let Some(callbacks) = &self.inner.callbacks {
+                            callbacks
+                                .on_provider_error(&provider.id, &e.to_string())
+                                .await;
+                        }
+                    }
                     last_error = Some(e);
                 }
             }
@@ -606,7 +713,9 @@ impl EmbeddingService {
 
         // When providers are configured but ALL fail, return error (don't use hash fallback)
         // This ensures indexing stops and waits for providers to come back online
-        Err(last_error.unwrap_or(Error::AllProvidersFailed))
+        let err = last_error.unwrap_or(Error::AllProvidersFailed);
+        self.record_error(&err.to_string()).await;
+        Err(err)
     }
 
     /// Generate embedding for a single text.
@@ -642,6 +751,7 @@ impl EmbeddingService {
                             callbacks.on_provider_used(&provider.id).await;
                         }
                     }
+                    self.clear_error().await;
                     return Ok(output);
                 }
                 Err(e) => {
@@ -650,13 +760,22 @@ impl EmbeddingService {
                         error = %e,
                         "Embedding provider failed, trying next"
                     );
+                    if !provider.id.is_empty() {
+                        if let Some(callbacks) = &self.inner.callbacks {
+                            callbacks
+                                .on_provider_error(&provider.id, &e.to_string())
+                                .await;
+                        }
+                    }
                     last_error = Some(e);
                 }
             }
         }
 
         // When providers are configured but ALL fail, return error
-        Err(last_error.unwrap_or(Error::AllProvidersFailed))
+        let err = last_error.unwrap_or(Error::AllProvidersFailed);
+        self.record_error(&err.to_string()).await;
+        Err(err)
     }
 
     /// Generate embedding for a single text using search-priority ordering.
@@ -709,6 +828,7 @@ impl EmbeddingService {
                         search_priority = ?provider.search_priority,
                         "Search embedding generated"
                     );
+                    self.clear_error().await;
                     return Ok(output);
                 }
                 Err(e) => {
@@ -717,13 +837,22 @@ impl EmbeddingService {
                         error = %e,
                         "Search embedding provider failed, trying next"
                     );
+                    if !provider.id.is_empty() {
+                        if let Some(callbacks) = &self.inner.callbacks {
+                            callbacks
+                                .on_provider_error(&provider.id, &e.to_string())
+                                .await;
+                        }
+                    }
                     last_error = Some(e);
                 }
             }
         }
 
         // When providers are configured but ALL fail, return error
-        Err(last_error.unwrap_or(Error::AllProvidersFailed))
+        let err = last_error.unwrap_or(Error::AllProvidersFailed);
+        self.record_error(&err.to_string()).await;
+        Err(err)
     }
 
     /// Generate embeddings in batches for large inputs.
@@ -1340,5 +1469,64 @@ mod tests {
         assert_eq!(default_model("openai"), "text-embedding-3-small");
         assert_eq!(default_model("openrouter"), "openai/text-embedding-3-small");
         assert_eq!(default_model("ollama"), "nomic-embed-text:latest");
+    }
+
+    fn breaker_test_service() -> EmbeddingService {
+        EmbeddingService::from_providers(
+            vec![RuntimeEmbeddingProvider {
+                id: "p1".to_string(),
+                name: "gemini".to_string(),
+                base_url: "http://localhost:1".to_string(),
+                model: "gemini-embedding-001".to_string(),
+                api_key: Some("key".to_string()),
+                oauth_access_token: None,
+                dimension: Some(768),
+                priority: 1,
+                search_priority: None,
+            }],
+            768,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn breaker_unavailable_without_providers() {
+        let service = EmbeddingService::from_config(&test_config()).unwrap();
+        assert!(!service.is_available().await);
+        assert!(!service.is_in_error_state().await);
+    }
+
+    #[tokio::test]
+    async fn breaker_opens_after_threshold_and_clears_on_success() {
+        let service = breaker_test_service();
+        assert!(service.is_available().await);
+
+        for _ in 0..ERROR_THRESHOLD {
+            service.record_error("provider down").await;
+        }
+        assert!(service.is_in_error_state().await);
+        assert!(
+            !service.is_available().await,
+            "breaker must hold within the health-check interval"
+        );
+        let (msg, count) = service.get_error_info().await.unwrap();
+        assert_eq!(msg, "provider down");
+        assert_eq!(count, ERROR_THRESHOLD);
+
+        service.clear_error().await;
+        assert!(service.is_available().await);
+        assert!(!service.is_in_error_state().await);
+        assert!(service.get_error_info().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn breaker_stays_closed_below_threshold() {
+        let service = breaker_test_service();
+        for _ in 0..(ERROR_THRESHOLD - 1) {
+            service.record_error("blip").await;
+        }
+        assert!(service.is_available().await);
+        assert!(!service.is_in_error_state().await);
     }
 }
