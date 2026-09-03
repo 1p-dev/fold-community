@@ -832,6 +832,11 @@ pub async fn heartbeat_job(pool: &DbPool, job_id: &str, worker_id: &str) -> Resu
 }
 
 /// Update job progress.
+///
+/// `processed_items` is a monotonic high-water mark (async reporters can
+/// land out of order), capped at `total_items` when a total is known — a
+/// resume baseline seeded from stale indexed-path counts must not push
+/// progress past 100% (#32).
 pub async fn update_job_progress(
     pool: &DbPool,
     id: &str,
@@ -841,9 +846,12 @@ pub async fn update_job_progress(
     sqlx::query_as::<_, Job>(
         r#"
         UPDATE jobs SET
-            processed_items = MAX(processed_items, ?),
-            failed_items = MAX(failed_items, ?)
-        WHERE id = ?
+            processed_items = CASE
+                WHEN total_items IS NOT NULL THEN MIN(MAX(processed_items, ?1), total_items)
+                ELSE MAX(processed_items, ?1)
+            END,
+            failed_items = MAX(failed_items, ?2)
+        WHERE id = ?3
         RETURNING *
         "#,
     )
@@ -858,7 +866,10 @@ pub async fn update_job_progress(
 /// Update job progress including the total item count.
 ///
 /// Used by full-reindex jobs, which previously reported nothing until
-/// completion and read as stalled in the UI.
+/// completion and read as stalled in the UI. `processed_items` stays a
+/// monotonic high-water mark but is capped at the (also monotonic) total,
+/// so an inflated resume baseline self-corrects once the walk total is
+/// known instead of sticking above 100% (#32).
 pub async fn update_job_progress_with_total(
     pool: &DbPool,
     id: &str,
@@ -869,10 +880,10 @@ pub async fn update_job_progress_with_total(
     sqlx::query_as::<_, Job>(
         r#"
         UPDATE jobs SET
-            processed_items = MAX(processed_items, ?),
-            failed_items = MAX(failed_items, ?),
-            total_items = MAX(COALESCE(total_items, 0), ?)
-        WHERE id = ?
+            processed_items = MIN(MAX(processed_items, ?1), MAX(COALESCE(total_items, 0), ?3)),
+            failed_items = MAX(failed_items, ?2),
+            total_items = MAX(COALESCE(total_items, 0), ?3)
+        WHERE id = ?4
         RETURNING *
         "#,
     )

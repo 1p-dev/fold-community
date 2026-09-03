@@ -643,7 +643,7 @@ async fn list_jobs_impl(
                     if total == 0 {
                         100
                     } else {
-                        ((j.processed_items as f64 / total as f64) * 100.0) as u32
+                        (((j.processed_items as f64 / total as f64) * 100.0) as u32).min(100)
                     }
                 }),
                 created_at: parse_datetime(&j.created_at),
@@ -722,7 +722,7 @@ async fn get_job(
             if total == 0 {
                 100
             } else {
-                ((job.processed_items as f64 / total as f64) * 100.0) as u32
+                (((job.processed_items as f64 / total as f64) * 100.0) as u32).min(100)
             }
         }),
         created_at: parse_datetime(&job.created_at),
@@ -880,7 +880,7 @@ async fn cancel_job(
             if total == 0 {
                 100
             } else {
-                ((job.processed_items as f64 / total as f64) * 100.0) as u32
+                (((job.processed_items as f64 / total as f64) * 100.0) as u32).min(100)
             }
         }),
         created_at: parse_datetime(&job.created_at),

@@ -2513,7 +2513,7 @@ async fn get_project_status(
                 if total == 0 {
                     100
                 } else {
-                    ((j.processed_items as f64 / total as f64) * 100.0) as u32
+                    (((j.processed_items as f64 / total as f64) * 100.0) as u32).min(100)
                 }
             });
             RecentJob {
@@ -2580,7 +2580,7 @@ async fn get_project_status(
                 if total == 0 {
                     0
                 } else {
-                    ((job.processed_items as f64 / total as f64) * 100.0) as u32
+                    (((job.processed_items as f64 / total as f64) * 100.0) as u32).min(100)
                 }
             });
             (true, Some(job.id.clone()), progress)
