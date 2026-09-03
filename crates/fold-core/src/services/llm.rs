@@ -54,6 +54,16 @@ fn floor_char_boundary(s: &str, index: usize) -> usize {
 /// Delay between retries (doubles each time)
 const RETRY_DELAY_MS: u64 = 500;
 
+/// A 429 Retry-After at or below this many seconds is waited out inline in
+/// the retry loop. Anything longer defers the provider until the advertised
+/// time and fails over immediately: a day-scale Retry-After is a real signal
+/// (provider account usage windows), not a transient throttle (issue #38).
+const RETRY_AFTER_INLINE_MAX_SECS: u64 = 30;
+
+/// Cap on honouring Retry-After: defer a provider for at most 24 hours,
+/// however large the advertised value.
+const RETRY_AFTER_CAP_SECS: u64 = 24 * 60 * 60;
+
 /// Minimum interval between health checks (to avoid costs)
 const HEALTH_CHECK_INTERVAL_SECS: u64 = 60;
 
@@ -156,6 +166,32 @@ fn default_model(name: &str) -> String {
     }
 }
 
+/// Key for per-provider state maps. Config-only providers have no id.
+fn provider_key(provider: &RuntimeLlmProvider) -> &str {
+    if provider.id.is_empty() {
+        &provider.name
+    } else {
+        &provider.id
+    }
+}
+
+/// Parse a Retry-After header: delta-seconds or an HTTP-date (RFC 7231).
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+
+    let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    let secs = (date.with_timezone(&Utc) - Utc::now()).num_seconds();
+    Some(Duration::from_secs(secs.max(0) as u64))
+}
+
 /// Service for LLM operations with multi-provider fallback.
 ///
 /// Tries providers in priority order, automatically falling back
@@ -177,6 +213,9 @@ struct LlmServiceInner {
     error_count: AtomicU32,
     /// When we last checked health
     last_health_check: RwLock<Option<Instant>>,
+    /// Providers deferred by an upstream 429 Retry-After, keyed by provider
+    /// id (name when the id is empty), mapped to when they may be retried.
+    rate_limit_deferrals: RwLock<HashMap<String, Instant>>,
     /// Keeps the independent token-usage retention task alive for this service.
     _token_usage_retention_shutdown: Option<watch::Sender<()>>,
 }
@@ -374,6 +413,7 @@ impl LlmService {
                 last_error_at: RwLock::new(None),
                 error_count: AtomicU32::new(0),
                 last_health_check: RwLock::new(None),
+                rate_limit_deferrals: RwLock::new(HashMap::new()),
                 _token_usage_retention_shutdown: Some(token_usage_retention_shutdown),
             }),
         })
@@ -422,6 +462,7 @@ impl LlmService {
                 last_error_at: RwLock::new(None),
                 error_count: AtomicU32::new(0),
                 last_health_check: RwLock::new(None),
+                rate_limit_deferrals: RwLock::new(HashMap::new()),
                 _token_usage_retention_shutdown: None,
             }),
         }
@@ -447,6 +488,12 @@ impl LlmService {
 
         let mut guard = self.inner.providers.write().await;
         *guard = providers;
+        drop(guard);
+
+        // A config edit is human intervention: give every provider a fresh
+        // chance rather than holding a stale day-scale Retry-After deferral.
+        let mut deferrals = self.inner.rate_limit_deferrals.write().await;
+        deferrals.clear();
 
         Ok(())
     }
@@ -459,6 +506,35 @@ impl LlmService {
         if guard.is_empty() {
             return false;
         }
+
+        // When every credentialed provider is deferred by an upstream
+        // Retry-After, no call can succeed: report unavailable so the
+        // indexer and job worker defer LLM work instead of queueing
+        // requests that are doomed to 429 (issue #38).
+        let deferrals = self.inner.rate_limit_deferrals.read().await;
+        let now = Instant::now();
+        let mut has_credentialed = false;
+        let mut all_deferred = true;
+        for provider in guard.iter() {
+            if !provider.has_credentials() {
+                continue;
+            }
+            has_credentialed = true;
+            let deferred = match deferrals.get(provider_key(provider)) {
+                Some(until) => {
+                    until.saturating_duration_since(now).as_secs() > RETRY_AFTER_INLINE_MAX_SECS
+                }
+                None => false,
+            };
+            if !deferred {
+                all_deferred = false;
+                break;
+            }
+        }
+        if has_credentialed && all_deferred {
+            return false;
+        }
+        drop(deferrals);
         drop(guard);
 
         // Check if we're in error state
@@ -512,6 +588,34 @@ impl LlmService {
         drop(last_error);
 
         self.inner.error_count.store(0, Ordering::Relaxed);
+    }
+
+    /// How long the provider's Retry-After deferral still has to run.
+    async fn deferral_remaining(&self, provider: &RuntimeLlmProvider) -> Option<Duration> {
+        let deferrals = self.inner.rate_limit_deferrals.read().await;
+        let until = deferrals.get(provider_key(provider))?;
+        until.checked_duration_since(Instant::now())
+    }
+
+    /// Defer a provider for the upstream's advertised Retry-After, capped at 24h.
+    async fn defer_provider(&self, provider: &RuntimeLlmProvider, retry_after: Duration) {
+        let capped = retry_after.min(Duration::from_secs(RETRY_AFTER_CAP_SECS));
+        let mut deferrals = self.inner.rate_limit_deferrals.write().await;
+        deferrals.insert(provider_key(provider).to_string(), Instant::now() + capped);
+        if capped.as_secs() > RETRY_AFTER_INLINE_MAX_SECS {
+            warn!(
+                provider = %provider.name,
+                retry_after_secs = retry_after.as_secs(),
+                deferred_secs = capped.as_secs(),
+                "Provider rate-limited with long Retry-After; deferring instead of retrying"
+            );
+        }
+    }
+
+    /// Forget a provider's deferral (successful call, or config change).
+    async fn clear_deferral(&self, provider: &RuntimeLlmProvider) {
+        let mut deferrals = self.inner.rate_limit_deferrals.write().await;
+        deferrals.remove(provider_key(provider));
     }
 
     /// Get provider names in priority order
@@ -672,30 +776,63 @@ impl LlmService {
     }
 
     /// Try a specific provider with retries.
+    ///
+    /// A 429 whose Retry-After exceeds the inline threshold defers the
+    /// provider (capped at 24h) and returns immediately so fallback moves
+    /// on; the internal backoff schedule never overrides that signal.
     async fn try_provider(
         &self,
         provider: &RuntimeLlmProvider,
         prompt: &str,
         max_tokens: u32,
     ) -> Result<LlmProviderResponse> {
+        // Honour a deferral left by an earlier call before sending anything.
+        if let Some(remaining) = self.deferral_remaining(provider).await {
+            if remaining.as_secs() > RETRY_AFTER_INLINE_MAX_SECS {
+                return Err(Error::Llm(format!(
+                    "Provider {} deferred by upstream Retry-After for {}s more",
+                    provider.name,
+                    remaining.as_secs()
+                )));
+            }
+            sleep(remaining).await;
+        }
+
         let mut delay = Duration::from_millis(RETRY_DELAY_MS);
 
         for attempt in 0..MAX_RETRIES {
             match self.call_provider(provider, prompt, max_tokens).await {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    self.clear_deferral(provider).await;
+                    return Ok(response);
+                }
                 Err(e) => {
-                    if Self::is_retryable(&e) && attempt < MAX_RETRIES - 1 {
+                    if !Self::is_retryable(&e) || attempt >= MAX_RETRIES - 1 {
+                        return Err(e);
+                    }
+                    // A 429 with Retry-After has just recorded a deferral:
+                    // that schedule wins over the internal one.
+                    if let Some(remaining) = self.deferral_remaining(provider).await {
+                        if remaining.as_secs() > RETRY_AFTER_INLINE_MAX_SECS {
+                            return Err(e);
+                        }
                         debug!(
                             provider = %provider.name,
                             attempt,
-                            delay_ms = delay.as_millis(),
-                            "Retrying after error"
+                            delay_ms = remaining.as_millis(),
+                            "Retrying after upstream Retry-After"
                         );
-                        sleep(delay).await;
-                        delay *= 2;
-                    } else {
-                        return Err(e);
+                        sleep(remaining).await;
+                        continue;
                     }
+                    debug!(
+                        provider = %provider.name,
+                        attempt,
+                        delay_ms = delay.as_millis(),
+                        "Retrying after error"
+                    );
+                    sleep(delay).await;
+                    delay *= 2;
                 }
             }
         }
@@ -819,6 +956,7 @@ impl LlmService {
             .map_err(|e| Error::Llm(format!("Request failed: {}", e)))?;
 
         let status = response.status();
+        let retry_after = parse_retry_after(response.headers());
 
         // Guard against enormous responses that could OOM the process.
         // LLM responses should never exceed a few KB; 10 MB is generous.
@@ -846,6 +984,11 @@ impl LlmService {
             .map_err(|e| Error::Llm(format!("Response is not valid UTF-8: {}", e)))?;
 
         if status.as_u16() == 429 {
+            if let Some(retry_after) = retry_after {
+                if !retry_after.is_zero() {
+                    self.defer_provider(provider, retry_after).await;
+                }
+            }
             return Err(Error::RateLimitExceeded);
         }
 
@@ -2081,6 +2224,7 @@ mod tests {
                 last_error_at: RwLock::new(None),
                 error_count: AtomicU32::new(0),
                 last_health_check: RwLock::new(None),
+                rate_limit_deferrals: RwLock::new(HashMap::new()),
                 _token_usage_retention_shutdown: None,
             }),
         };
@@ -2123,6 +2267,160 @@ mod tests {
             .unwrap();
         assert_eq!(job_usage.totals.total_tokens, 14);
         assert_eq!(job_usage.accuracy, crate::db::TokenUsageAccuracy::Measured);
+
+        server.abort();
+    }
+
+    fn service_for(address: std::net::SocketAddr) -> LlmService {
+        LlmService {
+            inner: Arc::new(LlmServiceInner {
+                db: None,
+                providers: RwLock::new(vec![RuntimeLlmProvider {
+                    id: String::new(),
+                    name: "test".to_string(),
+                    provider_type: "openai_compat".to_string(),
+                    base_url: format!("http://{address}"),
+                    model: "test".to_string(),
+                    api_key: None,
+                    oauth_access_token: None,
+                    priority: 1,
+                    extra_headers: None,
+                }]),
+                client: Client::new(),
+                last_error: RwLock::new(None),
+                last_error_at: RwLock::new(None),
+                error_count: AtomicU32::new(0),
+                last_health_check: RwLock::new(None),
+                rate_limit_deferrals: RwLock::new(HashMap::new()),
+                _token_usage_retention_shutdown: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn parse_retry_after_handles_seconds_dates_and_garbage() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("86400"));
+        assert_eq!(
+            parse_retry_after(&headers),
+            Some(Duration::from_secs(86400))
+        );
+
+        let date = (Utc::now() + chrono::Duration::seconds(120)).to_rfc2822();
+        headers.insert(RETRY_AFTER, HeaderValue::from_str(&date).unwrap());
+        let parsed = parse_retry_after(&headers).unwrap();
+        assert!(parsed.as_secs() > 110 && parsed.as_secs() <= 120);
+
+        // A date in the past clamps to zero rather than failing to parse
+        let past = (Utc::now() - chrono::Duration::seconds(120)).to_rfc2822();
+        headers.insert(RETRY_AFTER, HeaderValue::from_str(&past).unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(Duration::ZERO));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("soon"));
+        assert_eq!(parse_retry_after(&headers), None);
+
+        assert_eq!(parse_retry_after(&HeaderMap::new()), None);
+    }
+
+    #[tokio::test]
+    async fn retry_after_deferral_is_capped_at_24_hours() {
+        let service = service_for("127.0.0.1:1".parse().unwrap());
+        let provider = {
+            let guard = service.inner.providers.read().await;
+            guard[0].clone()
+        };
+
+        service
+            .defer_provider(&provider, Duration::from_secs(30 * 24 * 60 * 60))
+            .await;
+
+        let remaining = service.deferral_remaining(&provider).await.unwrap();
+        assert!(remaining <= Duration::from_secs(RETRY_AFTER_CAP_SECS));
+        assert!(remaining > Duration::from_secs(RETRY_AFTER_CAP_SECS - 60));
+    }
+
+    #[tokio::test]
+    async fn long_retry_after_defers_provider_instead_of_hammering() {
+        use std::sync::atomic::AtomicUsize;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let handler_hits = hits.clone();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                let hits = handler_hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", "86400")],
+                        Json(json!({"error": {"message": "accounts exhausted"}})),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let service = service_for(address);
+
+        // One request, no retry cycle: the day-scale Retry-After wins
+        service.complete("first", 10).await.unwrap_err();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Later calls fail fast without touching the upstream
+        service.complete("second", 10).await.unwrap_err();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // And the service reports unavailable so indexing defers its LLM work
+        assert!(!service.is_available().await);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn short_retry_after_is_used_as_the_retry_delay() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::AtomicUsize;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let handler_hits = hits.clone();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                let hits = handler_hits.clone();
+                async move {
+                    if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (
+                            axum::http::StatusCode::TOO_MANY_REQUESTS,
+                            [("retry-after", "1")],
+                            Json(json!({"error": {"message": "throttled"}})),
+                        )
+                            .into_response()
+                    } else {
+                        Json(json!({"choices": [{"message": {"content": "done"}}]}))
+                            .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let service = service_for(address);
+
+        let started = Instant::now();
+        assert_eq!(service.complete("prompt", 10).await.unwrap(), "done");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        // The 1s advertised wait was honoured (internal schedule starts at 0.5s)
+        assert!(started.elapsed() >= Duration::from_secs(1));
+
+        // Success cleared the deferral
+        assert!(service.is_available().await);
 
         server.abort();
     }
