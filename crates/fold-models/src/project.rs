@@ -390,6 +390,12 @@ pub fn safety_ignore_patterns() -> Vec<String> {
         "**/*.sqlite",
         "**/*.db",
         "**/*.wasm",
+        // Office backup, auto-recovery, and lock files (binary; observed
+        // slipping through as *.wbk in synced Google Drive trees, #41)
+        "**/*.wbk",
+        "**/*.xlk",
+        "**/*.asd",
+        "**/~$*",
         // Source maps (large, generated)
         "**/*.map",
         // OS junk

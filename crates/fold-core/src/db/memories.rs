@@ -827,19 +827,23 @@ pub async fn count_project_memories(pool: &DbPool, project_id: &str) -> Result<i
 }
 
 /// Count indexer skip markers (files seen but not indexed) by reason.
-/// Returns (reason, count) pairs; reasons are "tiny_file" and "no_chunks".
+/// Returns (reason, count) pairs; reasons are "tiny_file", "binary_file",
+/// and "no_chunks".
 pub async fn count_skipped_files_by_reason(
     pool: &DbPool,
     project_id: &str,
 ) -> Result<Vec<(String, i64)>> {
     let rows: Vec<(String, i64)> = sqlx::query_as(
         r#"
-        SELECT CASE WHEN json_extract(metadata, '$.tiny_file') = 1
-                    THEN 'tiny_file' ELSE 'no_chunks' END AS reason,
+        SELECT CASE
+                 WHEN json_extract(metadata, '$.tiny_file') = 1 THEN 'tiny_file'
+                 WHEN json_extract(metadata, '$.binary_file') = 1 THEN 'binary_file'
+                 ELSE 'no_chunks' END AS reason,
                COUNT(*)
         FROM memories
         WHERE project_id = ?
           AND (json_extract(metadata, '$.tiny_file') = 1
+               OR json_extract(metadata, '$.binary_file') = 1
                OR json_extract(metadata, '$.no_chunks') = 1)
         GROUP BY reason
         "#,
@@ -907,9 +911,15 @@ pub async fn count_project_memories_by_source(
 }
 
 /// Count distinct file paths indexed for a project.
+///
+/// Only `source = 'file'` rows — the same population orphan cleanup
+/// maintains and the filesystem estimate walks. Agent, git, and session
+/// memories also carry file paths (including long-deleted files) and are
+/// never cleaned up, so counting them inflates this stat past the number
+/// of indexable files on disk (#32).
 pub async fn count_distinct_indexed_files(pool: &DbPool, project_id: &str) -> Result<i64> {
     let (count,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(DISTINCT file_path) FROM memories WHERE project_id = ? AND file_path IS NOT NULL",
+        "SELECT COUNT(DISTINCT file_path) FROM memories WHERE project_id = ? AND file_path IS NOT NULL AND source = 'file'",
     )
     .bind(project_id)
     .fetch_one(pool)

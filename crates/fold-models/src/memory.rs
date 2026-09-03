@@ -545,7 +545,7 @@ impl Memory {
             return true;
         }
         let metadata = self.metadata_map();
-        ["tiny_file", "no_chunks"]
+        ["tiny_file", "binary_file", "no_chunks"]
             .iter()
             .any(|key| metadata.get(*key).and_then(|v| v.as_bool()).unwrap_or(false))
     }

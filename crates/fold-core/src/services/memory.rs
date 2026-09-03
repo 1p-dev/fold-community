@@ -1638,6 +1638,7 @@ Return JSON:
                 WHERE project_id = ?
                   AND (content IS NULL OR content != ?)
                   AND COALESCE(json_extract(metadata, '$.tiny_file'), 0) != 1
+                  AND COALESCE(json_extract(metadata, '$.binary_file'), 0) != 1
                   AND COALESCE(json_extract(metadata, '$.no_chunks'), 0) != 1
                 "#,
             )

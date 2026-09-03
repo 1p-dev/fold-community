@@ -1075,7 +1075,7 @@ impl IndexerService {
             return Ok(false);
         }
 
-        let content = fs::read_to_string(&canonical_file).await.map_err(|e| {
+        let raw = fs::read(&canonical_file).await.map_err(|e| {
             Error::Internal(format!(
                 "Failed to read {}: {}",
                 canonical_file.display(),
@@ -1084,8 +1084,8 @@ impl IndexerService {
         })?;
 
         // Re-check after reading in case the file grew between stat and read
-        if content.len() > MAX_FILE_SIZE {
-            debug!(file = %file_path.display(), size = content.len(), "Skipping file over 2MB");
+        if raw.len() > MAX_FILE_SIZE {
+            debug!(file = %file_path.display(), size = raw.len(), "Skipping file over 2MB");
             return Ok(false);
         }
 
@@ -1094,6 +1094,58 @@ impl IndexerService {
             .expect("canonical file containment checked above")
             .to_string_lossy()
             .replace('\\', "/");
+
+        // Binary content that slipped past the extension ignores (e.g. a
+        // Word backup with an unlisted extension, #41). Erroring here would
+        // fail the file on every pass forever; mark it done like a tiny
+        // file instead — skipped, excluded from search, revisited only when
+        // its bytes change. The cache/db short-circuit keeps the marker
+        // from being rewritten on every scan.
+        let content = match String::from_utf8(raw) {
+            Ok(content) => content,
+            Err(err) => {
+                let content_hash_value = {
+                    let mut hasher = Sha256::new();
+                    hasher.update(err.as_bytes());
+                    hex::encode(hasher.finalize())
+                };
+                let memory_id = Self::path_hash(&project.slug, &rel_path);
+                {
+                    let hashes = self.file_hashes.read().await;
+                    if hashes
+                        .get(&project.slug)
+                        .is_some_and(|h| h.get(&rel_path) == Some(&content_hash_value))
+                    {
+                        return Ok(false);
+                    }
+                }
+                if let Ok(Some((existing_hash, _))) = self
+                    .memory_service
+                    .get_index_state(&project.id, &memory_id)
+                    .await
+                {
+                    if existing_hash.as_deref() == Some(content_hash_value.as_str()) {
+                        let mut hashes = self.file_hashes.write().await;
+                        hashes
+                            .entry(project.slug.clone())
+                            .or_insert_with(HashMap::new)
+                            .insert(rel_path, content_hash_value);
+                        return Ok(false);
+                    }
+                }
+                debug!(file = %rel_path, "Binary content, marking file as skipped");
+                self.write_skip_marker(
+                    project,
+                    &memory_id,
+                    &rel_path,
+                    &content_hash_value,
+                    "binary_file",
+                )
+                .await;
+                Self::record_checkpoint(checkpoint, &rel_path, &content_hash_value).await?;
+                return Ok(false);
+            }
+        };
 
         // Calculate content hash before any provider-backed path so a force
         // job can resume the same file without repeating completed work.
