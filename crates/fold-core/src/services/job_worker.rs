@@ -327,20 +327,28 @@ impl JobWorker {
             // Update the state
             *self.inner.providers_available.write().await = now_available;
 
-            // If providers just became available, resume paused jobs
-            if !was_available && now_available {
-                info!("LLM/embedding providers are now available - resuming paused jobs");
-                // Emit provider available events
-                self.inner
-                    .events
-                    .provider_status_changed("llm", "all", true);
-                self.inner
-                    .events
-                    .provider_status_changed("embedding", "all", true);
+            // Resume provider-blocked jobs whenever providers are available,
+            // not only on the unavailable→available transition. A restart
+            // during an outage (or an outage that ends while fold is down)
+            // initialises the flag to true, so the transition never fires
+            // and paused jobs would strand forever. resume_paused_jobs only
+            // touches rows blocked on provider_unavailable and is a no-op
+            // UPDATE when none exist, so running it every cycle is cheap.
+            if now_available {
+                if !was_available {
+                    info!("LLM/embedding providers are now available - resuming paused jobs");
+                    // Emit provider available events
+                    self.inner
+                        .events
+                        .provider_status_changed("llm", "all", true);
+                    self.inner
+                        .events
+                        .provider_status_changed("embedding", "all", true);
+                }
                 match db::resume_paused_jobs(&self.inner.db).await {
                     Ok(count) => {
                         if count > 0 {
-                            info!(count, "Resumed paused jobs");
+                            info!(count, "Resumed provider-blocked jobs");
                         }
                     }
                     Err(e) => {
