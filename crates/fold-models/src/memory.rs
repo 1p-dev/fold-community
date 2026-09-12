@@ -14,6 +14,28 @@ use crate::{new_id, now};
 /// never be embedded or surfaced in semantic search results.
 pub const SKIP_MARKER_CONTENT: &str = "(no indexable content)";
 
+/// Every reason the indexer records for a file it walked but did not index.
+///
+/// A marker's reason is a `true` boolean under this key in its metadata.
+/// The list is the single source of truth: it drives search exclusion, the
+/// `skipped_by_reason` breakdown on project stats, and the healing sweeps.
+/// A file the indexer passes over with no marker at all is invisible — the
+/// project reads as fully indexed when it is not (#43).
+pub const SKIP_MARKER_REASONS: [&str; 5] = [
+    // Below INDEXING_MIN_FILE_CHARS — no indexable signal.
+    "tiny_file",
+    // Not valid UTF-8.
+    "binary_file",
+    // The chunker produced nothing.
+    "no_chunks",
+    // Above the project's max_file_bytes.
+    "file_too_large",
+    // Chunking, summarisation, or embedding failed. Unlike the others this
+    // is not a settled state: the marker stores no content hash, so the
+    // next pass retries the file instead of trusting the marker.
+    "index_failed",
+];
+
 /// Source of a memory - how it was created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -545,9 +567,12 @@ impl Memory {
             return true;
         }
         let metadata = self.metadata_map();
-        ["tiny_file", "binary_file", "no_chunks"]
-            .iter()
-            .any(|key| metadata.get(*key).and_then(|v| v.as_bool()).unwrap_or(false))
+        SKIP_MARKER_REASONS.iter().any(|key| {
+            metadata
+                .get(*key)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        })
     }
 
     /// Get the content storage type.

@@ -20,8 +20,12 @@ use crate::db;
 use crate::middleware::require_project_read;
 use crate::{AppState, Error, Result};
 
-/// Maximum file size we will serve (10 MB).
-const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024;
+/// Floor on the size this endpoint will serve.
+///
+/// The effective limit is the project's own `max_file_bytes`, so a file the
+/// indexer read can always be read back; this floor only keeps a project
+/// that has lowered its index cap from also losing plain file access.
+const MIN_SERVE_SIZE: u64 = 10 * 1024 * 1024;
 
 /// Maximum lines returned in a single request.
 const MAX_LINES: usize = 5000;
@@ -87,11 +91,13 @@ pub async fn read_file_from_project(
         return Err(Error::Validation("Path is a directory, not a file".into()));
     }
 
-    // Size check
+    // Size check. Tracks the project's index cap: a 25 MB export that was
+    // indexed must not be unreadable through the API that serves it (#43).
+    let max_size = project.effective_max_file_bytes().max(MIN_SERVE_SIZE);
     let file_size = metadata.len();
-    if file_size > MAX_FILE_SIZE {
+    if file_size > max_size {
         return Err(Error::FileTooLarge {
-            max_size: MAX_FILE_SIZE as usize,
+            max_size: max_size as usize,
         });
     }
 

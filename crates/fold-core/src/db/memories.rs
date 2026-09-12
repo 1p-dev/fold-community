@@ -3,6 +3,7 @@
 //! Memories are the core knowledge units in Fold - they can represent
 //! code files, sessions, specs, decisions, tasks, commits, PRs, and general notes.
 
+use crate::models::SKIP_MARKER_REASONS;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -827,30 +828,38 @@ pub async fn count_project_memories(pool: &DbPool, project_id: &str) -> Result<i
 }
 
 /// Count indexer skip markers (files seen but not indexed) by reason.
-/// Returns (reason, count) pairs; reasons are "tiny_file", "binary_file",
-/// and "no_chunks".
+///
+/// Returns (reason, count) pairs over [`SKIP_MARKER_REASONS`]. The CASE and
+/// the WHERE are generated from that one list, so a reason added to the
+/// indexer cannot be left out of the numbers an operator reads.
 pub async fn count_skipped_files_by_reason(
     pool: &DbPool,
     project_id: &str,
 ) -> Result<Vec<(String, i64)>> {
-    let rows: Vec<(String, i64)> = sqlx::query_as(
-        r#"
-        SELECT CASE
-                 WHEN json_extract(metadata, '$.tiny_file') = 1 THEN 'tiny_file'
-                 WHEN json_extract(metadata, '$.binary_file') = 1 THEN 'binary_file'
-                 ELSE 'no_chunks' END AS reason,
-               COUNT(*)
-        FROM memories
-        WHERE project_id = ?
-          AND (json_extract(metadata, '$.tiny_file') = 1
-               OR json_extract(metadata, '$.binary_file') = 1
-               OR json_extract(metadata, '$.no_chunks') = 1)
-        GROUP BY reason
-        "#,
-    )
-    .bind(project_id)
-    .fetch_all(pool)
-    .await?;
+    let cases: String = SKIP_MARKER_REASONS
+        .iter()
+        .map(|reason| format!("WHEN json_extract(metadata, '$.{reason}') = 1 THEN '{reason}' "))
+        .collect();
+    let tests: Vec<String> = SKIP_MARKER_REASONS
+        .iter()
+        .map(|reason| format!("json_extract(metadata, '$.{reason}') = 1"))
+        .collect();
+
+    // Reasons are compile-time literals from SKIP_MARKER_REASONS, never
+    // user input; project_id stays bound.
+    let sql = format!(
+        "SELECT CASE {cases}ELSE 'unknown' END AS reason, COUNT(*)
+         FROM memories
+         WHERE project_id = ? AND ({tests})
+         GROUP BY reason",
+        cases = cases,
+        tests = tests.join(" OR "),
+    );
+
+    let rows: Vec<(String, i64)> = sqlx::query_as(&sql)
+        .bind(project_id)
+        .fetch_all(pool)
+        .await?;
     Ok(rows)
 }
 
@@ -1110,6 +1119,95 @@ mod tests {
         .unwrap();
 
         pool
+    }
+
+    /// Every reason in the canonical list must reach the breakdown an
+    /// operator reads. An oversize file that is counted nowhere is the
+    /// whole of issue #43: stats called a project complete while 190 MB of
+    /// it had never been read.
+    #[tokio::test]
+    async fn skipped_by_reason_counts_every_canonical_reason() {
+        let pool = setup_test_db().await;
+
+        for (i, reason) in SKIP_MARKER_REASONS.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO memories (id, project_id, type, source, file_path, metadata)
+                 VALUES (?, 'proj-1', 'codebase', 'file', ?, ?)",
+            )
+            .bind(format!("marker-{i}"))
+            .bind(format!("exports/{reason}.json"))
+            .bind(format!(r#"{{"{reason}": true}}"#))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // A normally indexed file must not be counted as skipped.
+        sqlx::query(
+            "INSERT INTO memories (id, project_id, type, source, file_path, metadata)
+             VALUES ('indexed', 'proj-1', 'codebase', 'file', 'src/main.rs', '{\"content_hash\": \"abc\"}')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let counts: std::collections::HashMap<String, i64> =
+            count_skipped_files_by_reason(&pool, "proj-1")
+                .await
+                .unwrap()
+                .into_iter()
+                .collect();
+
+        for reason in SKIP_MARKER_REASONS {
+            assert_eq!(
+                counts.get(reason).copied(),
+                Some(1),
+                "reason {reason} missing from the breakdown: {counts:?}"
+            );
+        }
+        assert_eq!(
+            counts.values().sum::<i64>(),
+            SKIP_MARKER_REASONS.len() as i64
+        );
+        assert!(!counts.contains_key("unknown"));
+    }
+
+    /// An oversize marker carries the numbers behind the decision, so an
+    /// operator can see what to raise the cap to without listing the
+    /// directory by hand.
+    #[tokio::test]
+    async fn file_too_large_markers_carry_their_size_and_cap() {
+        let pool = setup_test_db().await;
+
+        sqlx::query(
+            "INSERT INTO memories (id, project_id, type, source, file_path, metadata)
+             VALUES ('big', 'proj-1', 'codebase', 'file', 'exports/chat.json', ?)",
+        )
+        .bind(
+            r#"{"file_too_large": true, "file_size": 40800000, "max_file_bytes": 26214400,
+                "would_be_chunks": 2685, "would_be_summary_tokens": 10740000}"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let counts: std::collections::HashMap<String, i64> =
+            count_skipped_files_by_reason(&pool, "proj-1")
+                .await
+                .unwrap()
+                .into_iter()
+                .collect();
+        assert_eq!(counts.get("file_too_large").copied(), Some(1));
+
+        let (size, cap): (i64, i64) = sqlx::query_as(
+            "SELECT json_extract(metadata, '$.file_size'),
+                    json_extract(metadata, '$.max_file_bytes')
+             FROM memories WHERE id = 'big'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(size, 40_800_000);
+        assert_eq!(cap, 26_214_400);
     }
 
     #[tokio::test]

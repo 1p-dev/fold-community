@@ -24,7 +24,7 @@ use crate::db::{self, DbPool};
 use crate::error::{Error, Result};
 use crate::models::{
     Memory, MemoryCreate, MemorySearchResult, MemorySource, MemoryType, MemoryUpdate,
-    SKIP_MARKER_CONTENT,
+    SKIP_MARKER_CONTENT, SKIP_MARKER_REASONS,
 };
 
 use super::decay::{
@@ -40,6 +40,17 @@ use fold_qdrant::{QdrantService, SearchFilter};
 /// small recency bias is desirable, but the default 30-day half-life buries
 /// older commits across a repo's multi-month history. A long half-life and a
 /// small weight make recency a near-tie breaker rather than a dominant factor.
+/// SQL tests matching a skip marker of each reason, for a metadata column
+/// referenced as `column` (qualify it, e.g. `"m.metadata"`, when the query
+/// joins). Built from [`SKIP_MARKER_REASONS`] so every caller sees the same
+/// list; the reasons are compile-time literals, never user input.
+fn skip_marker_reason_tests(column: &str) -> Vec<String> {
+    SKIP_MARKER_REASONS
+        .iter()
+        .map(|reason| format!("COALESCE(json_extract({column}, '$.{reason}'), 0) = 1"))
+        .collect()
+}
+
 const COMMIT_HALF_LIFE_DAYS: f64 = 180.0;
 const COMMIT_STRENGTH_WEIGHT: f64 = 0.08;
 
@@ -1655,19 +1666,21 @@ Return JSON:
     /// project's deletion failed (e.g. Qdrant unreachable) so the caller
     /// can leave its run-once flag unset and retry on a later startup.
     pub async fn purge_skip_marker_vectors(&self) -> Result<u64> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            r#"
-            SELECT m.id, p.slug
-            FROM memories m
-            JOIN projects p ON p.id = m.project_id
-            WHERE m.content = ?
-               OR json_extract(m.metadata, '$.tiny_file') = 1
-               OR json_extract(m.metadata, '$.no_chunks') = 1
-            "#,
-        )
-        .bind(SKIP_MARKER_CONTENT)
-        .fetch_all(&self.db)
-        .await?;
+        // The content match alone catches every marker. The per-reason
+        // tests stay as a second, explicit net so a marker whose content
+        // string drifted is still found, and so adding a reason to
+        // SKIP_MARKER_REASONS cannot quietly leave one behind.
+        let sql = format!(
+            "SELECT m.id, p.slug
+             FROM memories m
+             JOIN projects p ON p.id = m.project_id
+             WHERE m.content = ? OR {reasons}",
+            reasons = skip_marker_reason_tests("m.metadata").join(" OR "),
+        );
+        let rows: Vec<(String, String)> = sqlx::query_as(&sql)
+            .bind(SKIP_MARKER_CONTENT)
+            .fetch_all(&self.db)
+            .await?;
 
         if rows.is_empty() {
             return Ok(0);
@@ -1718,20 +1731,22 @@ Return JSON:
         &self,
         project_id: &str,
     ) -> Result<Vec<(String, Option<String>, Option<String>)>> {
-        let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
-            r#"
-            SELECT id, file_path, source FROM memories
-            WHERE project_id = ?
-              AND (content IS NULL OR content != ?)
-              AND COALESCE(json_extract(metadata, '$.tiny_file'), 0) != 1
-              AND COALESCE(json_extract(metadata, '$.binary_file'), 0) != 1
-              AND COALESCE(json_extract(metadata, '$.no_chunks'), 0) != 1
-            "#,
-        )
-        .bind(project_id)
-        .bind(SKIP_MARKER_CONTENT)
-        .fetch_all(&self.db)
-        .await?;
+        // The content test alone would do it; the per-reason tests stay
+        // explicit so a marker whose content drifted is never queued for
+        // embedding, and so a reason added to SKIP_MARKER_REASONS is
+        // covered here without a second edit.
+        let sql = format!(
+            "SELECT id, file_path, source FROM memories
+             WHERE project_id = ?
+               AND (content IS NULL OR content != ?)
+               AND NOT ({reasons})",
+            reasons = skip_marker_reason_tests("metadata").join(" OR "),
+        );
+        let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(&sql)
+            .bind(project_id)
+            .bind(SKIP_MARKER_CONTENT)
+            .fetch_all(&self.db)
+            .await?;
         Ok(rows)
     }
 

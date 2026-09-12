@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS projects (
     decay_strength_weight REAL,
     decay_half_life_days REAL,
     decay_strength_floor REAL,        -- recency curve floor (0=unbounded decay, 1=no decay)
+    max_file_bytes INTEGER,           -- per-project index size cap (NULL = server default)
 
     -- Grouping
     project_group TEXT,               -- optional label for grouping projects

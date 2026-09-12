@@ -512,6 +512,12 @@ pub struct Project {
     /// Whether to auto-commit fold/ changes after indexing (default: true)
     pub auto_commit_enabled: Option<bool>,
 
+    // Indexing limits
+    /// Largest file to index, in bytes. None uses the server default.
+    /// Resolve it with `fold_core::config::effective_max_file_bytes`
+    /// rather than reading it directly.
+    pub max_file_bytes: Option<i64>,
+
     // Timestamps
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -545,6 +551,7 @@ impl Project {
             decay_strength_weight: None, // Use default 0.3
             decay_half_life_days: None,  // Use default 30.0
             auto_commit_enabled: None,   // Use default true
+            max_file_bytes: None,        // Use the server default
             created_at: now,
             updated_at: now,
         }
@@ -600,6 +607,7 @@ impl Project {
             decay_strength_weight: None,
             decay_half_life_days: None,
             auto_commit_enabled: None, // Default true
+            max_file_bytes: None,      // Use the server default
             created_at: now,
             updated_at: now,
         }

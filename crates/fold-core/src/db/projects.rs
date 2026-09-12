@@ -120,6 +120,11 @@ pub struct Project {
     pub decay_half_life_days: Option<f64>,
     pub decay_strength_floor: Option<f64>,
 
+    // Indexing limits
+    /// Largest file this project will index, in bytes. NULL uses the
+    /// server default (`INDEXING_MAX_FILE_BYTES`).
+    pub max_file_bytes: Option<i64>,
+
     // Grouping
     pub project_group: Option<String>,
 
@@ -189,6 +194,16 @@ impl Project {
             }
         }
         patterns
+    }
+
+    /// Largest file this project will index, in bytes.
+    ///
+    /// Falls back to the server default when the project sets nothing, and
+    /// ignores a non-positive stored value rather than indexing nothing at
+    /// all. Files above the result are recorded with skip reason
+    /// `file_too_large` — they are counted, not silently dropped.
+    pub fn effective_max_file_bytes(&self) -> u64 {
+        crate::config::effective_max_file_bytes(self.max_file_bytes)
     }
 
     /// Check if metadata repo sync is enabled.
@@ -269,6 +284,9 @@ pub struct UpdateProject {
     pub index_patterns: Option<String>,
     /// JSON array of glob patterns for files to exclude (replaces existing)
     pub ignore_patterns: Option<String>,
+    /// Largest file to index, in bytes. `Some(0)` clears the override and
+    /// returns the project to the server default.
+    pub max_file_bytes: Option<i64>,
 }
 
 /// Metadata repository configuration.
@@ -404,6 +422,17 @@ pub async fn update_project(pool: &DbPool, id: &str, input: UpdateProject) -> Re
         updates.push("ignore_patterns = ?");
         bindings.push(ignore_patterns);
     }
+    // Bound separately from `bindings`: that vector is Vec<String> and this
+    // column is an integer. Zero clears the override.
+    let mut max_file_bytes: Option<i64> = None;
+    if let Some(bytes) = input.max_file_bytes {
+        if bytes <= 0 {
+            updates.push("max_file_bytes = NULL");
+        } else {
+            updates.push("max_file_bytes = ?");
+            max_file_bytes = Some(bytes);
+        }
+    }
 
     if updates.is_empty() {
         return get_project(pool, id).await;
@@ -419,6 +448,9 @@ pub async fn update_project(pool: &DbPool, id: &str, input: UpdateProject) -> Re
     let mut q = sqlx::query_as::<_, Project>(&query);
     for binding in &bindings {
         q = q.bind(binding);
+    }
+    if let Some(bytes) = max_file_bytes {
+        q = q.bind(bytes);
     }
     q = q.bind(id);
 

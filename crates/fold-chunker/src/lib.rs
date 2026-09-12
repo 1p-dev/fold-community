@@ -30,6 +30,29 @@ pub enum ChunkStrategy {
     LineBased,
 }
 
+/// Lower bound on [`ChunkerConfig::max_chunk_bytes`].
+///
+/// Byte cuts land on a UTF-8 boundary at or below the budget, so a budget
+/// smaller than the longest single character could produce an empty piece
+/// and stall the walk. A kilobyte is far above that and still far below
+/// any useful setting.
+const MIN_CHUNK_BYTES: usize = 1024;
+
+/// Largest index at or below `index` that starts a UTF-8 character.
+///
+/// `str::floor_char_boundary` is still unstable, and slicing a multi-byte
+/// character in half panics.
+fn floor_char_boundary(s: &str, index: usize) -> usize {
+    if index >= s.len() {
+        return s.len();
+    }
+    let mut i = index;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 /// Configuration for the chunker
 #[derive(Debug, Clone)]
 pub struct ChunkerConfig {
@@ -41,6 +64,19 @@ pub struct ChunkerConfig {
     pub min_chunk_lines: usize,
     /// Maximum lines before splitting large nodes
     pub max_chunk_lines: usize,
+    /// Hard byte ceiling on a single chunk, applied to every strategy.
+    ///
+    /// Line and paragraph windows are bounded by line count, which cuts
+    /// nothing on a single-line JSON export or a minified asset: one
+    /// "line" can be the whole file. Character-based splitters are no
+    /// guarantee either, since a character is up to four bytes. Any chunk
+    /// over this budget is cut on bytes at UTF-8 boundaries so nothing
+    /// larger than the summariser and embedder accept ever leaves the
+    /// chunker.
+    pub max_chunk_bytes: usize,
+    /// Bytes repeated between consecutive byte-cut pieces, so a construct
+    /// straddling a cut still appears whole in one of them.
+    pub byte_overlap: usize,
 }
 
 impl Default for ChunkerConfig {
@@ -53,6 +89,11 @@ impl Default for ChunkerConfig {
             line_overlap: 20,
             min_chunk_lines: 3,
             max_chunk_lines: 500,
+            // Matches the per-section window the chunk summariser prompts
+            // with. Anything beyond it was being silently truncated out of
+            // the summary and shipped whole to the embedder.
+            max_chunk_bytes: 16_000,
+            byte_overlap: 800,
         }
     }
 }
@@ -115,13 +156,128 @@ impl ChunkerService {
         let strategy = self.select_strategy(language);
         debug!(language = %language, strategy = ?strategy, "Chunking content");
 
-        match strategy {
+        let chunks = match strategy {
             ChunkStrategy::TreeSitter => self.chunk_ast(content, language),
             ChunkStrategy::HeadingBased => self.chunk_markdown(content),
             ChunkStrategy::SemanticText => self.chunk_text(content),
             ChunkStrategy::ParagraphBased => self.chunk_paragraphs(content),
             ChunkStrategy::LineBased => self.chunk_lines(content),
+        };
+
+        // A strategy can legitimately find nothing: a one-line note, or a
+        // file whose grammar yields no meaningful nodes. The indexer
+        // indexes those raw, embedding the whole content as one memory,
+        // which is fine while the file is small and catastrophic when it
+        // is a 40 MB export. Over the budget, cut it on bytes instead of
+        // letting an unbounded string reach the embedder.
+        let budget = self.config.max_chunk_bytes.max(MIN_CHUNK_BYTES);
+        if chunks.is_empty() && content.len() > budget {
+            warn!(
+                size = content.len(),
+                budget,
+                "No chunks from the strategy for an oversize file, falling back to byte cuts"
+            );
+            return self.enforce_byte_budget(vec![CodeChunk {
+                content: content.to_string(),
+                node_type: "bytes".to_string(),
+                node_name: None,
+                start_line: 1,
+                end_line: content.lines().count().max(1),
+                start_byte: 0,
+                end_byte: content.len(),
+            }]);
         }
+
+        self.enforce_byte_budget(chunks)
+    }
+
+    /// Cut any chunk that exceeds the byte budget into byte-bounded pieces.
+    ///
+    /// Runs after every strategy rather than inside each one: line and
+    /// paragraph windows are bounded by line count and the semantic
+    /// splitters by character count, so none of them can promise a byte
+    /// ceiling. A single-line 40 MB export produces exactly one line-based
+    /// chunk today, and it goes to the summariser and the embedder whole.
+    ///
+    /// Chunks within budget — the overwhelming majority — pass through
+    /// untouched and unallocated.
+    fn enforce_byte_budget(&self, chunks: Vec<CodeChunk>) -> Vec<CodeChunk> {
+        let budget = self.config.max_chunk_bytes.max(MIN_CHUNK_BYTES);
+        if chunks.iter().all(|c| c.content.len() <= budget) {
+            return chunks;
+        }
+
+        let mut result = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            if chunk.content.len() <= budget {
+                result.push(chunk);
+                continue;
+            }
+
+            let pieces = self.split_on_bytes(&chunk.content);
+            info!(
+                node_type = %chunk.node_type,
+                start_line = chunk.start_line,
+                bytes = chunk.content.len(),
+                budget,
+                pieces = pieces.len(),
+                "Chunk over byte budget, cutting on byte boundaries"
+            );
+
+            for (part, (offset, text)) in pieces.into_iter().enumerate() {
+                // Line numbers are relative to the chunk's own start: count
+                // the newlines the cut skipped past, then the ones inside it.
+                let start_line = chunk.start_line + chunk.content[..offset].matches('\n').count();
+                let end_line = (start_line + text.matches('\n').count()).min(chunk.end_line);
+                result.push(CodeChunk {
+                    node_type: format!("{}_bytes{}", chunk.node_type, part + 1),
+                    node_name: chunk
+                        .node_name
+                        .clone()
+                        .map(|n| format!("{} (bytes part {})", n, part + 1)),
+                    start_line,
+                    end_line: end_line.max(start_line),
+                    start_byte: chunk.start_byte + offset,
+                    end_byte: chunk.start_byte + offset + text.len(),
+                    content: text.to_string(),
+                });
+            }
+        }
+        result
+    }
+
+    /// Cut `text` into overlapping pieces of at most `max_chunk_bytes`,
+    /// each starting and ending on a UTF-8 character boundary.
+    ///
+    /// Returns `(byte offset into text, piece)` pairs. Cuts round *down* to
+    /// a boundary so no piece can exceed the budget; the budget's kilobyte
+    /// floor keeps a rounded-down cut from ever landing back on the cursor.
+    /// The cursor is checked for forward progress on every turn regardless:
+    /// the overlap arithmetic in `split_large_chunk` once walked backwards
+    /// and looped until the process had allocated 13 GiB.
+    fn split_on_bytes<'a>(&self, text: &'a str) -> Vec<(usize, &'a str)> {
+        let budget = self.config.max_chunk_bytes.max(MIN_CHUNK_BYTES);
+        let overlap = self.config.byte_overlap.min(budget / 2);
+        let stride = budget - overlap;
+
+        let mut pieces = Vec::new();
+        let mut start = 0usize;
+        while start < text.len() {
+            let end = floor_char_boundary(text, (start + budget).min(text.len()));
+            if end <= start {
+                break;
+            }
+            pieces.push((start, &text[start..end]));
+            if end >= text.len() {
+                break;
+            }
+            let next = floor_char_boundary(text, (start + stride).min(end));
+            if next <= start {
+                break;
+            }
+            start = next;
+        }
+        pieces
     }
 
     /// Select chunking strategy based on language
@@ -1034,7 +1190,10 @@ impl User {
             .map(|c| c.end_line - c.start_line + 1)
             .max()
             .unwrap();
-        assert!(biggest > 100, "expected a large section, biggest was {biggest}");
+        assert!(
+            biggest > 100,
+            "expected a large section, biggest was {biggest}"
+        );
     }
 
     #[test]
@@ -1168,5 +1327,188 @@ Use it like this.
         assert_eq!(service.select_strategy(""), ChunkStrategy::SemanticText);
         assert_eq!(service.select_strategy("txt"), ChunkStrategy::SemanticText);
         assert_eq!(service.select_strategy("unknown"), ChunkStrategy::LineBased);
+    }
+
+    // ── Byte-bounded chunking (issue #43) ────────────────────────────
+
+    /// The case from the field: a 40 MB chat export on a single line.
+    /// Line windows cannot cut it at all, so before this it left the
+    /// chunker as one chunk and went whole to the summariser and embedder.
+    #[test]
+    fn single_line_export_is_cut_on_bytes() {
+        let service = ChunkerService::new();
+        let budget = service.config.max_chunk_bytes;
+        let content = format!("[{}]", r#"{"role":"user","text":"hi"},"#.repeat(20_000));
+        assert_eq!(content.lines().count(), 1, "test fixture must be one line");
+        assert!(content.len() > budget * 10);
+
+        let chunks = service.chunk(&content, "json");
+
+        assert!(
+            chunks.len() > 10,
+            "expected many chunks, got {}",
+            chunks.len()
+        );
+        for chunk in &chunks {
+            assert!(
+                chunk.content.len() <= budget,
+                "chunk of {} bytes exceeds the {} byte budget",
+                chunk.content.len(),
+                budget
+            );
+        }
+    }
+
+    /// Every strategy goes through the byte budget, including the
+    /// character-based splitters: a character is up to four bytes, so a
+    /// character limit is not a byte limit.
+    #[test]
+    fn byte_budget_applies_to_every_strategy() {
+        let service = ChunkerService::new();
+        let budget = service.config.max_chunk_bytes;
+        // No newlines and no sentence breaks: nothing for a line, paragraph
+        // or semantic splitter to cut on.
+        let content = "\u{4e2d}".repeat(40_000); // 3 bytes each
+        assert!(content.len() > budget);
+
+        for language in ["json", "markdown", "text", "unknown"] {
+            let chunks = service.chunk(&content, language);
+            assert!(!chunks.is_empty(), "{language}: no chunks");
+            for chunk in &chunks {
+                assert!(
+                    chunk.content.len() <= budget,
+                    "{}: chunk of {} bytes exceeds the {} byte budget",
+                    language,
+                    chunk.content.len(),
+                    budget
+                );
+            }
+        }
+    }
+
+    /// A strategy that finds nothing in a large file must not leave the
+    /// whole thing as one raw memory for the embedder: JSON of the wrong
+    /// shape yields no AST nodes, and that file was still 40 MB.
+    #[test]
+    fn oversize_content_with_no_chunks_falls_back_to_byte_cuts() {
+        let service = ChunkerService::new();
+        let budget = service.config.max_chunk_bytes;
+        let content = "\u{4e2d}".repeat(40_000);
+
+        let chunks = service.chunk(&content, "json");
+
+        assert!(!chunks.is_empty(), "an oversize file must produce chunks");
+        for chunk in &chunks {
+            assert!(chunk.content.len() <= budget);
+        }
+    }
+
+    /// Cuts land on character boundaries. Every piece must still be whole
+    /// characters, not a multi-byte character sliced in half.
+    #[test]
+    fn byte_cuts_land_on_char_boundaries() {
+        let service = ChunkerService::new();
+        // 4-byte characters, so a naive cut at the budget would split one.
+        let content = "\u{1f600}".repeat(20_000);
+        let chunks = service.chunk(&content, "unknown");
+
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(
+                chunk.content.chars().all(|c| c == '\u{1f600}'),
+                "a character was sliced in half"
+            );
+        }
+    }
+
+    /// Content within the budget passes through untouched — the common
+    /// path must not be re-chunked or re-labelled.
+    #[test]
+    fn small_content_is_untouched_by_the_byte_budget() {
+        let service = ChunkerService::new();
+        let content = "fn main() {\n    println!(\"hi\");\n}\n";
+        let chunks = service.chunk(content, "rust");
+
+        assert!(!chunks.is_empty());
+        for chunk in &chunks {
+            assert!(
+                !chunk.node_type.contains("_bytes"),
+                "small content should not be byte-cut, got {}",
+                chunk.node_type
+            );
+        }
+    }
+
+    /// The overlap arithmetic in split_large_chunk once walked the cursor
+    /// backwards and looped until the process had allocated 13 GiB. The
+    /// byte walk must always terminate, including at absurd settings.
+    #[test]
+    fn byte_split_always_terminates() {
+        for (max_chunk_bytes, byte_overlap) in
+            [(1024, 1024), (1024, 0), (1, 999_999), (usize::MAX, 800)]
+        {
+            let service = ChunkerService::with_config(ChunkerConfig {
+                max_chunk_bytes,
+                byte_overlap,
+                ..Default::default()
+            });
+            let content = "x".repeat(200_000);
+            let pieces = service.split_on_bytes(&content);
+            assert!(!pieces.is_empty());
+            // Strictly increasing offsets prove forward progress.
+            for pair in pieces.windows(2) {
+                assert!(
+                    pair[1].0 > pair[0].0,
+                    "cursor did not advance at {max_chunk_bytes}/{byte_overlap}"
+                );
+            }
+            let (last_offset, last) = pieces.last().unwrap();
+            assert_eq!(last_offset + last.len(), content.len(), "tail was dropped");
+        }
+    }
+
+    /// Consecutive pieces overlap, so a construct straddling a cut still
+    /// appears whole in one of them.
+    #[test]
+    fn byte_cuts_overlap() {
+        let service = ChunkerService::new();
+        let content = "y".repeat(100_000);
+        let pieces = service.split_on_bytes(&content);
+
+        assert!(pieces.len() > 2);
+        for pair in pieces.windows(2) {
+            let (start_a, text_a) = pair[0];
+            let (start_b, _) = pair[1];
+            assert!(
+                start_b < start_a + text_a.len(),
+                "piece at {start_b} does not overlap the one ending at {}",
+                start_a + text_a.len()
+            );
+        }
+    }
+
+    /// Line numbers on byte-cut pieces must still point into the file.
+    #[test]
+    fn byte_cut_pieces_keep_plausible_line_numbers() {
+        let service = ChunkerService::new();
+        // Long lines, so a line window blows the byte budget.
+        let line = "z".repeat(5_000);
+        let content = (0..100)
+            .map(|_| line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let chunks = service.chunk(&content, "unknown");
+        let total_lines = content.lines().count();
+
+        for chunk in &chunks {
+            assert!(chunk.start_line >= 1, "line numbers are 1-indexed");
+            assert!(chunk.end_line >= chunk.start_line);
+            assert!(
+                chunk.end_line <= total_lines,
+                "chunk ends at line {} but the file has {}",
+                chunk.end_line,
+                total_lines
+            );
+        }
     }
 }

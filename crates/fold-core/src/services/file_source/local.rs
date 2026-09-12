@@ -15,7 +15,16 @@ use crate::error::Result;
 
 /// Maximum file size served by `get_file` (10MB). Matches the files API cap
 /// and stops a single large file from being buffered into memory whole.
-const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024;
+/// Floor on the size this provider will read. The effective limit is the
+/// server's `INDEXING_MAX_FILE_BYTES`, so a file large enough to index is
+/// large enough to fetch; the floor keeps a lowered index cap from also
+/// restricting file reads.
+const MIN_READ_SIZE: u64 = 10 * 1024 * 1024;
+
+/// Largest file this provider will read into memory.
+fn max_read_size() -> u64 {
+    (crate::config::config().indexing.max_file_bytes as u64).max(MIN_READ_SIZE)
+}
 
 /// Local filesystem file source provider.
 pub struct LocalFileSource {
@@ -112,9 +121,10 @@ impl FileSourceProvider for LocalFileSource {
         }
 
         let metadata = fs::metadata(&file_path).await?;
-        if metadata.len() > MAX_FILE_SIZE {
+        let max_size = max_read_size();
+        if metadata.len() > max_size {
             return Err(crate::error::Error::FileTooLarge {
-                max_size: MAX_FILE_SIZE as usize,
+                max_size: max_size as usize,
             });
         }
         let modified_at = metadata.modified().ok().map(DateTime::<Utc>::from);

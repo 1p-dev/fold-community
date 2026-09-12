@@ -1194,6 +1194,9 @@ impl JobWorker {
         // Copy include/exclude patterns so the indexer respects them (keep raw JSON strings)
         indexed_project.index_patterns = project.index_patterns.clone();
         indexed_project.ignore_patterns = project.ignore_patterns.clone();
+        // Without this the indexer would fall back to the server default
+        // and re-skip files the project deliberately raised its cap for.
+        indexed_project.max_file_bytes = project.max_file_bytes;
         if project.is_remote() {
             indexed_project.auto_commit_enabled = Some(false);
         }
@@ -1530,6 +1533,9 @@ impl JobWorker {
         // Copy include/exclude patterns so the indexer respects them (keep raw JSON strings)
         indexed_project.index_patterns = project.index_patterns.clone();
         indexed_project.ignore_patterns = project.ignore_patterns.clone();
+        // Without this the indexer would fall back to the server default
+        // and re-skip files the project deliberately raised its cap for.
+        indexed_project.max_file_bytes = project.max_file_bytes;
         // Disable auto-commit for remote projects to prevent pushing fold/
         // changes back to source repos (GitHub/GitLab).
         if project.is_remote() {
@@ -1701,6 +1707,20 @@ impl JobWorker {
                         Some(&project.name),
                         LogLevel::Error,
                         &line,
+                    )
+                    .await?;
+                }
+
+                // What the large files actually cost, next to the estimate
+                // logged before the pass started (#43).
+                for large in &result.large_files {
+                    self.log_job(
+                        job_id,
+                        LogLevel::Info,
+                        &format!(
+                            "Indexed large file {} ({} bytes): about {} chunks, {} summariser input tokens",
+                            large.path, large.bytes, large.chunks, large.summary_input_tokens
+                        ),
                     )
                     .await?;
                 }

@@ -141,6 +141,8 @@ async fn run_migrations(pool: &DbPool) {
         "CREATE INDEX IF NOT EXISTS idx_projects_name ON projects(name)",
         // Per-project recency decay floor (bounded-curve plateau)
         "ALTER TABLE projects ADD COLUMN decay_strength_floor REAL",
+        // Per-project override for the indexer's file size cap (#43)
+        "ALTER TABLE projects ADD COLUMN max_file_bytes INTEGER",
         // Distinguish user project pauses from provider-unavailable job pauses.
         "ALTER TABLE jobs ADD COLUMN blocked_reason TEXT",
         "CREATE INDEX IF NOT EXISTS idx_jobs_project_status ON jobs(project_id, status)",

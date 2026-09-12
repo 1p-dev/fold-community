@@ -81,14 +81,121 @@ fn rss_label() -> String {
         .unwrap_or_else(|| "? MB".to_string())
 }
 
-use crate::db::DbPool;
+use crate::db::{DbPool, LogLevel};
 use crate::error::{Error, Result};
 use crate::models::{MemoryCreate, MemorySource, MemoryType, Project};
 
 use super::{ChunkerService, FoldStorageService, LinkerService, LlmService, MemoryService};
 
-/// Maximum file size to index (2MB)
-const MAX_FILE_SIZE: usize = 2_000_000;
+/// The size cap Fold shipped with before it became configurable (#43).
+///
+/// No longer enforced — `Project::effective_max_file_bytes` is. It stays as
+/// the threshold for "this file is big enough that its cost is worth
+/// stating up front", so raising the cap tells you what you bought.
+pub const LEGACY_MAX_FILE_SIZE: u64 = 2_000_000;
+
+/// The chunk count and summariser input a file of `bytes` implies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IndexCostEstimate {
+    /// Chunks the file will be cut into.
+    pub chunks: u64,
+    /// Prompt tokens those chunks will be summarised with. Input only:
+    /// completions are a few hundred tokens per chunk on top.
+    pub summary_input_tokens: u64,
+}
+
+/// Estimate what summarising a file of `bytes` will cost, before spending it.
+///
+/// An upper bound by design. Chunks are counted at the byte budget's
+/// stride, which is what a single-line export or a minified asset actually
+/// produces; a semantic splitter usually finds a boundary sooner, so real
+/// files land at or under this. Tokens use the conventional four-bytes-a-
+/// token ratio over the prompted content.
+pub fn estimate_index_cost(bytes: u64) -> IndexCostEstimate {
+    let indexing = &crate::config::config().indexing;
+    let budget = indexing.max_chunk_bytes.max(1) as u64;
+    // Mirrors the chunker's overlap, which caps at half the budget.
+    let overlap = (fold_chunker::ChunkerConfig::default().byte_overlap as u64).min(budget / 2);
+    let stride = budget.saturating_sub(overlap).max(1);
+
+    let chunks = bytes.div_ceil(stride).max(1);
+    let prompted_bytes = chunks.saturating_mul(budget.min(bytes.max(1)));
+    IndexCostEstimate {
+        chunks,
+        summary_input_tokens: prompted_bytes / 4,
+    }
+}
+
+/// A file large enough that the cost of indexing it is worth stating.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LargeFileCost {
+    /// Path relative to the project root.
+    pub path: String,
+    pub bytes: u64,
+    pub chunks: u64,
+    pub summary_input_tokens: u64,
+}
+
+/// Price every file in the walk that is over [`LEGACY_MAX_FILE_SIZE`] and
+/// within `max_file_bytes`, largest first.
+///
+/// One `stat` per file in the walk and no reads at all, so even a few
+/// hundred megabytes of exports cost microseconds against a pass that runs
+/// for minutes. Files the cap still rejects are left out — they are not
+/// about to be paid for; they get a `file_too_large` marker instead.
+async fn large_file_costs(
+    files: &[PathBuf],
+    root: &Path,
+    max_file_bytes: u64,
+) -> Vec<LargeFileCost> {
+    let mut costs = Vec::new();
+    for path in files {
+        let Ok(metadata) = fs::metadata(path).await else {
+            continue;
+        };
+        let bytes = metadata.len();
+        if bytes <= LEGACY_MAX_FILE_SIZE || bytes > max_file_bytes {
+            continue;
+        }
+        let estimate = estimate_index_cost(bytes);
+        costs.push(LargeFileCost {
+            path: IndexerService::relative_path(root, path),
+            bytes,
+            chunks: estimate.chunks,
+            summary_input_tokens: estimate.summary_input_tokens,
+        });
+    }
+    costs.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    costs
+}
+
+/// Which stage of indexing a failure came from, for an `index_failed`
+/// marker's metadata.
+///
+/// The skip *reason* stays a single `index_failed` — one row state, one
+/// entry in the stats breakdown — while this narrows it enough for an
+/// operator to know whether to look at the summariser or the embedder.
+fn failure_stage(error: &Error) -> &'static str {
+    match error {
+        Error::Llm(_) => "summary",
+        Error::Embedding(_) | Error::EmbeddingUnavailable(_) => "embedding",
+        Error::VectorStore(_) => "vector_store",
+        Error::Database(_) => "storage",
+        _ => "other",
+    }
+}
+
+/// Seconds since the Unix epoch for a file's mtime, or 0 when the platform
+/// or filesystem does not report one. Only ever compared with itself, as
+/// part of the synthetic hash standing in for unread content.
+fn file_mtime_secs(metadata: &std::fs::Metadata) -> i64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
 
 /// Version of the indexing format (chunking strategy + summary style).
 /// Stamped into every file-source memory's metadata. Files stamped with an
@@ -229,6 +336,9 @@ pub struct IndexerService {
     chunker: Arc<ChunkerService>,
     /// Shared slowdown state for LLM error bursts
     throttle: Arc<LlmThrottle>,
+    /// Pool used only to write job log lines. Optional so tests can build
+    /// an indexer without one; logging is best-effort either way.
+    job_log_db: Option<DbPool>,
 }
 
 /// Progress callback for indexing
@@ -280,6 +390,11 @@ pub struct IndexResult {
     /// First [`MAX_FILE_ERROR_DETAILS`] per-file failures.
     #[serde(default)]
     pub error_details: Vec<FileIndexError>,
+    /// Files over [`LEGACY_MAX_FILE_SIZE`] that this pass was willing to
+    /// index, with what each one costs to summarise. Recorded on the job so
+    /// whoever raised the cap can see what they bought (#43).
+    #[serde(default)]
+    pub large_files: Vec<LargeFileCost>,
 }
 
 impl IndexResult {
@@ -347,6 +462,17 @@ struct LlmThrottle {
     slow_until: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
+/// Chunker settings taken from the server config.
+///
+/// Only the byte ceiling is configurable; line and AST sizing stay at the
+/// chunker's own defaults.
+fn configured_chunker_config() -> fold_chunker::ChunkerConfig {
+    fold_chunker::ChunkerConfig {
+        max_chunk_bytes: crate::config::config().indexing.max_chunk_bytes,
+        ..Default::default()
+    }
+}
+
 impl IndexerService {
     fn configured_concurrency_limits() -> (usize, usize) {
         let indexing = &crate::config::config().indexing;
@@ -368,8 +494,9 @@ impl IndexerService {
             concurrency_limit: file_limit,
             file_slots: Arc::new(tokio::sync::Semaphore::new(file_limit)),
             summary_slots: Arc::new(tokio::sync::Semaphore::new(summary_limit)),
-            chunker: Arc::new(ChunkerService::new()),
+            chunker: Arc::new(ChunkerService::with_config(configured_chunker_config())),
             throttle: Arc::new(LlmThrottle::default()),
+            job_log_db: None,
         }
     }
 
@@ -389,8 +516,39 @@ impl IndexerService {
             concurrency_limit: file_limit,
             file_slots: Arc::new(tokio::sync::Semaphore::new(file_limit)),
             summary_slots: Arc::new(tokio::sync::Semaphore::new(summary_limit)),
-            chunker: Arc::new(ChunkerService::new()),
+            chunker: Arc::new(ChunkerService::with_config(configured_chunker_config())),
             throttle: Arc::new(LlmThrottle::default()),
+            job_log_db: None,
+        }
+    }
+
+    /// Let the indexer write job log lines.
+    ///
+    /// Without a pool the indexer still logs through `tracing`; with one,
+    /// per-job notices (the large-file bill, for instance) also reach
+    /// `GET /jobs/:id/logs`, where an operator will actually look.
+    pub fn with_job_logging(mut self, db: DbPool) -> Self {
+        self.job_log_db = Some(db);
+        self
+    }
+
+    /// Best-effort job log line. A logging failure must never fail a pass.
+    async fn log_to_job(&self, job_id: &str, level: LogLevel, message: &str) {
+        let Some(db) = self.job_log_db.as_ref() else {
+            return;
+        };
+        if let Err(e) = crate::db::create_job_log(
+            db,
+            crate::db::CreateJobLog {
+                job_id: job_id.to_string(),
+                level,
+                message: message.to_string(),
+                metadata: None,
+            },
+        )
+        .await
+        {
+            warn!(job_id, error = %e, "Failed to write job log line");
         }
     }
 
@@ -590,9 +748,11 @@ impl IndexerService {
             orphans_removed: 0,
             duration_seconds: 0.0,
             error_details: Vec::new(),
+            large_files: Vec::new(),
         };
 
         // Find all matching files
+        let max_file_bytes = crate::config::effective_max_file_bytes(project.max_file_bytes);
         let index_patterns = project.index_patterns_vec();
         let ignore_patterns = project.effective_ignore_patterns();
 
@@ -621,6 +781,34 @@ impl IndexerService {
             .collect();
 
         stats.total_files = files.len();
+
+        // Price the expensive files before the walk starts. A file over the
+        // old 2 MB cap only reaches the summariser because someone raised
+        // the limit, and ask 4 of #43 is that they see the bill first, not
+        // in next month's provider invoice.
+        stats.large_files = large_file_costs(&files, &root, max_file_bytes).await;
+        if !stats.large_files.is_empty() {
+            let chunks: u64 = stats.large_files.iter().map(|f| f.chunks).sum();
+            let tokens: u64 = stats
+                .large_files
+                .iter()
+                .map(|f| f.summary_input_tokens)
+                .sum();
+            let message = format!(
+                "{} file(s) over {} MB will be indexed: about {} chunks and {} summariser input tokens.                  Largest: {}",
+                stats.large_files.len(),
+                LEGACY_MAX_FILE_SIZE / 1_000_000,
+                chunks,
+                tokens,
+                stats
+                    .large_files
+                    .first()
+                    .map(|f| format!("{} ({} bytes)", f.path, f.bytes))
+                    .unwrap_or_default(),
+            );
+            warn!(project = %project.slug, "{}", message);
+            self.log_to_job(job_id, LogLevel::Warn, &message).await;
+        }
 
         // Resolve git dates for every file in one history walk instead of a
         // full revwalk per file (O(files x commits) otherwise). Files absent
@@ -730,6 +918,17 @@ impl IndexerService {
                         Err(e) => {
                             if matches!(&e, Error::EmbeddingUnavailable(_)) {
                                 embeddings_stalled.store(true, Ordering::Relaxed);
+                            } else {
+                                // Leave a countable record so the file does
+                                // not read as healthy until it is retried
+                                // (#43). Skipped for a provider outage
+                                // above: that says nothing about the file.
+                                self.mark_file_failed(
+                                    &project,
+                                    &Self::relative_path(&root, &file_path),
+                                    &e,
+                                )
+                                .await;
                             }
                             warn!(
                                 file = %file_path.display(),
@@ -1069,18 +1268,31 @@ impl IndexerService {
         // checking afterwards pulls the whole file into memory, so a single
         // oversized artifact (a log dump, a bundled asset) can OOM-kill the
         // container before the limit is ever applied.
-        let file_size = fs::metadata(&canonical_file)
-            .await
-            .map_err(|e| {
-                Error::Internal(format!(
-                    "Failed to stat {}: {}",
-                    canonical_file.display(),
-                    e
-                ))
-            })?
-            .len();
-        if file_size > MAX_FILE_SIZE as u64 {
-            debug!(file = %file_path.display(), size = file_size, "Skipping file over 2MB");
+        let metadata = fs::metadata(&canonical_file).await.map_err(|e| {
+            Error::Internal(format!(
+                "Failed to stat {}: {}",
+                canonical_file.display(),
+                e
+            ))
+        })?;
+        let file_size = metadata.len();
+        let mtime_secs = file_mtime_secs(&metadata);
+        let rel_path = Self::relative_path(&canonical_root, &canonical_file);
+
+        // Over the cap: record it as skipped rather than walking away in a
+        // debug line. See mark_file_too_large — an unrecorded skip is why a
+        // project with 190 MB of unread exports reported itself complete.
+        let max_file_bytes = crate::config::effective_max_file_bytes(project.max_file_bytes);
+        if file_size > max_file_bytes {
+            self.mark_file_too_large(
+                project,
+                &rel_path,
+                file_size,
+                max_file_bytes,
+                mtime_secs,
+                checkpoint,
+            )
+            .await?;
             return Ok(false);
         }
 
@@ -1093,16 +1305,18 @@ impl IndexerService {
         })?;
 
         // Re-check after reading in case the file grew between stat and read
-        if raw.len() > MAX_FILE_SIZE {
-            debug!(file = %file_path.display(), size = raw.len(), "Skipping file over 2MB");
+        if raw.len() as u64 > max_file_bytes {
+            self.mark_file_too_large(
+                project,
+                &rel_path,
+                raw.len() as u64,
+                max_file_bytes,
+                mtime_secs,
+                checkpoint,
+            )
+            .await?;
             return Ok(false);
         }
-
-        let rel_path = canonical_file
-            .strip_prefix(&canonical_root)
-            .expect("canonical file containment checked above")
-            .to_string_lossy()
-            .replace('\\', "/");
 
         // Binary content that slipped past the extension ignores (e.g. a
         // Word backup with an unlisted extension, #41). Erroring here would
@@ -1149,6 +1363,7 @@ impl IndexerService {
                     &rel_path,
                     &content_hash_value,
                     "binary_file",
+                    &[],
                 )
                 .await;
                 Self::record_checkpoint(checkpoint, &rel_path, &content_hash_value).await?;
@@ -1280,6 +1495,7 @@ impl IndexerService {
                 &rel_path,
                 &content_hash_value,
                 "tiny_file",
+                &[],
             )
             .await;
             Self::record_checkpoint(checkpoint, &rel_path, &content_hash_value).await?;
@@ -1374,6 +1590,141 @@ impl IndexerService {
         Ok(())
     }
 
+    /// Relative, forward-slashed path of `file` inside `root`, falling back
+    /// to the full path when it is not under `root`. Callers include the
+    /// error path, where a panic would take down the whole walk.
+    fn relative_path(root: &Path, file: &Path) -> String {
+        file.strip_prefix(root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
+    /// Record a file the indexer refused to read because it is over the
+    /// project's `max_file_bytes`.
+    ///
+    /// The old code logged a `debug!` line and returned `Ok(false)`, which
+    /// is indistinguishable from "unchanged, nothing to do": the file never
+    /// reached `files_skipped`, and `GET /projects/:id/stats` called the
+    /// project complete while 190 MB of exports had never been read (#43).
+    /// A marker makes the omission countable, and carries the two numbers
+    /// behind it so an operator can see what to raise the cap to.
+    ///
+    /// The marker hashes what the file was, not what it contains — nobody
+    /// read it. Size, mtime and the cap all feed the hash, so raising
+    /// `max_file_bytes` invalidates the marker and the next pass indexes
+    /// the file, instead of the marker vouching for it forever.
+    async fn mark_file_too_large(
+        &self,
+        project: &Project,
+        rel_path: &str,
+        file_size: u64,
+        max_file_bytes: u64,
+        mtime_secs: i64,
+        checkpoint: Option<&IndexJobCheckpoint>,
+    ) -> Result<()> {
+        let content_hash_value = {
+            let mut hasher = Sha256::new();
+            hasher.update(b"file_too_large:");
+            hasher.update(file_size.to_le_bytes());
+            hasher.update(max_file_bytes.to_le_bytes());
+            hasher.update(mtime_secs.to_le_bytes());
+            hex::encode(hasher.finalize())
+        };
+        let memory_id = Self::path_hash(&project.slug, rel_path);
+
+        // Unchanged since the last pass: leave the existing marker alone
+        // rather than rewriting it on every scan.
+        {
+            let hashes = self.file_hashes.read().await;
+            if hashes
+                .get(&project.slug)
+                .is_some_and(|h| h.get(rel_path) == Some(&content_hash_value))
+            {
+                return Ok(());
+            }
+        }
+        if let Ok(Some((existing_hash, _))) = self
+            .memory_service
+            .get_index_state(&project.id, &memory_id)
+            .await
+        {
+            if existing_hash.as_deref() == Some(content_hash_value.as_str()) {
+                let mut hashes = self.file_hashes.write().await;
+                hashes
+                    .entry(project.slug.clone())
+                    .or_default()
+                    .insert(rel_path.to_string(), content_hash_value);
+                return Ok(());
+            }
+        }
+
+        let cost = estimate_index_cost(file_size);
+        warn!(
+            file = %rel_path,
+            size = file_size,
+            max_file_bytes,
+            would_be_chunks = cost.chunks,
+            would_be_summary_tokens = cost.summary_input_tokens,
+            "File over the project size cap, recording it as skipped"
+        );
+        self.write_skip_marker(
+            project,
+            &memory_id,
+            rel_path,
+            &content_hash_value,
+            "file_too_large",
+            &[
+                ("file_size", serde_json::json!(file_size)),
+                ("max_file_bytes", serde_json::json!(max_file_bytes)),
+                ("would_be_chunks", serde_json::json!(cost.chunks)),
+                (
+                    "would_be_summary_tokens",
+                    serde_json::json!(cost.summary_input_tokens),
+                ),
+            ],
+        )
+        .await;
+        Self::record_checkpoint(checkpoint, rel_path, &content_hash_value).await?;
+        Ok(())
+    }
+
+    /// Record a file whose indexing failed, so it does not read as healthy.
+    ///
+    /// Deliberately unlike the other markers: it stores no `content_hash`,
+    /// so change detection finds nothing to match and the next pass
+    /// re-indexes the file. The row exists to be counted, not to settle the
+    /// question. It is excluded from search (it holds no content), and it
+    /// is replaced by the real memories as soon as a pass succeeds.
+    ///
+    /// Not written for [`Error::EmbeddingUnavailable`]: that means the
+    /// provider is down, not that the file is bad. Those files must be left
+    /// exactly as they were for the retry, and the walk stops anyway.
+    async fn mark_file_failed(&self, project: &Project, rel_path: &str, error: &Error) {
+        let memory_id = Self::path_hash(&project.slug, rel_path);
+        let mut metadata = HashMap::new();
+        metadata.insert("index_failed".to_string(), serde_json::Value::Bool(true));
+        metadata.insert(
+            "failure_stage".to_string(),
+            serde_json::Value::String(failure_stage(error).to_string()),
+        );
+        metadata.insert(
+            "error".to_string(),
+            serde_json::Value::String(error.to_string().chars().take(500).collect()),
+        );
+        metadata.insert(
+            "failed_at".to_string(),
+            serde_json::Value::String(Utc::now().to_rfc3339()),
+        );
+        if let Err(e) = self
+            .memory_service
+            .add_index_skip_marker(&project.id, &memory_id, rel_path, metadata)
+            .await
+        {
+            warn!(file = %rel_path, error = %e, "Failed to persist index-failure marker");
+        }
+    }
+
     /// Write a lightweight "done, nothing to index" record for a file.
     ///
     /// Stores the content hash and index version (so change detection skips
@@ -1381,7 +1732,10 @@ impl IndexerService {
     /// embedding, no Qdrant vector (issue #37). Existing memories for the
     /// path — a file that shrank below the indexing threshold, or an old
     /// marker with a stray vector — are removed first so nothing stale
-    /// survives. `reason` lands in the metadata: "tiny_file".
+    /// survives. `reason` lands in the metadata as a `true` flag (one of
+    /// [`SKIP_MARKER_REASONS`]), and `extra` carries whatever numbers make
+    /// the decision auditable — the file's size and the cap that rejected
+    /// it, for instance.
     async fn write_skip_marker(
         &self,
         project: &Project,
@@ -1389,6 +1743,7 @@ impl IndexerService {
         rel_path: &str,
         content_hash_value: &str,
         reason: &str,
+        extra: &[(&str, serde_json::Value)],
     ) {
         // In-memory cache (survives within this server session)
         {
@@ -1415,6 +1770,9 @@ impl IndexerService {
             "index_version".to_string(),
             serde_json::Value::Number(INDEX_FORMAT_VERSION.into()),
         );
+        for (key, value) in extra {
+            skip_metadata.insert((*key).to_string(), value.clone());
+        }
         if let Err(e) = self
             .memory_service
             .add_index_skip_marker(&project.id, memory_id, rel_path, skip_metadata)
@@ -2223,7 +2581,104 @@ mod tests {
             orphans_removed: 0,
             duration_seconds: 0.0,
             error_details: Vec::new(),
+            large_files: Vec::new(),
         }
+    }
+
+    // ── Oversize files and their cost (issue #43) ───────────────────
+
+    /// The estimate is what an operator sees before raising the cap, so it
+    /// must be an upper bound and never zero for a real file.
+    #[test]
+    fn cost_estimate_scales_with_size_and_never_underreports() {
+        let small = estimate_index_cost(1_000);
+        assert_eq!(small.chunks, 1, "a small file is one chunk");
+        assert!(small.summary_input_tokens > 0);
+
+        let big = estimate_index_cost(40_800_000);
+        assert!(
+            big.chunks > 2_000,
+            "a 40.8 MB export should be thousands of chunks, got {}",
+            big.chunks
+        );
+        assert!(big.chunks > small.chunks);
+        assert!(big.summary_input_tokens > small.summary_input_tokens);
+
+        // An empty file still costs one call, not zero and not a divide by
+        // zero.
+        assert_eq!(estimate_index_cost(0).chunks, 1);
+    }
+
+    /// Every failure kind maps to a stage, so an `index_failed` marker
+    /// always says where to look.
+    #[test]
+    fn failure_stage_names_the_responsible_component() {
+        assert_eq!(failure_stage(&Error::Llm("boom".into())), "summary");
+        assert_eq!(failure_stage(&Error::Embedding("boom".into())), "embedding");
+        assert_eq!(
+            failure_stage(&Error::EmbeddingUnavailable("boom".into())),
+            "embedding"
+        );
+        assert_eq!(
+            failure_stage(&Error::VectorStore("boom".into())),
+            "vector_store"
+        );
+        assert_eq!(failure_stage(&Error::Internal("boom".into())), "other");
+    }
+
+    /// A project override wins; anything unset or nonsensical falls back to
+    /// the server default rather than indexing nothing.
+    #[test]
+    fn project_override_resolves_against_the_server_default() {
+        let default = crate::config::config().indexing.max_file_bytes as u64;
+
+        assert_eq!(crate::config::effective_max_file_bytes(None), default);
+        assert_eq!(
+            crate::config::effective_max_file_bytes(Some(50 * 1024 * 1024)),
+            50 * 1024 * 1024
+        );
+        // A stored 0 or negative must not mean "index nothing".
+        assert_eq!(crate::config::effective_max_file_bytes(Some(0)), default);
+        assert_eq!(crate::config::effective_max_file_bytes(Some(-1)), default);
+    }
+
+    /// The default cap has to clear the sizes in the report that prompted
+    /// #43 (exports of 2.5 to 40.8 MB), or raising it stays mandatory.
+    #[test]
+    fn default_cap_admits_typical_exports() {
+        assert!(crate::config::DEFAULT_MAX_FILE_BYTES as u64 > LEGACY_MAX_FILE_SIZE);
+        assert!(crate::config::DEFAULT_MAX_FILE_BYTES >= 25 * 1024 * 1024);
+    }
+
+    /// Only files between the old cap and the current one are priced: below
+    /// it there is nothing notable to report, above it the file is skipped
+    /// rather than paid for.
+    #[tokio::test]
+    async fn large_file_costs_covers_only_newly_admitted_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let write = |name: &str, bytes: usize| {
+            let path = root.join(name);
+            std::fs::write(&path, vec![b'x'; bytes]).unwrap();
+            path
+        };
+        let small = write("small.txt", 1_000);
+        let medium = write("medium.json", 3_000_000);
+        let large = write("large.json", 8_000_000);
+        let huge = write("huge.json", 30_000_000);
+
+        let files = vec![small, medium.clone(), large.clone(), huge];
+        let costs = large_file_costs(&files, root, 25 * 1024 * 1024).await;
+
+        let paths: Vec<&str> = costs.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["large.json", "medium.json"],
+            "largest first, and only files the cap admits"
+        );
+        assert!(costs.iter().all(|c| c.chunks > 0));
+        assert!(costs.iter().all(|c| c.summary_input_tokens > 0));
     }
 
     #[test]

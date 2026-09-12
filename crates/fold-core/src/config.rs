@@ -59,7 +59,10 @@ fn cgroup_memory_limit_candidates() -> Vec<PathBuf> {
                         .join(relative_path)
                         .join("memory.max"),
                 );
-            } else if controllers.split(',').any(|controller| controller == "memory") {
+            } else if controllers
+                .split(',')
+                .any(|controller| controller == "memory")
+            {
                 candidates.push(
                     PathBuf::from("/sys/fs/cgroup/memory")
                         .join(relative_path)
@@ -247,6 +250,38 @@ pub struct IndexingConfig {
     /// with a lightweight skip record instead of being summarised.
     /// (default: 20, env: INDEXING_MIN_FILE_CHARS)
     pub min_file_chars: usize,
+    /// Files larger than this are recorded as skipped with reason
+    /// `file_too_large` instead of being indexed. A project may raise or
+    /// lower it for itself; this is the fallback when it does not.
+    ///
+    /// Large files are worth indexing, but they are not free: a 25 MB
+    /// export is thousands of chunks and thousands of summariser calls.
+    /// (default: 25 MiB, env: INDEXING_MAX_FILE_BYTES)
+    pub max_file_bytes: usize,
+    /// Hard byte ceiling on one chunk. Matches the per-section window the
+    /// chunk summariser prompts with, so no chunk is silently truncated
+    /// out of its own summary or shipped whole to the embedder.
+    /// (default: 16000, env: INDEXING_MAX_CHUNK_BYTES)
+    pub max_chunk_bytes: usize,
+}
+
+/// Fallback ceiling on the size of a file the indexer will read.
+pub const DEFAULT_MAX_FILE_BYTES: usize = 25 * 1024 * 1024;
+
+/// Fallback ceiling on the size of a single chunk.
+pub const DEFAULT_MAX_CHUNK_BYTES: usize = 16_000;
+
+/// Resolve a project's index size cap from its stored override.
+///
+/// One home for the rule so the indexer, the stats endpoint and the file
+/// endpoints cannot disagree about what a project's limit is. A
+/// non-positive stored value is treated as unset — a project row that
+/// somehow holds 0 should fall back to the default, not index nothing.
+pub fn effective_max_file_bytes(override_bytes: Option<i64>) -> u64 {
+    override_bytes
+        .filter(|bytes| *bytes > 0)
+        .map(|bytes| bytes as u64)
+        .unwrap_or_else(|| config().indexing.max_file_bytes as u64)
 }
 
 impl IndexingConfig {
@@ -302,6 +337,14 @@ impl IndexingConfig {
         let min_file_chars = lookup_config_value(&mut lookup, "INDEXING_MIN_FILE_CHARS", None)
             .and_then(|value| value.parse().ok())
             .unwrap_or(20);
+        let max_file_bytes = parse_positive_usize(
+            lookup_config_value(&mut lookup, "INDEXING_MAX_FILE_BYTES", None),
+            DEFAULT_MAX_FILE_BYTES,
+        );
+        let max_chunk_bytes = parse_positive_usize(
+            lookup_config_value(&mut lookup, "INDEXING_MAX_CHUNK_BYTES", None),
+            DEFAULT_MAX_CHUNK_BYTES,
+        );
 
         Self {
             concurrency_limit,
@@ -310,6 +353,8 @@ impl IndexingConfig {
             chunk_summary_concurrency,
             chunk_summary_batch,
             min_file_chars,
+            max_file_bytes,
+            max_chunk_bytes,
         }
     }
 }
@@ -659,7 +704,10 @@ impl Config {
                 providers.push(EmbeddingProvider {
                     name: "openrouter".to_string(),
                     base_url: "https://openrouter.ai/api/v1".to_string(),
-                    model: env_or("OPENROUTER_EMBEDDING_MODEL", "openai/text-embedding-3-small"),
+                    model: env_or(
+                        "OPENROUTER_EMBEDDING_MODEL",
+                        "openai/text-embedding-3-small",
+                    ),
                     api_key,
                     priority: 3,
                     search_priority: None,

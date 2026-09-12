@@ -283,6 +283,14 @@ pub struct UpdateProjectRequest {
     pub include: Option<Vec<String>>,
     /// Glob patterns for files to exclude (replaces existing; additive on top of safety ignores)
     pub exclude: Option<Vec<String>>,
+    /// Largest file to index, in bytes. Files above it are recorded as
+    /// skipped with reason `file_too_large` rather than being read. Send 0
+    /// to clear the override and return to the server default.
+    ///
+    /// Raising this is a spending decision: a 25 MB export is thousands of
+    /// chunks and thousands of summariser calls. The next index job logs
+    /// the chunk and token estimate for every file the new cap admits.
+    pub max_file_bytes: Option<i64>,
 }
 
 /// Optional body for POST /projects/:id/reindex.
@@ -327,6 +335,9 @@ pub struct ProjectResponse {
     pub include: Vec<String>,
     /// User-configured exclude patterns (does NOT include safety ignores)
     pub exclude: Vec<String>,
+    /// Largest file this project will index, in bytes (the server default
+    /// when the project sets no override of its own).
+    pub max_file_bytes: u64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -538,8 +549,11 @@ pub struct ProjectStatsResponse {
     pub memories_by_source: MemorySourceCounts,
     /// Files the indexer saw but skipped (no indexable content).
     pub files_skipped: u64,
-    /// Skipped-file counts keyed by reason ("tiny_file", "binary_file",
-    /// "no_chunks").
+    /// Skipped-file counts keyed by reason: every entry of
+    /// `SKIP_MARKER_REASONS` ("tiny_file", "binary_file", "no_chunks",
+    /// "file_too_large", "index_failed") that the project has at least one
+    /// of. `index_failed` files are retried on the next pass; the rest are
+    /// settled until their bytes change.
     pub skipped_by_reason: std::collections::HashMap<String, u64>,
     /// Files whose rows carry an index_version older than the current
     /// format. Left as is on purpose (rebuilds are opt-in, issue #42);
@@ -1935,6 +1949,7 @@ async fn list_projects(
             };
             let include = p.index_patterns_vec();
             let exclude = p.ignore_patterns_vec();
+            let max_file_bytes = p.effective_max_file_bytes();
             let mem_count = memory_counts.get(&p.id).copied().unwrap_or(0);
             ProjectResponse {
                 id: p.id.parse().unwrap_or_default(),
@@ -1952,6 +1967,7 @@ async fn list_projects(
                 webhook_registered,
                 include,
                 exclude,
+                max_file_bytes,
                 created_at: parse_datetime(&p.created_at),
                 updated_at: parse_datetime(&p.updated_at),
             }
@@ -2190,6 +2206,7 @@ async fn create_project(
 
     let include = project.index_patterns_vec();
     let exclude = project.ignore_patterns_vec();
+    let max_file_bytes = project.effective_max_file_bytes();
 
     Ok(Json(ProjectResponse {
         id: project.id.parse().unwrap_or_default(),
@@ -2207,6 +2224,7 @@ async fn create_project(
         project_group: project.project_group.clone(),
         include,
         exclude,
+        max_file_bytes,
         created_at: parse_datetime(&project.created_at),
         updated_at: parse_datetime(&project.updated_at),
     }))
@@ -2304,6 +2322,7 @@ async fn update_project(
         project_group: request.project_group,
         index_patterns: index_patterns_json,
         ignore_patterns: ignore_patterns_json,
+        max_file_bytes: request.max_file_bytes,
     };
 
     let project = crate::db::update_project(&state.db, &existing.id, input).await?;
@@ -2365,6 +2384,7 @@ async fn update_project(
 
     let include = project.index_patterns_vec();
     let exclude = project.ignore_patterns_vec();
+    let max_file_bytes = project.effective_max_file_bytes();
 
     Ok(Json(ProjectResponse {
         id: project.id.parse().unwrap_or_default(),
@@ -2382,6 +2402,7 @@ async fn update_project(
         webhook_registered,
         include,
         exclude,
+        max_file_bytes,
         created_at: parse_datetime(&project.created_at),
         updated_at: parse_datetime(&project.updated_at),
     }))
@@ -4419,6 +4440,7 @@ async fn build_project_response(state: &AppState, project: crate::db::Project) -
 
     let include = project.index_patterns_vec();
     let exclude = project.ignore_patterns_vec();
+    let max_file_bytes = project.effective_max_file_bytes();
 
     ProjectResponse {
         id: project.id.parse().unwrap_or_default(),
@@ -4436,6 +4458,7 @@ async fn build_project_response(state: &AppState, project: crate::db::Project) -
         webhook_registered,
         include,
         exclude,
+        max_file_bytes,
         created_at: parse_datetime(&project.created_at),
         updated_at: parse_datetime(&project.updated_at),
     }
