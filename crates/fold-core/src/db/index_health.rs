@@ -613,6 +613,231 @@ mod tests {
         assert_eq!(paths, vec!["src/broken.rs".to_string()]);
     }
 
+    /// The row a successful re-attempt writes for a file: the same
+    /// deterministic id as its `index_failed` marker, real content, a
+    /// metadata content_hash, and its own line span and language.
+    fn resolved_row(id: &str, file_path: &str) -> crate::models::Memory {
+        let now = chrono::Utc::now();
+        crate::models::Memory {
+            id: id.to_string(),
+            project_id: "proj-1".to_string(),
+            slug: None,
+            memory_type: "codebase".to_string(),
+            source: Some("file".to_string()),
+            content: Some("Parses flaky input".to_string()),
+            content_hash: Some("newhash".to_string()),
+            content_storage: None,
+            title: Some("flaky.rs".to_string()),
+            author: None,
+            keywords: None,
+            tags: None,
+            context: None,
+            file_path: Some(file_path.to_string()),
+            language: Some("rust".to_string()),
+            line_start: Some(1),
+            line_end: Some(42),
+            status: None,
+            assignee: None,
+            metadata: Some(r#"{"content_hash":"newhash","index_version":3}"#.to_string()),
+            created_at: now,
+            updated_at: now,
+            retrieval_count: 0,
+            last_accessed: None,
+        }
+    }
+
+    /// Issue #48 durability: the marker outlives the start of a
+    /// re-attempt (which clears only content rows) and disappears when a
+    /// successful resolution upserts the real row over its id.
+    #[tokio::test]
+    async fn marker_survives_reattempt_start_and_success_resolution_clears_it() {
+        let pool = setup_test_db().await;
+        // A known-failing file: current index_failed marker plus a stale
+        // content row left over from an older successful pass.
+        insert_file_row(
+            &pool,
+            "flaky-marker",
+            "src/flaky.rs",
+            Some(SKIP_MARKER_CONTENT),
+            Some(r#"{"index_failed":true,"failure_stage":"summary","error":"first"}"#),
+        )
+        .await;
+        insert_file_row(
+            &pool,
+            "flaky-old-chunk",
+            "src/flaky.rs",
+            Some("old chunk summary"),
+            Some(r#"{"content_hash":"old","chunk_index":0}"#),
+        )
+        .await;
+
+        // Start of the re-attempt (step 0): content rows go, the marker
+        // stays — the outcome of the attempt is not known yet.
+        let deleted = crate::db::delete_memories_by_file_path_except_index_failed(
+            &pool,
+            "proj-1",
+            "src/flaky.rs",
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted, vec!["flaky-old-chunk".to_string()]);
+        assert_eq!(
+            list_index_failed_paths(&pool, "proj-1").await.unwrap(),
+            vec!["src/flaky.rs".to_string()],
+            "the marker must survive the start of a re-attempt"
+        );
+
+        // Successful resolution: the real row upserts over the marker's id.
+        crate::services::memory::insert_memory_row(
+            &pool,
+            &resolved_row("flaky-marker", "src/flaky.rs"),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            list_index_failed_paths(&pool, "proj-1")
+                .await
+                .unwrap()
+                .is_empty(),
+            "a successful resolution must remove the known-failure record"
+        );
+        // Exactly one row remains for the path, and it is the real
+        // memory with its own values, not the marker's NULLs.
+        let (count, content, line_start): (i64, String, Option<i64>) = sqlx::query_as(
+            "SELECT COUNT(*), MAX(content), MAX(line_start) FROM memories \
+             WHERE project_id = 'proj-1' AND file_path = 'src/flaky.rs'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(content, "Parses flaky input");
+        assert_eq!(line_start, Some(1));
+    }
+
+    /// Issue #48 durability: a re-attempt that fails again rewrites the
+    /// marker in place (same id, upsert) — still one row, still listed,
+    /// with the new failure details.
+    #[tokio::test]
+    async fn marker_rewritten_in_place_after_failed_resolution() {
+        let pool = setup_test_db().await;
+        insert_file_row(
+            &pool,
+            "flaky-marker",
+            "src/flaky.rs",
+            Some(SKIP_MARKER_CONTENT),
+            Some(r#"{"index_failed":true,"failure_stage":"summary","error":"first"}"#),
+        )
+        .await;
+
+        // Start of the re-attempt: nothing but the marker exists, and it
+        // is kept.
+        let deleted = crate::db::delete_memories_by_file_path_except_index_failed(
+            &pool,
+            "proj-1",
+            "src/flaky.rs",
+        )
+        .await
+        .unwrap();
+        assert!(deleted.is_empty());
+
+        // Failed resolution: mark_file_failed writes the marker again.
+        let mut marker = resolved_row("flaky-marker", "src/flaky.rs");
+        marker.content = Some(SKIP_MARKER_CONTENT.to_string());
+        marker.content_hash = None;
+        marker.title = None;
+        marker.language = None;
+        marker.line_start = None;
+        marker.line_end = None;
+        marker.metadata = Some(
+            r#"{"index_failed":true,"failure_stage":"embedding","error":"second"}"#.to_string(),
+        );
+        crate::services::memory::insert_memory_row(&pool, &marker)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            list_index_failed_paths(&pool, "proj-1").await.unwrap(),
+            vec!["src/flaky.rs".to_string()],
+            "a failed resolution must leave the known-failure record in place"
+        );
+        let (count, stage): (i64, String) = sqlx::query_as(
+            "SELECT COUNT(*), MAX(json_extract(metadata, '$.failure_stage')) FROM memories \
+             WHERE project_id = 'proj-1' AND file_path = 'src/flaky.rs'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1, "a rewrite, not a duplicate row");
+        assert_eq!(stage, "embedding");
+    }
+
+    /// The mai regression (job 1c54fa59): a re-attempt deleted the file's
+    /// rows — marker included — and was interrupted before any outcome
+    /// was written. The next pass's pre-walk snapshot no longer knew the
+    /// path, only_known_failures() read false, and the job retried into
+    /// the same LLM spend. With the marker kept at the start of the
+    /// attempt, an interruption changes nothing about what the next pass
+    /// knows.
+    #[tokio::test]
+    async fn interrupted_reattempt_keeps_marker_for_the_next_snapshot() {
+        let pool = setup_test_db().await;
+        insert_file_row(
+            &pool,
+            "flaky-marker",
+            "src/flaky.rs",
+            Some(SKIP_MARKER_CONTENT),
+            Some(r#"{"index_failed":true,"failure_stage":"summary"}"#),
+        )
+        .await;
+        insert_file_row(
+            &pool,
+            "flaky-old-chunk",
+            "src/flaky.rs",
+            Some("old chunk summary"),
+            Some(r#"{"content_hash":"old","chunk_index":0}"#),
+        )
+        .await;
+
+        // The attempt starts the way the pass does (content rows cleared,
+        // marker kept) and is then interrupted: no success rows, no
+        // mark_file_failed.
+        crate::db::delete_memories_by_file_path_except_index_failed(
+            &pool,
+            "proj-1",
+            "src/flaky.rs",
+        )
+        .await
+        .unwrap();
+
+        // A fresh pre-walk snapshot still knows the path...
+        let snapshot: std::collections::HashSet<String> =
+            list_index_failed_paths(&pool, "proj-1")
+                .await
+                .unwrap()
+                .into_iter()
+                .collect();
+        assert!(snapshot.contains("src/flaky.rs"));
+
+        // ...so when the next pass fails the file again, the failure
+        // counts as previously known and the #48 completion rule holds
+        // instead of erroring the job into retry.
+        let result = crate::services::IndexResult {
+            total_files: 1051,
+            indexed_files: 0,
+            skipped_files: 1050,
+            errors: 1,
+            orphans_removed: 0,
+            duration_seconds: 1.0,
+            error_details: Vec::new(),
+            errors_previously_known: usize::from(snapshot.contains("src/flaky.rs")),
+            large_files: Vec::new(),
+        };
+        assert!(result.only_known_failures());
+        assert!(!result.errors_should_fail_job());
+    }
+
     #[test]
     fn failure_reasons_drive_the_degraded_verdict() {
         for reason in ["summary_failed", "embedding_failed", "index_failed"] {

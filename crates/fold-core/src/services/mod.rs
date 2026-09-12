@@ -43,7 +43,9 @@ mod job_worker;
 mod linker;
 mod llm;
 pub mod markdown;
-mod memory;
+// pub(crate) so the marker-durability tests in db/index_health.rs can
+// exercise insert_memory_row, the upsert every marker resolution rides on.
+pub(crate) mod memory;
 mod meta_storage;
 mod metadata_sync;
 mod permissions;

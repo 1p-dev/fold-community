@@ -1673,6 +1673,54 @@ Return JSON:
         Ok(count)
     }
 
+    /// Delete a file's memories while keeping its `index_failed` marker.
+    ///
+    /// The indexer's re-attempt paths clear a file's old rows before
+    /// rebuilding them. Clearing the failure marker there too is the
+    /// durability hole issue #48 was reopened for: an attempt interrupted
+    /// between the delete and any outcome leaves neither marker nor rows,
+    /// so the next pass's pre-walk snapshot forgets the path and the job
+    /// retries into the same LLM spend. This variant keeps the marker row
+    /// until a resolution replaces it — the real indexed rows on success
+    /// (they upsert over the marker's deterministic id), a rewritten
+    /// marker via `mark_file_failed` on failure. Markers carry no Qdrant
+    /// vector (issue #37), so the kept row leaves no stale points; every
+    /// deleted row still has its vector purged here.
+    pub async fn delete_by_file_path_keeping_failure_marker(
+        &self,
+        project_id: &str,
+        project_slug: &str,
+        file_path: &str,
+    ) -> Result<usize> {
+        let deleted_ids = crate::db::delete_memories_by_file_path_except_index_failed(
+            &self.db, project_id, file_path,
+        )
+        .await?;
+
+        let count = deleted_ids.len();
+        if count == 0 {
+            return Ok(0);
+        }
+
+        for id in &deleted_ids {
+            if let Err(e) = self.qdrant.delete(project_slug, id).await {
+                warn!(
+                    memory_id = %id,
+                    error = %e,
+                    "Failed to delete vector from Qdrant (non-fatal)"
+                );
+            }
+        }
+
+        debug!(
+            file_path = %file_path,
+            deleted = count,
+            "Deleted file memories, keeping any index-failure marker"
+        );
+
+        Ok(count)
+    }
+
     /// One-time healing sweep: remove Qdrant vectors that were mistakenly
     /// created for indexer skip markers (issue #37). The SQLite rows stay —
     /// change detection needs them — only the vectors go.
@@ -2660,7 +2708,13 @@ Return JSON:
 }
 
 /// Insert or update a memory without allowing an ID conflict to cross project ownership.
-async fn insert_memory_row(db: &DbPool, memory: &Memory) -> Result<()> {
+///
+/// `language`, `line_start` and `line_end` are part of the update set
+/// because a re-attempt of a previously failed file resolves by upserting
+/// its real rows over the kept `index_failed` marker (issue #48): the
+/// marker holds NULLs there, and the replacement must carry the real
+/// values, not inherit the marker's.
+pub(crate) async fn insert_memory_row(db: &DbPool, memory: &Memory) -> Result<()> {
     let result = sqlx::query(
         r#"
             INSERT INTO memories (
@@ -2680,6 +2734,9 @@ async fn insert_memory_row(db: &DbPool, memory: &Memory) -> Result<()> {
                 keywords = excluded.keywords,
                 tags = excluded.tags,
                 context = excluded.context,
+                language = excluded.language,
+                line_start = excluded.line_start,
+                line_end = excluded.line_end,
                 metadata = excluded.metadata,
                 updated_at = excluded.updated_at
             WHERE memories.project_id = excluded.project_id

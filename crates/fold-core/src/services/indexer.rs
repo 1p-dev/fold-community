@@ -1806,6 +1806,12 @@ impl IndexerService {
     /// Not written for [`Error::EmbeddingUnavailable`]: that means the
     /// provider is down, not that the file is bad. Those files must be left
     /// exactly as they were for the retry, and the walk stops anyway.
+    ///
+    /// Durability (issue #48): once written, the marker survives the start
+    /// of a later re-attempt — the per-file cleanup keeps it — so only a
+    /// resolution replaces it: the real rows upsert over its id on
+    /// success, and this function rewrites it (same id, upsert) on another
+    /// failure.
     async fn mark_file_failed(&self, project: &Project, rel_path: &str, error: &Error) {
         let memory_id = Self::path_hash(&project.slug, rel_path);
         let mut metadata = HashMap::new();
@@ -1838,7 +1844,10 @@ impl IndexerService {
     /// embedding, no Qdrant vector (issue #37). Existing memories for the
     /// path — a file that shrank below the indexing threshold, or an old
     /// marker with a stray vector — are removed first so nothing stale
-    /// survives. `reason` lands in the metadata as a `true` flag (one of
+    /// survives; an `index_failed` marker is kept and upserted over instead
+    /// (issue #48), so an interruption between the delete and the write
+    /// cannot strip a known-failure record without a resolution replacing
+    /// it. `reason` lands in the metadata as a `true` flag (one of
     /// [`SKIP_MARKER_REASONS`]), and `extra` carries whatever numbers make
     /// the decision auditable — the file's size and the cap that rejected
     /// it, for instance.
@@ -1861,7 +1870,7 @@ impl IndexerService {
         }
         if let Err(e) = self
             .memory_service
-            .delete_by_file_path(&project.id, &project.slug, rel_path)
+            .delete_by_file_path_keeping_failure_marker(&project.id, &project.slug, rel_path)
             .await
         {
             warn!(file = %rel_path, error = %e, "Failed to clean up old memories before skip marker");
@@ -2065,11 +2074,20 @@ impl IndexerService {
             "MEMORY_PROFILE: file start"
         );
 
-        // Step 0: Delete all existing memories for this file path (summary + old chunks).
-        // This ensures a clean slate when re-indexing a changed file.
+        // Step 0: Delete the file's existing memories (summary + old chunks)
+        // for a clean slate when re-indexing a changed file — but KEEP an
+        // index_failed marker (issue #48). The outcome of this attempt is
+        // not known yet: if the attempt is interrupted here (container
+        // restart mid-pass, provider stall), a deleted marker is gone with
+        // no outcome to replace it, the next pass's pre-walk snapshot
+        // forgets the path, and the job retries LLM work on a failure it
+        // already knew about. The marker holds no metadata content_hash,
+        // so it never satisfies change detection; it is replaced when this
+        // attempt resolves — by the real rows on success (they upsert over
+        // its id) or by mark_file_failed on failure.
         match self
             .memory_service
-            .delete_by_file_path(&project.id, &project.slug, rel_path)
+            .delete_by_file_path_keeping_failure_marker(&project.id, &project.slug, rel_path)
             .await
         {
             Ok(deleted) if deleted > 0 => {
@@ -2510,7 +2528,13 @@ impl IndexerService {
                     // change detection would skip the file forever while its
                     // remaining chunks stay unsearchable (issue #39). Clear
                     // the file's state so the next pass retries it whole,
-                    // and fail the file so the pass counts it.
+                    // and fail the file so the pass counts it. Any
+                    // index_failed marker is kept (issue #48) so an
+                    // interruption between this cleanup and the caller's
+                    // mark_file_failed cannot strip the file's known-failure
+                    // record. (A multi-chunk file whose sentinel was already
+                    // stored has upserted over the marker by now; for it the
+                    // record is rewritten by mark_file_failed as before.)
                     warn!(
                         file = %rel_path,
                         chunk = i + 1,
@@ -2519,7 +2543,11 @@ impl IndexerService {
                     );
                     if let Err(del) = self
                         .memory_service
-                        .delete_by_file_path(&project.id, &project.slug, rel_path)
+                        .delete_by_file_path_keeping_failure_marker(
+                            &project.id,
+                            &project.slug,
+                            rel_path,
+                        )
                         .await
                     {
                         warn!(

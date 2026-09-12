@@ -454,6 +454,42 @@ pub async fn delete_memories_by_file_path(
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
+/// Delete a file path's memories EXCEPT an `index_failed` marker.
+///
+/// The per-file re-attempt path uses this instead of
+/// [`delete_memories_by_file_path`]. The marker is the durable record that
+/// the file is a known failure (issue #48): the pre-walk snapshot reads it
+/// to tell inherited failures from new ones. Deleting it at the start of a
+/// re-attempt opens a hole — an attempt interrupted before any outcome is
+/// written (container restart, provider stall) strips the marker, and the
+/// next job re-buys LLM work for a failure it knew about a minute earlier.
+/// So the marker stays until the re-attempt resolves: success upserts the
+/// real rows over the marker's deterministic id, failure rewrites the
+/// marker in place. Returns the IDs of deleted rows for Qdrant cleanup;
+/// the kept marker carries no vector (issue #37), so keeping the row
+/// leaves no stale points behind.
+pub async fn delete_memories_by_file_path_except_index_failed(
+    pool: &DbPool,
+    project_id: &str,
+    file_path: &str,
+) -> Result<Vec<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        r#"
+        DELETE FROM memories
+        WHERE project_id = ? AND file_path = ?
+          AND COALESCE(json_extract(metadata, '$.index_failed'), 0) != 1
+        RETURNING id
+        "#,
+    )
+    .bind(project_id)
+    .bind(file_path)
+    .fetch_all(pool)
+    .await
+    .map_err(Error::Database)?;
+
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
 /// Update a memory.
 pub async fn update_memory(pool: &DbPool, id: &str, input: UpdateMemory) -> Result<Memory> {
     let mut updates = Vec::new();
