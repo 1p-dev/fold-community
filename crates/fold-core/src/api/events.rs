@@ -189,6 +189,13 @@ pub async fn events_stream(
         }
     });
 
+    // Count the stream while it is open, so shutdown can say what it cuts
+    // (issue #49). The guard lives in the closure and drops with the stream.
+    let tracked = super::sse::OpenStream::track(&super::sse::OPEN_EVENTS_STREAMS);
+    let event_stream = event_stream.inspect(move |_| {
+        let _ = &tracked;
+    });
+
     // Configure SSE with keepalive
     Ok(Sse::new(event_stream).keep_alive(
         KeepAlive::new()

@@ -275,6 +275,13 @@ async fn handle_mcp_sse(
         }
     });
 
+    // Count the stream while it is open, so shutdown can say what it cuts
+    // (issue #49). The guard lives in the closure and drops with the stream.
+    let tracked = super::sse::OpenStream::track(&super::sse::OPEN_MCP_STREAMS);
+    let stream = stream.inspect(move |_| {
+        let _ = &tracked;
+    });
+
     Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(30))

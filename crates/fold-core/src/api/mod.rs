@@ -8,6 +8,7 @@ mod events;
 pub mod files;
 pub mod groups;
 pub mod mcp;
+pub mod sse;
 mod memories;
 pub(crate) mod projects;
 mod providers;

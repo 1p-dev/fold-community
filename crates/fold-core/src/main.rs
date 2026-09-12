@@ -3,6 +3,7 @@
 //! A semantic knowledge storage system for development teams with git integration
 //! and multi-provider LLM support.
 
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 
 use axum::Router;
@@ -20,6 +21,15 @@ mod models;
 mod services;
 mod state;
 mod util;
+
+/// How long shutdown waits for open HTTP connections after the job yield
+/// before exiting anyway (issue #49). Most requests finish within
+/// milliseconds. What outlives the window is cut: the keep-alive SSE streams
+/// on /events and the MCP stream, which never end on their own and would
+/// otherwise hold the process past Docker's ten-second grace, and any
+/// request still running, whose client sees a dropped connection as it
+/// would on any restart.
+const SHUTDOWN_DRAIN: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub use config::config;
 pub use error::{Error, Result};
@@ -253,11 +263,48 @@ async fn main() -> Result<()> {
 
     // Start HTTP server. SIGTERM and Ctrl-C stop the listener gracefully
     // after the job worker has returned its running jobs to the queue
-    // (issue #49).
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(job_worker_handle))
-        .await?;
-    tracing::info!("Fold server stopped");
+    // (issue #49). The drain of open connections is bounded by
+    // SHUTDOWN_DRAIN: axum waits for every connection to finish, and the
+    // keep-alive SSE streams never do, so with one such client attached the
+    // server would otherwise never finish stopping.
+    let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel::<()>();
+    let serve = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown_signal(job_worker_handle).await;
+            let _ = signalled_tx.send(());
+        })
+        .into_future();
+    let drain_deadline = async move {
+        if signalled_rx.await.is_err() {
+            // The sender is dropped without a signal only when serve has
+            // already ended on its own; let that branch win.
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(SHUTDOWN_DRAIN).await;
+    };
+    tokio::select! {
+        result = serve => match result {
+            Ok(()) => tracing::info!("Fold server stopped"),
+            Err(e) => {
+                // Exit rather than return the error: returning would drop
+                // the runtime and wait on in-flight blocking work, the very
+                // wait this shutdown path exists to avoid.
+                tracing::error!(error = %e, "Fold server stopped with an error");
+                std::process::exit(1);
+            }
+        },
+        _ = drain_deadline => {
+            let (events, mcp) = api::sse::open_streams();
+            tracing::warn!(
+                drain_secs = SHUTDOWN_DRAIN.as_secs(),
+                open_events_streams = events,
+                open_mcp_streams = mcp,
+                "Drain window elapsed with connections still open; stopping anyway (cutting {} /events stream(s) and {} MCP stream(s); any other request still running is cut too)",
+                events,
+                mcp
+            );
+        }
+    }
 
     // Exit here instead of returning. Returning drops the tokio runtime,
     // and that drop blocks until every in-flight spawn_blocking task has
@@ -270,9 +317,16 @@ async fn main() -> Result<()> {
     // Exiting without running destructors is safe at this point because
     // nothing is left to save: the job yield is a committed SQLite write;
     // the in-flight chunk belongs to an attempt whose lock is gone, so its
-    // result would be discarded anyway; the listener has already drained
-    // its in-flight requests; and tracing writes synchronously to stdout,
-    // which process::exit flushes. No component buffers writes in memory.
+    // result would be discarded anyway; in-flight requests have had the
+    // drain window; and tracing writes synchronously to stdout, which
+    // process::exit flushes. No component buffers writes in memory.
+    //
+    // Cutting SSE streams that outlived the window loses nothing either:
+    // they are broadcast fan-outs, the only server-side state behind them
+    // is the in-memory MCP session map that any restart discards, and both
+    // the UI EventSource and MCP clients reconnect on their own, so a cut
+    // costs one reconnect. A request cut mid-flight sees a dropped
+    // connection, as it would on any restart.
     std::process::exit(0);
 }
 
@@ -284,11 +338,11 @@ async fn main() -> Result<()> {
 /// large file was chunking, was killed mid-pass, and the orphaned attempt
 /// came back as a retry that re-spent the summariser and had lost its
 /// failure markers. The yield is a single UPDATE, the listener then stops
-/// accepting and in-flight requests finish, and main then exits the process
-/// directly rather than waiting for the runtime to drain its blocking pool
-/// (see the comment at the end of main). The process is gone a few
-/// milliseconds after the signal, whatever a chunker is doing, and the next
-/// worker resumes the same jobs.
+/// accepting and in-flight requests get SHUTDOWN_DRAIN to finish, and main
+/// then exits the process directly rather than waiting for the runtime to
+/// drain its blocking pool (see the comment at the end of main). The
+/// process is gone within the drain window whatever a chunker or an SSE
+/// client is doing, and the next worker resumes the same jobs.
 async fn shutdown_signal(job_worker: services::JobWorkerHandle) {
     let ctrl_c = async {
         if let Err(e) = tokio::signal::ctrl_c().await {
