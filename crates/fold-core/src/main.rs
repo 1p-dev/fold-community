@@ -259,7 +259,21 @@ async fn main() -> Result<()> {
         .await?;
     tracing::info!("Fold server stopped");
 
-    Ok(())
+    // Exit here instead of returning. Returning drops the tokio runtime,
+    // and that drop blocks until every in-flight spawn_blocking task has
+    // returned; chunking a large file runs there for tens of seconds,
+    // longer than the ten-second grace Docker and Kubernetes allow before
+    // SIGKILL. Measured on 0.5.62: the yield committed and the line above
+    // logged 4 ms after SIGTERM, then the process sat on a 23 s chunk until
+    // dockerd force-killed it at 10 s (exit 137).
+    //
+    // Exiting without running destructors is safe at this point because
+    // nothing is left to save: the job yield is a committed SQLite write;
+    // the in-flight chunk belongs to an attempt whose lock is gone, so its
+    // result would be discarded anyway; the listener has already drained
+    // its in-flight requests; and tracing writes synchronously to stdout,
+    // which process::exit flushes. No component buffers writes in memory.
+    std::process::exit(0);
 }
 
 /// Resolve on SIGTERM or Ctrl-C, after returning this worker's running
@@ -270,8 +284,11 @@ async fn main() -> Result<()> {
 /// large file was chunking, was killed mid-pass, and the orphaned attempt
 /// came back as a retry that re-spent the summariser and had lost its
 /// failure markers. The yield is a single UPDATE, the listener then stops
-/// accepting and in-flight requests finish, so the process exits well
-/// inside the grace period and the next worker resumes the same jobs.
+/// accepting and in-flight requests finish, and main then exits the process
+/// directly rather than waiting for the runtime to drain its blocking pool
+/// (see the comment at the end of main). The process is gone a few
+/// milliseconds after the signal, whatever a chunker is doing, and the next
+/// worker resumes the same jobs.
 async fn shutdown_signal(job_worker: services::JobWorkerHandle) {
     let ctrl_c = async {
         if let Err(e) = tokio::signal::ctrl_c().await {
