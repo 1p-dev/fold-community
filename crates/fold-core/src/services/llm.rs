@@ -54,6 +54,19 @@ fn floor_char_boundary(s: &str, index: usize) -> usize {
 /// Delay between retries (doubles each time)
 const RETRY_DELAY_MS: u64 = 500;
 
+/// Attempts for a connection-level transport failure (issue #50): the
+/// request never reached a model, so a retry costs latency only. Three
+/// attempts with the RETRY_DELAY_MS backoff wait at most 1.5 s per call.
+/// The budget is deliberately separate from MAX_RETRIES, which covers
+/// provider-side 429/5xx answers and their Retry-After schedule (#38).
+const TRANSPORT_ATTEMPTS: u32 = 3;
+
+/// Message prefixes written at the two transport sites in call_provider.
+/// The transport classifier matches these and nothing else, so no provider
+/// text is ever interpreted.
+const SEND_FAILED_PREFIX: &str = "Request failed: ";
+const READ_FAILED_PREFIX: &str = "Failed to read response: ";
+
 /// A 429 Retry-After at or below this many seconds is waited out inline in
 /// the retry loop. Anything longer defers the provider until the advertised
 /// time and fails over immediately: a day-scale Retry-After is a real signal
@@ -777,6 +790,12 @@ impl LlmService {
 
     /// Try a specific provider with retries.
     ///
+    /// A connection-level transport failure (issue #50) is retried within
+    /// TRANSPORT_ATTEMPTS with the plain backoff, judged before the
+    /// provider-answer classes so it never touches the 429 deferral path.
+    /// The attempt counter is shared across classes, so a mixed run of
+    /// failures never exceeds the larger budget.
+    ///
     /// A 429 whose Retry-After exceeds the inline threshold defers the
     /// provider (capped at 24h) and returns immediately so fallback moves
     /// on; the internal backoff schedule never overrides that signal.
@@ -799,15 +818,42 @@ impl LlmService {
         }
 
         let mut delay = Duration::from_millis(RETRY_DELAY_MS);
+        let mut attempt: u32 = 0;
 
-        for attempt in 0..MAX_RETRIES {
+        loop {
             match self.call_provider(provider, prompt, max_tokens).await {
                 Ok(response) => {
                     self.clear_deferral(provider).await;
                     return Ok(response);
                 }
                 Err(e) => {
-                    if !Self::is_retryable(&e) || attempt >= MAX_RETRIES - 1 {
+                    attempt += 1;
+                    // Issue #50: a connection-level failure (the request never
+                    // reached a model) gets its own small budget. Without it a
+                    // single reset or a momentarily busy gateway failed the
+                    // file on the spot and left a recall gap until the next
+                    // pass. Judged first, so it never reaches the 429 path.
+                    if Self::is_transport_error(&e) {
+                        if attempt >= TRANSPORT_ATTEMPTS {
+                            warn!(
+                                provider = %provider.name,
+                                attempts = attempt,
+                                error = %e,
+                                "Provider unreachable after transport retries"
+                            );
+                            return Err(e);
+                        }
+                        debug!(
+                            provider = %provider.name,
+                            attempt,
+                            delay_ms = delay.as_millis(),
+                            "Retrying after transport error"
+                        );
+                        sleep(delay).await;
+                        delay *= 2;
+                        continue;
+                    }
+                    if !Self::is_retryable(&e) || attempt >= MAX_RETRIES {
                         return Err(e);
                     }
                     // A 429 with Retry-After has just recorded a deferral:
@@ -836,11 +882,16 @@ impl LlmService {
                 }
             }
         }
+    }
 
-        Err(Error::Llm(format!(
-            "Provider {} failed after {} retries",
-            provider.name, MAX_RETRIES
-        )))
+    /// A failure at the transport level (issue #50): the request could not
+    /// be sent, or the response body could not be read. Only the two
+    /// messages call_provider writes at those sites match; an HTTP status
+    /// from the provider, a rate limit and a deferral are all something
+    /// else and keep their own handling.
+    fn is_transport_error(error: &Error) -> bool {
+        matches!(error, Error::Llm(msg)
+            if msg.starts_with(SEND_FAILED_PREFIX) || msg.starts_with(READ_FAILED_PREFIX))
     }
 
     /// Check if an error is retryable
@@ -953,7 +1004,7 @@ impl LlmService {
             .json(&body)
             .send()
             .await
-            .map_err(|e| Error::Llm(format!("Request failed: {}", e)))?;
+            .map_err(|e| Error::Llm(format!("{SEND_FAILED_PREFIX}{e}")))?;
 
         let status = response.status();
         let retry_after = parse_retry_after(response.headers());
@@ -972,7 +1023,7 @@ impl LlmService {
         let bytes = response
             .bytes()
             .await
-            .map_err(|e| Error::Llm(format!("Failed to read response: {}", e)))?;
+            .map_err(|e| Error::Llm(format!("{READ_FAILED_PREFIX}{e}")))?;
         if bytes.len() as u64 > MAX_RESPONSE_BYTES {
             return Err(Error::Llm(format!(
                 "Response body too large ({} bytes, limit {})",
@@ -2295,6 +2346,159 @@ mod tests {
                 _token_usage_retention_shutdown: None,
             }),
         }
+    }
+
+    /// Minimal HTTP/1.1 responder for a raw socket: read one request, answer
+    /// with an OpenAI-shaped completion and close.
+    async fn serve_one_completion(socket: &mut tokio::net::TcpStream, content: &str) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = socket.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                let want = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + want {
+                    break;
+                }
+            }
+        }
+        let body = json!({"choices": [{"message": {"content": content}}]}).to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+        socket.shutdown().await.ok();
+    }
+
+    /// Issue #50: only the two messages written at the transport sites
+    /// count as transport failures; provider answers, rate limits and
+    /// deferrals keep their own classes.
+    #[test]
+    fn transport_errors_are_the_send_and_read_failures_only() {
+        assert!(LlmService::is_transport_error(&Error::Llm(format!(
+            "{SEND_FAILED_PREFIX}error sending request for url (http://localhost:18789/v1/chat/completions)"
+        ))));
+        assert!(LlmService::is_transport_error(&Error::Llm(format!(
+            "{READ_FAILED_PREFIX}connection reset by peer"
+        ))));
+        for other in [
+            Error::Llm("Provider returned 500 Internal Server Error: busy".to_string()),
+            Error::Llm("Provider returned 400 Bad Request: nope".to_string()),
+            Error::Llm("Provider test deferred by upstream Retry-After for 86000s more".to_string()),
+            Error::RateLimitExceeded,
+        ] {
+            assert!(!LlmService::is_transport_error(&other), "{other}");
+        }
+    }
+
+    /// Issue #50: a gateway that drops the first two connections still
+    /// serves the request; the third attempt succeeds within the transport
+    /// budget after the two backoff waits.
+    #[tokio::test]
+    async fn transport_failures_are_retried_within_the_budget() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let server_accepted = accepted.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let n = server_accepted.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    // Drop the connection before answering: the client sees
+                    // a send failure, not an HTTP status.
+                    drop(socket);
+                    continue;
+                }
+                serve_one_completion(&mut socket, "done").await;
+            }
+        });
+
+        let service = service_for(address);
+        let started = Instant::now();
+        assert_eq!(service.complete("prompt", 10).await.unwrap(), "done");
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+        assert!(
+            started.elapsed() >= Duration::from_millis(1400),
+            "two backoff waits of 500 ms and 1 s expected"
+        );
+        assert!(service.is_available().await);
+        server.abort();
+    }
+
+    /// Issue #50: a provider nobody is listening on fails after exactly the
+    /// transport budget with its backoff, not after the six attempts kept
+    /// for provider-side answers.
+    #[tokio::test]
+    async fn unreachable_provider_fails_after_the_transport_budget() {
+        // Bind, then drop: the port is free again and connections are refused.
+        let address = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap()
+        };
+        let service = service_for(address);
+        let started = Instant::now();
+        let error = service.complete("prompt", 10).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(&error, Error::Llm(msg) if msg.starts_with(SEND_FAILED_PREFIX)),
+            "{error}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(1400),
+            "backoff of 500 ms + 1 s expected, got {elapsed:?}"
+        );
+        // Generous for slow runners; six attempts would take at least 15.5 s.
+        assert!(elapsed < Duration::from_secs(12), "three attempts, not six: {elapsed:?}");
+    }
+
+    /// Issue #50: a provider-side answer is not a transport failure. A 400
+    /// is not retried at all, as before.
+    #[tokio::test]
+    async fn provider_answers_are_not_transport_retried() {
+        use std::sync::atomic::AtomicUsize;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let handler_hits = hits.clone();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                let hits = handler_hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        Json(json!({"error": {"message": "bad prompt"}})),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let service = service_for(address);
+        let error = service.complete("prompt", 10).await.unwrap_err();
+        assert!(
+            matches!(&error, Error::Llm(msg) if msg.starts_with("Provider returned 400")),
+            "{error}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
     }
 
     #[test]
