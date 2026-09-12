@@ -37,6 +37,17 @@ $cargoContent = $cargoContent -replace '(?m)^(version\s*=\s*")[^"]+(")', "`${1}$
 Set-Content $cargoPath $cargoContent -NoNewline
 Write-Host "  workspace.package.version = `"$Version`""
 
+# Refresh Cargo.lock so the bump commit carries it. Without this every
+# release left the lock drifted and someone synced it by hand later
+# (happened at 0.5.55 and 0.5.57). --workspace touches only member
+# versions, never external dependencies.
+Write-Host "Refreshing Cargo.lock..." -ForegroundColor Green
+Push-Location $ROOT
+cargo update --workspace --quiet
+$lockExit = $LASTEXITCODE
+Pop-Location
+if ($lockExit -ne 0) { Write-Error "cargo update --workspace failed"; exit 1 }
+
 # Build
 if ($Build -or $All) {
     Write-Host "`nBuilding Docker image (with cargo-chef caching)..." -ForegroundColor Yellow
@@ -59,7 +70,7 @@ if ($Push -or $All) {
 # Tag
 if ($Tag -or $All) {
     Write-Host "`nGit commit and tag..." -ForegroundColor Yellow
-    git -C $ROOT add Cargo.toml
+    git -C $ROOT add Cargo.toml Cargo.lock
     git -C $ROOT commit -m "chore: bump version to $Version"
     git -C $ROOT tag -a "v$Version" -m "Release v$Version"
     Write-Host "Created tag v$Version" -ForegroundColor Green
