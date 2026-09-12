@@ -25,7 +25,13 @@ jobs:
       # Match the release image's pinned toolchain (Dockerfile: rust-1.88)
       - uses: dtolnay/rust-toolchain@1.88
 
+      # cache-on-failure: the default only saves the dependency cache on a
+      # green job, and every early run of this workflow was red — so the
+      # cache never primed and each run recompiled the workspace cold
+      # (~12 min). A red run's compiled deps are just as reusable.
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       # --no-fail-fast: without it a failing target hides every target
       # after it alphabetically — db_integration never ran in CI until
