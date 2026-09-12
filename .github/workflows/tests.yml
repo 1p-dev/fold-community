@@ -1,0 +1,24 @@
+name: Tests
+
+# Dispatch-only: one test job on demand against any ref, without
+# triggering the tag-driven Docker release build. Start it with:
+#   gh workflow run Tests --ref <branch>
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Match the release image's pinned toolchain (Dockerfile: rust-1.88)
+      - uses: dtolnay/rust-toolchain@1.88
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run test suites
+        run: cargo test --workspace
