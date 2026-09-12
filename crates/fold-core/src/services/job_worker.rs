@@ -623,6 +623,7 @@ impl JobWorker {
                 | JobType::IndexHistory
                 | JobType::SyncCommits
                 | JobType::GenerateSummary
+                | JobType::HealEmbeddings
         )
     }
 
@@ -713,6 +714,7 @@ impl JobWorker {
             Some(JobType::SyncCommits) => self.process_sync_commits(job_id).await,
             Some(JobType::ProcessWebhook) => self.process_webhook(job_id).await,
             Some(JobType::GenerateSummary) => self.process_generate_summary(job_id).await,
+            Some(JobType::HealEmbeddings) => self.process_heal_embeddings(job_id).await,
             Some(JobType::Custom) => self.process_custom(job_id).await,
             None => {
                 warn!(job_id, job_type, "Unknown job type");
@@ -774,6 +776,142 @@ impl JobWorker {
         }
 
         result
+    }
+
+    /// Process heal_embeddings: rebuild one project's missing vectors in
+    /// place from stored content, without the summariser (issue #42). The
+    /// scan that queued this job recorded what it expected to find in the
+    /// payload; the outcome is written to the job's result, progress and
+    /// log so an operator can see what ran and what it cost.
+    async fn process_heal_embeddings(&self, job_id: &str) -> Result<()> {
+        let job = db::get_job(&self.inner.db, job_id).await?;
+        if job.status == "cancelled" {
+            info!(job_id, "Job was cancelled before execution, skipping");
+            return Ok(());
+        }
+        let project_id = job
+            .project_id
+            .clone()
+            .ok_or_else(|| Error::Internal("Job missing project_id".to_string()))?;
+        let project = db::get_project(&self.inner.db, &project_id).await?;
+        self.check_run_control(job_id).await?;
+
+        let expected = job
+            .payload
+            .as_deref()
+            .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
+            .unwrap_or_default();
+        let count = |key: &str| expected.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+        self.log_job(
+            job_id,
+            LogLevel::Info,
+            &format!(
+                "Heal: rebuilding vectors in place for {} ({} rows without a vector across {} files at scan time). Embeddings only, no LLM calls.",
+                project.name,
+                count("missing_rows"),
+                count("files_affected")
+            ),
+        )
+        .await?;
+
+        let progress = {
+            let db = self.inner.db.clone();
+            let events = self.inner.events.clone();
+            let jid = job_id.to_string();
+            let pid = project.id.clone();
+            let pname = project.name.clone();
+            move |processed: u64, failed: u64| {
+                let db = db.clone();
+                let events = events.clone();
+                let jid = jid.clone();
+                let pid = pid.clone();
+                let pname = pname.clone();
+                tokio::spawn(async move {
+                    let _ =
+                        db::update_job_progress(&db, &jid, processed as i32, failed as i32).await;
+                    events.job_progress(
+                        &jid,
+                        "heal_embeddings",
+                        Some(&pid),
+                        Some(&pname),
+                        processed as i32,
+                        failed as i32,
+                        None,
+                    );
+                });
+            }
+        };
+
+        // EmbeddingUnavailable propagates so process_job pauses the job.
+        let report = self
+            .inner
+            .memory
+            .heal_project_embeddings(&project.id, job_id, progress)
+            .await?;
+
+        db::update_job_progress_with_total(
+            &self.inner.db,
+            job_id,
+            (report.reembedded + report.deferred) as i32,
+            report.failed as i32,
+            report.rows_missing as i32,
+        )
+        .await?;
+        let result = serde_json::to_value(&report).unwrap_or_else(|_| serde_json::json!({}));
+        if let Err(e) = db::set_job_result(&self.inner.db, job_id, &result).await {
+            warn!(job_id, error = %e, "Failed to store heal result on job");
+        }
+
+        self.log_job(
+            job_id,
+            LogLevel::Info,
+            &format!(
+                "Heal complete: {} of {} vectors rebuilt in place; {} rows in {} files deferred to the next index pass (file changed or unreadable); {} failed",
+                report.reembedded,
+                report.rows_missing,
+                report.deferred,
+                report.files_deferred,
+                report.failed
+            ),
+        )
+        .await?;
+
+        // Changed files need a real index pass. A non-forced reindex touches
+        // only what change detection flags, so its cost is the changed
+        // files, not the project.
+        if report.files_deferred > 0 {
+            let reindex = db::CreateJob::new(crate::models::new_id(), JobType::ReindexRepo)
+                .with_project(project.id.clone());
+            match db::create_project_job_deduplicated(&self.inner.db, reindex).await {
+                Ok(_) => {
+                    self.log_job(
+                        job_id,
+                        LogLevel::Info,
+                        &format!(
+                            "Queued a change-detected reindex for {} deferred files",
+                            report.files_deferred
+                        ),
+                    )
+                    .await?
+                }
+                Err(e) => {
+                    self.log_job(
+                        job_id,
+                        LogLevel::Warn,
+                        &format!("Failed to queue reindex for deferred files: {}", e),
+                    )
+                    .await?
+                }
+            }
+        }
+
+        if report.failed > 0 && report.reembedded == 0 && report.deferred == 0 {
+            return Err(Error::Internal(format!(
+                "Heal: all {} rows failed to re-embed",
+                report.failed
+            )));
+        }
+        Ok(())
     }
 
     /// Process webhook job (legacy — webhooks now create IndexRepo jobs directly).

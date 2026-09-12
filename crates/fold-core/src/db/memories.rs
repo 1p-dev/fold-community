@@ -854,6 +854,34 @@ pub async fn count_skipped_files_by_reason(
     Ok(rows)
 }
 
+/// Distinct file paths whose file-source rows carry an `index_version`
+/// stamp older than `current` but not 0 (0 is an explicit rebuild request).
+/// Change detection skips such files on purpose because rebuilds are
+/// opt-in (issue #42); this count shows operators how many files a force
+/// reindex would bring up to the current format.
+pub async fn count_stale_format_files(
+    pool: &DbPool,
+    project_id: &str,
+    current: u32,
+) -> Result<i64> {
+    let count: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(DISTINCT file_path) FROM memories
+        WHERE project_id = ?
+          AND source = 'file'
+          AND file_path IS NOT NULL
+          AND json_extract(metadata, '$.index_version') IS NOT NULL
+          AND json_extract(metadata, '$.index_version') > 0
+          AND json_extract(metadata, '$.index_version') < ?
+        "#,
+    )
+    .bind(project_id)
+    .bind(current as i64)
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}
+
 /// Count memories for multiple projects in a single query.
 /// Returns a map of project_id -> count.
 pub async fn count_memories_batch(

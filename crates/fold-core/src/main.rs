@@ -133,44 +133,86 @@ async fn main() -> Result<()> {
         });
     }
 
-    // One-time healing sweep (issue #39): reconcile memories whose SQLite
-    // row exists but whose vector never reached Qdrant (embedding provider
-    // outage during indexing, before writes were made atomic). File rows are
-    // cleared and their projects queued for reindex; agent/git rows are
-    // re-embedded in place. Same flag semantics as the sweep above: failure
-    // (Qdrant or provider unreachable) leaves the flag unset for a retry on
-    // the next startup.
-    {
+    // Startup scan for memories whose vector never reached Qdrant (issue
+    // #39 damage). The scan is read-only; the repair runs as a visible
+    // `heal_embeddings` job per affected project that rebuilds vectors in
+    // place from stored content, without the summariser (issue #42). The
+    // run-once flag is set only after every job is queued. Set
+    // FOLD_HEAL_ON_STARTUP=false to skip the scan and trigger heals by hand
+    // with POST /projects/:id/heal.
+    let heal_on_startup = std::env::var("FOLD_HEAL_ON_STARTUP")
+        .map(|v| v.trim().to_lowercase() != "false")
+        .unwrap_or(true);
+    if heal_on_startup {
         let memory = state.memory.clone();
         let db = state.db.clone();
         tokio::spawn(async move {
             const FLAG: &str = "heal_missing_embeddings_v1";
             match db::maintenance_flag_done(&db, FLAG).await {
                 Ok(true) => {}
-                Ok(false) => match memory.heal_missing_embeddings().await {
-                    Ok(report) => {
-                        if let Err(e) = db::set_maintenance_flag(&db, FLAG).await {
+                Ok(false) => match memory.scan_missing_embeddings().await {
+                    Ok(scans) => {
+                        let mut queued = 0usize;
+                        let mut failed = 0usize;
+                        for scan in &scans {
+                            tracing::info!(
+                                project = %scan.slug,
+                                missing_rows = scan.missing_rows,
+                                files_affected = scan.files_affected,
+                                total_rows = scan.total_rows,
+                                "Embedding heal: rows without a vector; queuing in-place heal job"
+                            );
+                            let job =
+                                db::CreateJob::new(models::new_id(), db::JobType::HealEmbeddings)
+                                    .with_project(scan.project_id.clone())
+                                    .with_total_items(scan.missing_rows as i32)
+                                    .with_payload(serde_json::json!({
+                                        "missing_rows": scan.missing_rows,
+                                        "files_affected": scan.files_affected,
+                                        "total_rows": scan.total_rows,
+                                        "mode": "in_place",
+                                        "requested_via": "startup_scan",
+                                    }));
+                            match db::create_project_job_deduplicated(&db, job).await {
+                                Ok(_) => queued += 1,
+                                Err(e) => {
+                                    failed += 1;
+                                    tracing::warn!(
+                                        project = %scan.slug,
+                                        error = %e,
+                                        "Embedding heal: failed to queue heal job"
+                                    );
+                                }
+                            }
+                        }
+                        if failed > 0 {
+                            tracing::warn!(
+                                queued,
+                                failed,
+                                "Embedding heal: some heal jobs could not be queued; will retry on next startup"
+                            );
+                        } else if let Err(e) = db::set_maintenance_flag(&db, FLAG).await {
                             tracing::warn!(error = %e, "Failed to record embedding heal flag");
-                        } else if report.projects_affected == 0 {
-                            tracing::info!("Embedding heal: no unsearchable memories found");
+                        } else if scans.is_empty() {
+                            tracing::info!("Embedding heal: no memories without vectors found");
                         } else {
                             tracing::info!(
-                                projects = report.projects_affected,
-                                files_cleared = report.files_cleared,
-                                reembedded = report.memories_reembedded,
-                                reindex_jobs = report.reindex_jobs_queued,
-                                "Embedding heal complete"
+                                projects = scans.len(),
+                                rows = scans.iter().map(|s| s.missing_rows).sum::<u64>(),
+                                "Embedding heal: queued in-place heal jobs (embeddings only, no LLM)"
                             );
                         }
                     }
                     Err(e) => tracing::warn!(
                         error = %e,
-                        "Embedding heal incomplete; will retry on next startup"
+                        "Embedding heal scan failed; will retry on next startup"
                     ),
                 },
                 Err(e) => tracing::warn!(error = %e, "Failed to check maintenance flag"),
             }
         });
+    } else {
+        tracing::info!("Startup embedding heal disabled (FOLD_HEAL_ON_STARTUP=false)");
     }
 
     // Build router

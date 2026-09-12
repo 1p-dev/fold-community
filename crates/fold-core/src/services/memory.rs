@@ -43,17 +43,123 @@ use fold_qdrant::{QdrantService, SearchFilter};
 const COMMIT_HALF_LIFE_DAYS: f64 = 180.0;
 const COMMIT_STRENGTH_WEIGHT: f64 = 0.08;
 
-/// Outcome of the one-time missing-embedding reconciliation (issue #39).
-#[derive(Debug, Default)]
-pub struct HealMissingEmbeddingsReport {
-    /// Projects that held at least one row with no vector.
-    pub projects_affected: usize,
-    /// File paths whose rows were cleared for reindexing.
-    pub files_cleared: usize,
-    /// Agent/git memories re-embedded in place.
-    pub memories_reembedded: usize,
-    /// Reindex jobs queued for affected projects.
-    pub reindex_jobs_queued: usize,
+/// Per-project result of the read-only missing-vector scan (issue #42):
+/// what a heal job would touch, reported before anything is spent.
+#[derive(Debug, Clone, Serialize)]
+pub struct MissingEmbeddingsScan {
+    pub project_id: String,
+    pub slug: String,
+    /// Memory rows (skip markers excluded) with no vector in Qdrant.
+    pub missing_rows: u64,
+    /// Distinct file paths among the missing file-source rows.
+    pub files_affected: u64,
+    /// All non-marker rows in the project, for scale.
+    pub total_rows: u64,
+}
+
+/// Outcome of healing one project's missing vectors in place.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct HealProjectReport {
+    pub rows_missing: u64,
+    /// Vectors rebuilt from stored content (plus the re-read source span
+    /// for chunks) with no LLM call.
+    pub reembedded: u64,
+    /// Rows left to the regular index pass because their file changed
+    /// since it was indexed or cannot be read: an in-place vector would
+    /// describe stale content.
+    pub deferred: u64,
+    /// Distinct files behind `deferred`.
+    pub files_deferred: u64,
+    /// Rows whose in-place rebuild failed for a non-provider reason.
+    pub failed: u64,
+}
+
+/// Snapshot of a source file for in-place heals: its current content hash
+/// (the same digest the indexer stamps as `content_hash`) and its lines.
+struct SourceFile {
+    hash: String,
+    lines: Vec<String>,
+}
+
+impl SourceFile {
+    async fn load(root: &Path, rel_path: &str) -> Option<Self> {
+        let bytes = tokio::fs::read(root.join(rel_path)).await.ok()?;
+        let text = String::from_utf8(bytes).ok()?;
+        let hash = {
+            let mut hasher = Sha256::new();
+            hasher.update(text.as_bytes());
+            hex::encode(hasher.finalize())
+        };
+        Some(Self {
+            hash,
+            lines: text.lines().map(String::from).collect(),
+        })
+    }
+
+    /// Lines `start..=end` (1-based, as chunk rows store them).
+    fn span(&self, start: Option<i32>, end: Option<i32>) -> Option<String> {
+        span_of_lines(&self.lines, start, end)
+    }
+}
+
+/// Lines `start..=end` (1-based inclusive) joined with newlines, or None
+/// when the range is absent or falls outside the file.
+fn span_of_lines(lines: &[String], start: Option<i32>, end: Option<i32>) -> Option<String> {
+    let start = usize::try_from(start?).ok()?.checked_sub(1)?;
+    let end = usize::try_from(end?).ok()?;
+    if start >= end || end > lines.len() {
+        return None;
+    }
+    Some(lines[start..end].join("\n"))
+}
+
+/// Rebuild the text a file-source row was embedded from, exactly as the
+/// indexer built it (issue #42): a chunk embeds its source span followed by
+/// its summary (or just the span when the summary was empty and the raw
+/// text became the content); a file summary or raw-content row embeds its
+/// stored content. Returns None for a chunk whose file changed since it
+/// was indexed (hash mismatch) or whose span cannot be read; such rows are
+/// deferred to the regular index pass.
+fn rebuild_file_embed_source(memory: &Memory, file: Option<&SourceFile>) -> Option<String> {
+    let content = memory.content.as_deref().filter(|c| !c.trim().is_empty())?;
+    let metadata = memory.metadata_map();
+    let is_chunk = metadata.get("chunk_index").is_some();
+    if !is_chunk {
+        return Some(content.to_string());
+    }
+    let file = file?;
+    let stored_hash = metadata.get("content_hash").and_then(|v| v.as_str());
+    if stored_hash != Some(file.hash.as_str()) {
+        return None;
+    }
+    let span = file.span(memory.line_start, memory.line_end)?;
+    if span.trim() == content.trim() {
+        Some(span)
+    } else {
+        Some(format!("{}\n\n{}", span, content))
+    }
+}
+
+/// Qdrant payload for a memory's vector, matching what `add` writes.
+fn vector_payload(memory: &Memory) -> HashMap<String, Value> {
+    let mut payload: HashMap<String, Value> = HashMap::new();
+    payload.insert("memory_id".to_string(), json!(memory.id));
+    payload.insert("project_id".to_string(), json!(memory.project_id));
+    payload.insert("type".to_string(), json!(memory.memory_type));
+    if let Some(ref t) = memory.title {
+        payload.insert("title".to_string(), json!(t));
+    }
+    if let Some(ref a) = memory.author {
+        payload.insert("author".to_string(), json!(a));
+    }
+    if let Some(ref fp) = memory.file_path {
+        payload.insert("file_path".to_string(), json!(fp));
+    }
+    payload.insert(
+        "created_at".to_string(),
+        json!(memory.created_at.to_rfc3339()),
+    );
+    payload
 }
 
 /// Derive a deterministic memory ID from both the owning project and slug.
@@ -1606,226 +1712,203 @@ Return JSON:
         Ok(purged)
     }
 
-    /// One-time reconciliation for indexes damaged before atomic writes
-    /// (issue #39): memories whose SQLite row exists but whose vector never
-    /// reached Qdrant, because an embedding provider outage struck between
-    /// the row insert and the embed. Such rows look indexed, never match
-    /// semantic search, and satisfy change detection so nothing retries them.
-    ///
-    /// Healing per row kind:
-    /// - file-source rows: delete every row for the affected file path so
-    ///   the next index pass rebuilds the file, and queue one reindex job
-    ///   per affected project (deduplicated against active jobs).
-    /// - agent/git rows: re-embed in place from stored content — their
-    ///   content is the embedding source, so nothing is lost.
-    ///
-    /// Skip markers are excluded: they have no vectors by design. Returns
-    /// `Err` when any project could not be reconciled (Qdrant or the
-    /// embedding provider unreachable) so the caller's run-once flag stays
-    /// unset and the pass retries on a later startup.
-    pub async fn heal_missing_embeddings(&self) -> Result<HealMissingEmbeddingsReport> {
+    /// Rows a heal considers: every memory except indexer skip markers,
+    /// which have no vector by design.
+    async fn list_non_marker_rows(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<(String, Option<String>, Option<String>)>> {
+        let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            r#"
+            SELECT id, file_path, source FROM memories
+            WHERE project_id = ?
+              AND (content IS NULL OR content != ?)
+              AND COALESCE(json_extract(metadata, '$.tiny_file'), 0) != 1
+              AND COALESCE(json_extract(metadata, '$.binary_file'), 0) != 1
+              AND COALESCE(json_extract(metadata, '$.no_chunks'), 0) != 1
+            "#,
+        )
+        .bind(project_id)
+        .bind(SKIP_MARKER_CONTENT)
+        .fetch_all(&self.db)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Every vector id in the project's collection; `None` when the
+    /// collection does not exist (nothing was ever embedded).
+    async fn list_vector_ids(&self, slug: &str) -> Result<Option<HashSet<String>>> {
+        if !self.qdrant.collection_info(slug).await?.exists {
+            return Ok(None);
+        }
+        let mut ids: HashSet<String> = HashSet::new();
+        let mut offset: Option<String> = None;
+        loop {
+            let (page, next) = self.qdrant.scroll(slug, 1000, offset, None).await?;
+            ids.extend(page.into_iter().map(|p| p.id));
+            match next {
+                Some(n) => offset = Some(n),
+                None => break,
+            }
+        }
+        Ok(Some(ids))
+    }
+
+    /// Read-only scan for memories whose vector never reached Qdrant
+    /// (issue #39 damage: rows that look indexed, never match search, and
+    /// satisfy change detection). Reports per-project counts so an
+    /// operator can see what a heal would touch before anything is spent
+    /// (issue #42). Errors when Qdrant is unreachable so a run-once caller
+    /// can retry on a later startup.
+    pub async fn scan_missing_embeddings(&self) -> Result<Vec<MissingEmbeddingsScan>> {
         let projects: Vec<(String, String)> = sqlx::query_as("SELECT id, slug FROM projects")
             .fetch_all(&self.db)
             .await?;
 
-        let mut report = HealMissingEmbeddingsReport::default();
-        let mut failures = 0u64;
-
+        let mut scans = Vec::new();
         for (project_id, slug) in projects {
-            let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
-                r#"
-                SELECT id, file_path, source FROM memories
-                WHERE project_id = ?
-                  AND (content IS NULL OR content != ?)
-                  AND COALESCE(json_extract(metadata, '$.tiny_file'), 0) != 1
-                  AND COALESCE(json_extract(metadata, '$.binary_file'), 0) != 1
-                  AND COALESCE(json_extract(metadata, '$.no_chunks'), 0) != 1
-                "#,
-            )
-            .bind(&project_id)
-            .bind(SKIP_MARKER_CONTENT)
-            .fetch_all(&self.db)
-            .await?;
-
+            let rows = self.list_non_marker_rows(&project_id).await?;
             if rows.is_empty() {
                 continue;
             }
-
-            // Enumerate every vector id in the project's collection. A
-            // missing collection means nothing was ever embedded — every
-            // row above is unsearchable and gets healed.
-            let mut vector_ids: HashSet<String> = HashSet::new();
-            match self.qdrant.collection_info(&slug).await {
-                Ok(info) if !info.exists => {}
-                Ok(_) => {
-                    let mut offset: Option<String> = None;
-                    loop {
-                        let (page, next) = match self.qdrant.scroll(&slug, 1000, offset, None).await
-                        {
-                            Ok(r) => r,
-                            Err(e) => {
-                                failures += 1;
-                                warn!(project = %slug, error = %e, "Embedding heal: vector scroll failed");
-                                break;
-                            }
-                        };
-                        vector_ids.extend(page.into_iter().map(|p| p.id));
-                        match next {
-                            Some(n) => offset = Some(n),
-                            None => break,
-                        }
-                    }
-                }
-                Err(e) => {
-                    failures += 1;
-                    warn!(project = %slug, error = %e, "Embedding heal: Qdrant unreachable");
-                    continue;
-                }
-            }
-
+            let vector_ids = self.list_vector_ids(&slug).await?;
             let missing: Vec<&(String, Option<String>, Option<String>)> = rows
                 .iter()
-                .filter(|(id, _, _)| !vector_ids.contains(id))
+                .filter(|(id, _, _)| !vector_ids.as_ref().is_some_and(|v| v.contains(id)))
                 .collect();
             if missing.is_empty() {
                 continue;
             }
+            let files: HashSet<&str> = missing
+                .iter()
+                .filter(|(_, _, source)| source.as_deref() == Some("file"))
+                .filter_map(|(_, file_path, _)| file_path.as_deref())
+                .collect();
+            scans.push(MissingEmbeddingsScan {
+                project_id,
+                slug,
+                missing_rows: missing.len() as u64,
+                files_affected: files.len() as u64,
+                total_rows: rows.len() as u64,
+            });
+        }
+        Ok(scans)
+    }
 
-            report.projects_affected += 1;
-            info!(
-                project = %slug,
-                missing = missing.len(),
-                total_rows = rows.len(),
-                "Embedding heal: found memories with no vector"
-            );
+    /// Heal one project's missing vectors in place, attributing embedding
+    /// usage to `job_id`. No LLM call is made: a row's stored content is
+    /// its summary (or its raw text), and for chunks the original source
+    /// span is re-read from the file, so the embedding text is rebuilt as
+    /// the indexer built it. A chunk whose file changed since indexing, or
+    /// whose file is missing or unreadable, is deferred to the regular index
+    /// pass rather than embedded against stale content. `progress` receives
+    /// (rows handled, rows failed). An `EmbeddingUnavailable` error is
+    /// returned unchanged so the job worker can pause the job.
+    pub async fn heal_project_embeddings<F>(
+        &self,
+        project_id: &str,
+        job_id: &str,
+        mut progress: F,
+    ) -> Result<HealProjectReport>
+    where
+        F: FnMut(u64, u64) + Send,
+    {
+        let project = db::get_project(&self.db, project_id).await?;
+        let project_root = std::path::PathBuf::from(&project.root_path);
+        let slug = project.slug.clone();
 
-            let project = match crate::db::get_project(&self.db, &project_id).await {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!(project = %slug, error = %e, "Embedding heal: project lookup failed");
-                    failures += 1;
-                    continue;
-                }
+        let rows = self.list_non_marker_rows(project_id).await?;
+        let vector_ids = self.list_vector_ids(&slug).await?;
+        let mut missing: Vec<(String, Option<String>, Option<String>)> = rows
+            .into_iter()
+            .filter(|(id, _, _)| !vector_ids.as_ref().is_some_and(|v| v.contains(id)))
+            .collect();
+        // Group rows by file so each source file is read and hashed once.
+        missing.sort_by(|a, b| a.1.cmp(&b.1));
+
+        let mut report = HealProjectReport {
+            rows_missing: missing.len() as u64,
+            ..Default::default()
+        };
+        if missing.is_empty() {
+            return Ok(report);
+        }
+
+        self.qdrant
+            .create_collection(&slug, self.embeddings.dimension().await)
+            .await?;
+
+        let mut current_file: Option<(String, Option<SourceFile>)> = None;
+        let mut files_deferred: HashSet<String> = HashSet::new();
+
+        for (i, (id, file_path, source)) in missing.iter().enumerate() {
+            let mut memory = match self.get_without_tracking(project_id, id).await? {
+                Some(m) => m,
+                None => continue,
             };
-            let project_root = std::path::PathBuf::from(&project.root_path);
+            self.resolve_memory_content(&mut memory, &project, &project_root)
+                .await;
 
-            // File-source rows heal by clearing the whole file, because a
-            // chunk's original embedding text (raw content + summary) is not
-            // stored — only a fresh index pass can rebuild it faithfully.
-            let mut file_paths: HashSet<String> = HashSet::new();
-            for (id, file_path, source) in missing.iter() {
-                let is_file_row =
-                    source.as_deref() == Some("file") && file_path.as_deref().is_some();
-                if is_file_row {
-                    file_paths.insert(file_path.clone().expect("checked above"));
-                    continue;
+            let is_file_row = source.as_deref() == Some("file") && file_path.is_some();
+            let embed_source = if is_file_row {
+                let path = file_path.clone().expect("checked above");
+                if current_file.as_ref().map_or(true, |(p, _)| p != &path) {
+                    let snapshot = SourceFile::load(&project_root, &path).await;
+                    current_file = Some((path.clone(), snapshot));
                 }
-
-                // Agent and git rows: content is the embedding source, so
-                // re-embed in place.
-                let mut memory = match self.get_without_tracking(&project_id, id).await? {
-                    Some(m) => m,
-                    None => continue,
-                };
-                self.resolve_memory_content(&mut memory, &project, &project_root)
-                    .await;
-                let content = match memory.content.clone().filter(|c| !c.is_empty()) {
+                let snapshot = current_file.as_ref().and_then(|(_, s)| s.as_ref());
+                match rebuild_file_embed_source(&memory, snapshot) {
+                    Some(text) => text,
+                    None => {
+                        report.deferred += 1;
+                        files_deferred.insert(path);
+                        continue;
+                    }
+                }
+            } else {
+                match memory.content.clone().filter(|c| !c.trim().is_empty()) {
                     Some(c) => c,
                     None => {
                         warn!(memory_id = %id, "Embedding heal: no content to re-embed, skipping");
+                        report.failed += 1;
                         continue;
                     }
-                };
-
-                let embed_text = self.build_embedding_text(&memory, &content);
-                let embedding = match self
-                    .embeddings
-                    .embed_single_for_project(&project_id, &embed_text)
-                    .await
-                {
-                    Ok(e) => e,
-                    Err(e) => {
-                        // Provider down — the whole pass retries on a later
-                        // startup; don't churn through the remaining rows.
-                        warn!(error = %e, "Embedding heal: provider unavailable, aborting pass");
-                        return Err(e);
-                    }
-                };
-
-                let mut payload: HashMap<String, Value> = HashMap::new();
-                payload.insert("memory_id".to_string(), json!(memory.id));
-                payload.insert("project_id".to_string(), json!(memory.project_id));
-                payload.insert("type".to_string(), json!(memory.memory_type));
-                if let Some(ref t) = memory.title {
-                    payload.insert("title".to_string(), json!(t));
                 }
-                if let Some(ref a) = memory.author {
-                    payload.insert("author".to_string(), json!(a));
-                }
-                if let Some(ref fp) = memory.file_path {
-                    payload.insert("file_path".to_string(), json!(fp));
-                }
-                payload.insert(
-                    "created_at".to_string(),
-                    json!(memory.created_at.to_rfc3339()),
-                );
+            };
 
-                if let Err(e) = self
-                    .qdrant
-                    .create_collection(&slug, self.embeddings.dimension().await)
-                    .await
-                    .and(
-                        self.qdrant
-                            .upsert(&slug, &memory.id, embedding, payload)
-                            .await,
-                    )
-                {
-                    warn!(memory_id = %id, error = %e, "Embedding heal: vector upsert failed");
-                    failures += 1;
+            let embed_text = self.build_embedding_text(&memory, &embed_source);
+            let embedding = match self
+                .embeddings
+                .embed_single_for_indexing_job(project_id, job_id, &embed_text)
+                .await
+            {
+                Ok(e) => e,
+                Err(e @ Error::EmbeddingUnavailable(_)) => return Err(e),
+                Err(e) => {
+                    warn!(memory_id = %id, error = %e, "Embedding heal: embed failed");
+                    report.failed += 1;
                     continue;
                 }
-                report.memories_reembedded += 1;
-            }
+            };
 
-            for path in &file_paths {
-                match self.delete_by_file_path(&project_id, &slug, path).await {
-                    Ok(_) => report.files_cleared += 1,
-                    Err(e) => {
-                        warn!(project = %slug, file = %path, error = %e, "Embedding heal: failed to clear file");
-                        failures += 1;
-                    }
+            match self
+                .qdrant
+                .upsert(&slug, &memory.id, embedding, vector_payload(&memory))
+                .await
+            {
+                Ok(()) => report.reembedded += 1,
+                Err(e) => {
+                    warn!(memory_id = %id, error = %e, "Embedding heal: vector upsert failed");
+                    report.failed += 1;
                 }
             }
 
-            if !file_paths.is_empty() {
-                let job = crate::db::CreateJob::new(
-                    crate::models::new_id(),
-                    crate::db::JobType::ReindexRepo,
-                )
-                .with_project(project_id.clone());
-                match crate::db::create_project_job_deduplicated(&self.db, job).await {
-                    Ok(_) => {
-                        report.reindex_jobs_queued += 1;
-                        info!(
-                            project = %slug,
-                            files = file_paths.len(),
-                            "Embedding heal: cleared unsearchable files and queued reindex"
-                        );
-                    }
-                    Err(e) => {
-                        warn!(project = %slug, error = %e, "Embedding heal: failed to queue reindex job");
-                        failures += 1;
-                    }
-                }
+            if (i + 1) % 10 == 0 || i + 1 == missing.len() {
+                progress(report.reembedded + report.deferred, report.failed);
             }
         }
 
-        if failures > 0 {
-            return Err(Error::Internal(format!(
-                "Embedding heal incomplete: {} failure(s); will retry on next startup",
-                failures
-            )));
-        }
+        report.files_deferred = files_deferred.len() as u64;
         Ok(report)
     }
 
@@ -2786,5 +2869,133 @@ mod tests {
                 Some("project B content".to_string()),
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod heal_tests {
+    use super::*;
+
+    fn lines(text: &str) -> Vec<String> {
+        text.lines().map(String::from).collect()
+    }
+
+    #[test]
+    fn span_of_lines_is_one_based_inclusive_and_bounded() {
+        let l = lines("a\nb\nc\nd");
+        assert_eq!(span_of_lines(&l, Some(1), Some(2)).as_deref(), Some("a\nb"));
+        assert_eq!(span_of_lines(&l, Some(4), Some(4)).as_deref(), Some("d"));
+        assert_eq!(
+            span_of_lines(&l, Some(2), Some(4)).as_deref(),
+            Some("b\nc\nd")
+        );
+        // Out of range, inverted, zero, and absent ranges yield nothing.
+        assert!(span_of_lines(&l, Some(1), Some(5)).is_none());
+        assert!(span_of_lines(&l, Some(3), Some(2)).is_none());
+        assert!(span_of_lines(&l, Some(0), Some(1)).is_none());
+        assert!(span_of_lines(&l, None, Some(1)).is_none());
+        assert!(span_of_lines(&l, Some(1), None).is_none());
+    }
+
+    fn memory_row(content: &str, metadata: serde_json::Value, start: i32, end: i32) -> Memory {
+        let now = Utc::now();
+        Memory {
+            id: "m1".into(),
+            project_id: "p1".into(),
+            slug: None,
+            memory_type: "codebase".into(),
+            source: Some("file".into()),
+            content: Some(content.into()),
+            content_hash: None,
+            content_storage: None,
+            title: Some("t".into()),
+            author: None,
+            keywords: None,
+            tags: None,
+            context: None,
+            file_path: Some("src/a.rs".into()),
+            language: None,
+            line_start: Some(start),
+            line_end: Some(end),
+            status: None,
+            assignee: None,
+            metadata: Some(metadata.to_string()),
+            created_at: now,
+            updated_at: now,
+            retrieval_count: 0,
+            last_accessed: None,
+        }
+    }
+
+    fn file(text: &str) -> SourceFile {
+        let hash = {
+            let mut hasher = Sha256::new();
+            hasher.update(text.as_bytes());
+            hex::encode(hasher.finalize())
+        };
+        SourceFile {
+            hash,
+            lines: lines(text),
+        }
+    }
+
+    #[test]
+    fn chunk_rebuilds_span_plus_summary_when_hash_matches() {
+        let f = file("fn a() {}\nfn b() {}\nfn c() {}");
+        let m = memory_row(
+            "Two small functions.",
+            json!({"chunk_index": 0, "content_hash": f.hash}),
+            1,
+            2,
+        );
+        assert_eq!(
+            rebuild_file_embed_source(&m, Some(&f)).as_deref(),
+            Some("fn a() {}\nfn b() {}\n\nTwo small functions.")
+        );
+    }
+
+    #[test]
+    fn chunk_with_raw_content_embeds_span_once() {
+        // A chunk whose summary was empty stored its raw text as content.
+        let f = file("line one\nline two");
+        let m = memory_row(
+            "line one\nline two",
+            json!({"chunk_index": 0, "content_hash": f.hash}),
+            1,
+            2,
+        );
+        assert_eq!(
+            rebuild_file_embed_source(&m, Some(&f)).as_deref(),
+            Some("line one\nline two")
+        );
+    }
+
+    #[test]
+    fn chunk_is_deferred_when_file_changed_or_missing() {
+        let f = file("changed\ncontent");
+        let m = memory_row(
+            "summary",
+            json!({"chunk_index": 0, "content_hash": "stale"}),
+            1,
+            2,
+        );
+        assert!(rebuild_file_embed_source(&m, Some(&f)).is_none());
+        assert!(rebuild_file_embed_source(&m, None).is_none());
+    }
+
+    #[test]
+    fn summary_and_raw_rows_embed_stored_content_without_the_file() {
+        let sentinel = memory_row("File summary.", json!({"is_file_summary": true}), 0, 0);
+        assert_eq!(
+            rebuild_file_embed_source(&sentinel, None).as_deref(),
+            Some("File summary.")
+        );
+        let raw = memory_row("raw note", json!({"raw_content": true}), 0, 0);
+        assert_eq!(
+            rebuild_file_embed_source(&raw, None).as_deref(),
+            Some("raw note")
+        );
+        let empty = memory_row("   ", json!({"is_file_summary": true}), 0, 0);
+        assert!(rebuild_file_embed_source(&empty, None).is_none());
     }
 }

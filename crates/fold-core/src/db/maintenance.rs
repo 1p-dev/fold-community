@@ -25,3 +25,13 @@ pub async fn set_maintenance_flag(pool: &DbPool, name: &str) -> Result<()> {
         .await?;
     Ok(())
 }
+
+/// Every completed one-time maintenance task with its completion time, so
+/// operators can see from the API what has already run (issue #42).
+pub async fn list_maintenance_flags(pool: &DbPool) -> Result<Vec<(String, String)>> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, completed_at FROM maintenance_flags ORDER BY completed_at")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows)
+}

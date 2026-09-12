@@ -40,6 +40,9 @@ pub enum JobType {
     ProcessWebhook,
     GenerateSummary,
     SyncCommits,
+    /// Rebuild missing vectors for one project in place from stored
+    /// content, without the summariser (issue #42).
+    HealEmbeddings,
     Custom,
 }
 
@@ -53,6 +56,7 @@ impl JobType {
             Self::ProcessWebhook => "process_webhook",
             Self::GenerateSummary => "generate_summary",
             Self::SyncCommits => "sync_commits",
+            Self::HealEmbeddings => "heal_embeddings",
             Self::Custom => "custom",
         }
     }
@@ -66,6 +70,7 @@ impl JobType {
             "process_webhook" => Some(Self::ProcessWebhook),
             "generate_summary" => Some(Self::GenerateSummary),
             "sync_commits" => Some(Self::SyncCommits),
+            "heal_embeddings" => Some(Self::HealEmbeddings),
             "custom" => Some(Self::Custom),
             _ => None,
         }
@@ -1573,6 +1578,44 @@ impl EnqueueResult {
     }
 }
 
+/// Latest job of one type for a project, any status.
+pub async fn get_latest_project_job_of_type(
+    pool: &DbPool,
+    project_id: &str,
+    job_type: JobType,
+) -> Result<Option<Job>> {
+    sqlx::query_as::<_, Job>(
+        "SELECT * FROM jobs WHERE project_id = ? AND type = ? ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(job_type.as_str())
+    .fetch_optional(pool)
+    .await
+    .map_err(Error::Database)
+}
+
+/// Job counts by status for one job type across every project.
+pub async fn count_jobs_by_type(pool: &DbPool, job_type: JobType) -> Result<Vec<(String, i64)>> {
+    sqlx::query_as::<_, (String, i64)>(
+        "SELECT status, COUNT(*) FROM jobs WHERE type = ? GROUP BY status",
+    )
+    .bind(job_type.as_str())
+    .fetch_all(pool)
+    .await
+    .map_err(Error::Database)
+}
+
+/// Store a JSON result on a job: the counts and outcome an operator needs
+/// to see why a job ran and what it did (issue #42).
+pub async fn set_job_result(pool: &DbPool, id: &str, result: &serde_json::Value) -> Result<()> {
+    sqlx::query("UPDATE jobs SET result = ? WHERE id = ?")
+        .bind(result.to_string())
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Create a project job, deduplicating against active jobs of the same type.
 ///
 /// If there is already a pending/running/retry/paused job of the same type
@@ -2104,6 +2147,24 @@ mod tests {
         .unwrap();
 
         pool
+    }
+
+    #[test]
+    fn job_type_strings_round_trip() {
+        for jt in [
+            JobType::IndexRepo,
+            JobType::ReindexRepo,
+            JobType::IndexHistory,
+            JobType::SyncMetadata,
+            JobType::ProcessWebhook,
+            JobType::GenerateSummary,
+            JobType::SyncCommits,
+            JobType::HealEmbeddings,
+            JobType::Custom,
+        ] {
+            assert_eq!(JobType::from_str(jt.as_str()), Some(jt));
+        }
+        assert_eq!(JobType::HealEmbeddings.as_str(), "heal_embeddings");
     }
 
     #[tokio::test]

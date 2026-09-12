@@ -1117,6 +1117,12 @@ async fn execute_project_stats(state: &AppState, args: Value) -> Result<String> 
             .into_iter()
             .collect();
     let files_skipped: i64 = skipped_by_reason.values().sum();
+    let stale_format_files = crate::db::count_stale_format_files(
+        &state.db,
+        &project.id,
+        crate::services::INDEX_FORMAT_VERSION,
+    )
+    .await?;
 
     // Get total links
     let total_links = db::count_project_links(&state.db, &project.id)
@@ -1141,6 +1147,7 @@ async fn execute_project_stats(state: &AppState, args: Value) -> Result<String> 
         "memories_by_source": by_source,
         "files_skipped": files_skipped,
         "skipped_by_reason": skipped_by_reason,
+        "stale_format_files": stale_format_files,
         "total_links": total_links,
         "total_vectors": total_vectors,
         "include_patterns": project.index_patterns_vec(),

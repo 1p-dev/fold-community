@@ -164,6 +164,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/:id", put(update_project).delete(delete_project))
         .route("/:id/pause", put(pause_project).delete(resume_project))
         .route("/:id/reindex", post(reindex_project))
+        .route("/:id/heal", post(heal_project))
         .route("/:id/sync", post(sync_project))
         .route("/:id/sync-commits", post(sync_commits))
         .route("/:id/notify-changes", post(notify_changes))
@@ -535,8 +536,14 @@ pub struct ProjectStatsResponse {
     pub memories_by_source: MemorySourceCounts,
     /// Files the indexer saw but skipped (no indexable content).
     pub files_skipped: u64,
-    /// Skipped-file counts keyed by reason ("tiny_file", "no_chunks").
+    /// Skipped-file counts keyed by reason ("tiny_file", "binary_file",
+    /// "no_chunks").
     pub skipped_by_reason: std::collections::HashMap<String, u64>,
+    /// Files whose rows carry an index_version older than the current
+    /// format. Left as is on purpose (rebuilds are opt-in, issue #42);
+    /// a force reindex, or stamping index_version 0, brings them up to
+    /// date.
+    pub stale_format_files: u64,
     /// Total number of links between memories.
     pub total_links: u64,
     /// Total number of vectors in Qdrant.
@@ -780,6 +787,29 @@ pub struct ProjectStatusResponse {
     pub indexing: IndexingStatus,
     /// Timestamps
     pub timestamps: ProjectTimestamps,
+    /// Latest missing-vector heal for this project, if one ever ran
+    /// (issue #42): what it found, what it rebuilt, what it cost.
+    pub heal: Option<ProjectHealStatus>,
+}
+
+/// The latest heal_embeddings job for a project.
+#[derive(Debug, Serialize)]
+pub struct ProjectHealStatus {
+    pub job_id: String,
+    pub status: String,
+    pub blocked_reason: Option<String>,
+    /// Rows without a vector at scan time (the job's total).
+    pub rows_missing: Option<i32>,
+    /// Rows handled so far: rebuilt in place plus deferred.
+    pub rows_processed: i32,
+    pub rows_failed: i32,
+    /// Full outcome (reembedded, deferred, files_deferred, failed) once
+    /// the job completes.
+    pub result: Option<serde_json::Value>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub error: Option<String>,
 }
 
 /// Project identification info.
@@ -2266,6 +2296,13 @@ async fn get_project_stats(
             .map(|(reason, count)| (reason, count.max(0) as u64))
             .collect();
     let files_skipped: u64 = skipped_by_reason.values().sum();
+    let stale_format_files = crate::db::count_stale_format_files(
+        &state.db,
+        &project.id,
+        crate::services::INDEX_FORMAT_VERSION,
+    )
+    .await?
+    .max(0) as u64;
 
     // Get total links
     let total_links = crate::db::count_project_links(&state.db, &project.id)
@@ -2288,6 +2325,7 @@ async fn get_project_stats(
         memories_by_source,
         files_skipped,
         skipped_by_reason,
+        stale_format_files,
         total_links,
         total_vectors,
     }))
@@ -2692,6 +2730,29 @@ async fn get_project_status(
         last_memory_created_at,
     };
 
+    let heal = crate::db::get_latest_project_job_of_type(
+        &state.db,
+        &project.id,
+        crate::db::JobType::HealEmbeddings,
+    )
+    .await?
+    .map(|j| ProjectHealStatus {
+        job_id: j.id,
+        status: j.status,
+        blocked_reason: j.blocked_reason,
+        rows_missing: j.total_items,
+        rows_processed: j.processed_items,
+        rows_failed: j.failed_items,
+        result: j
+            .result
+            .as_deref()
+            .and_then(|r| serde_json::from_str(r).ok()),
+        created_at: parse_datetime(&j.created_at),
+        started_at: j.started_at.map(|s| parse_datetime(&s)),
+        completed_at: j.completed_at.map(|s| parse_datetime(&s)),
+        error: j.error,
+    });
+
     Ok(Json(ProjectStatusResponse {
         project: project_info,
         health,
@@ -2702,6 +2763,7 @@ async fn get_project_status(
         filesystem,
         indexing: indexing_status,
         timestamps,
+        heal,
     }))
 }
 
@@ -3501,6 +3563,47 @@ pub struct SyncResponse {
     pub new_commits: usize,
     pub job_id: Option<Uuid>,
     pub message: String,
+}
+
+/// Response for the heal endpoint.
+#[derive(Debug, Serialize)]
+pub struct HealResponse {
+    pub job_id: String,
+    /// True when an active heal job already existed and was returned.
+    pub already_queued: bool,
+    pub message: String,
+}
+
+/// Queue an in-place vector heal for a project (issue #42).
+///
+/// POST /projects/:id/heal
+///
+/// Rebuilds vectors for memories that have none, from stored content and
+/// the re-read source span, without the summariser. The explicit way to
+/// repair a project when the startup scan is disabled
+/// (FOLD_HEAL_ON_STARTUP=false) or after a provider outage.
+#[axum::debug_handler]
+async fn heal_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<HealResponse>> {
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
+    let job =
+        crate::db::CreateJob::new(crate::models::new_id(), crate::db::JobType::HealEmbeddings)
+            .with_project(&project.id)
+            .with_payload(serde_json::json!({ "mode": "in_place", "requested_via": "api" }));
+    let admission = crate::db::create_project_job_deduplicated(&state.db, job).await?;
+    let already_queued = matches!(admission, crate::db::EnqueueResult::AlreadyQueued(_));
+    let job = admission.into_job();
+    Ok(Json(HealResponse {
+        job_id: job.id,
+        already_queued,
+        message: if already_queued {
+            "A heal job is already active for this project".to_string()
+        } else {
+            "Heal job queued: vectors are rebuilt in place, no LLM calls".to_string()
+        },
+    }))
 }
 
 /// Reindex all files in a project.

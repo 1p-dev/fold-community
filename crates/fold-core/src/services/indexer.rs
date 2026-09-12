@@ -98,6 +98,15 @@ const MAX_FILE_SIZE: usize = 2_000_000;
 /// value (e.g. 0) to deliberately trigger a rebuild for one project.
 pub const INDEX_FORMAT_VERSION: u32 = 1;
 
+/// True only for an explicit operator request to rebuild an unchanged file:
+/// its `index_version` stamped 0. Any real version (older or newer) and an
+/// unstamped row count as current, so bumping [`INDEX_FORMAT_VERSION`] can
+/// never re-summarise a fleet on upgrade (policy: rebuilds are opt-in, see
+/// concepts/decisions/force-reindex.md and issue #42).
+pub fn format_rebuild_requested(stored_version: Option<u32>) -> bool {
+    stored_version == Some(0)
+}
+
 /// Language detection by extension
 const LANGUAGE_MAP: &[(&str, &str)] = &[
     // Systems languages
@@ -1207,12 +1216,19 @@ impl IndexerService {
             {
                 Ok(Some((existing_hash, stored_version))) => {
                     if existing_hash.as_deref() == Some(content_hash_value.as_str()) {
-                        // Unstamped (pre-versioning) memories count as current
-                        // so existing indexes stay intact; only an explicit
-                        // older stamp triggers re-indexing.
-                        let format_current =
-                            stored_version.map_or(true, |v| v == INDEX_FORMAT_VERSION);
-                        if format_current {
+                        // Rebuilds are opt-in (issue #42): only an explicit
+                        // stamp of 0 or a force reindex rebuilds an unchanged
+                        // file. A stale real version is left as is and
+                        // reported in project stats (stale_format_files).
+                        if !format_rebuild_requested(stored_version) {
+                            if stored_version.is_some_and(|v| v != INDEX_FORMAT_VERSION) {
+                                debug!(
+                                    file = %rel_path,
+                                    stored_version = ?stored_version,
+                                    current_version = INDEX_FORMAT_VERSION,
+                                    "Index format stale; leaving as is (rebuild is opt-in)"
+                                );
+                            }
                             debug!(file = %rel_path, "Skipping unchanged file (db hit)");
                             // Populate the in-memory cache so subsequent checks are faster
                             let mut hashes = self.file_hashes.write().await;
@@ -1226,7 +1242,7 @@ impl IndexerService {
                             file = %rel_path,
                             stored_version = ?stored_version,
                             current_version = INDEX_FORMAT_VERSION,
-                            "Index format outdated, re-indexing unchanged file"
+                            "Rebuild requested (index_version 0), re-indexing unchanged file"
                         );
                     } else {
                         debug!(file = %rel_path, "Content hash changed, re-indexing file");
@@ -2207,6 +2223,20 @@ mod tests {
             orphans_removed: 0,
             duration_seconds: 0.0,
             error_details: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn format_rebuild_is_opt_in_only() {
+        // Only an explicit 0 stamp requests a rebuild.
+        assert!(format_rebuild_requested(Some(0)));
+        // Unstamped, current, older, and newer stamps all count as current:
+        // a version bump must never trigger implicit rebuilds.
+        assert!(!format_rebuild_requested(None));
+        assert!(!format_rebuild_requested(Some(INDEX_FORMAT_VERSION)));
+        assert!(!format_rebuild_requested(Some(INDEX_FORMAT_VERSION + 1)));
+        if INDEX_FORMAT_VERSION > 1 {
+            assert!(!format_rebuild_requested(Some(INDEX_FORMAT_VERSION - 1)));
         }
     }
 

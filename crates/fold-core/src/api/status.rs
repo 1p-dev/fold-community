@@ -189,6 +189,29 @@ pub struct SystemStatusResponse {
     pub llm: LlmStatus,
     pub jobs: JobsStatus,
     pub metrics: SystemMetrics,
+    /// Completed run-once maintenance tasks (startup sweeps) and when they
+    /// ran (issue #42: these used to be invisible from the API).
+    pub maintenance: Vec<MaintenanceFlagStatus>,
+    /// heal_embeddings jobs by status across every project.
+    pub heal_jobs: HealJobsStatus,
+}
+
+/// A completed run-once maintenance task.
+#[derive(Debug, Serialize)]
+pub struct MaintenanceFlagStatus {
+    pub name: String,
+    pub completed_at: String,
+}
+
+/// Counts of heal_embeddings jobs by status.
+#[derive(Debug, Serialize, Default)]
+pub struct HealJobsStatus {
+    pub pending: u32,
+    pub running: u32,
+    pub paused: u32,
+    pub retry: u32,
+    pub completed: u32,
+    pub failed: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -440,6 +463,28 @@ async fn system_status(
         memory_usage_mb: get_memory_usage_mb(),
     };
 
+    let maintenance = crate::db::list_maintenance_flags(&state.db)
+        .await?
+        .into_iter()
+        .map(|(name, completed_at)| MaintenanceFlagStatus { name, completed_at })
+        .collect();
+
+    let mut heal_jobs = HealJobsStatus::default();
+    for (job_status, count) in
+        crate::db::count_jobs_by_type(&state.db, crate::db::JobType::HealEmbeddings).await?
+    {
+        let count = count.max(0) as u32;
+        match job_status.as_str() {
+            "pending" => heal_jobs.pending = count,
+            "running" => heal_jobs.running = count,
+            "paused" => heal_jobs.paused = count,
+            "retry" => heal_jobs.retry = count,
+            "completed" => heal_jobs.completed = count,
+            "failed" => heal_jobs.failed = count,
+            _ => {}
+        }
+    }
+
     // Determine overall status. An embedding-provider outage degrades the
     // service (semantic search and indexing pause) but does not make it
     // unhealthy — most endpoints still work and the condition self-heals
@@ -463,6 +508,8 @@ async fn system_status(
         llm,
         jobs,
         metrics,
+        maintenance,
+        heal_jobs,
     }))
 }
 
