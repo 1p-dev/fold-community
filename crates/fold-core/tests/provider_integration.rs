@@ -1,22 +1,31 @@
 //! Provider Integration Tests
 //!
-//! Real integration tests for LLM and embedding providers.
+//! Tests that need provider infrastructure a bare CI runner does not
+//! have. This target is declared with `test = false` in Cargo.toml
+//! (issue #46), so `cargo test --workspace` neither builds nor runs it
+//! and the Tests workflow can act as a real merge gate. Run it
+//! explicitly where the infrastructure exists:
 //!
-//! These tests use actual API keys from environment variables.
-//! Set the following environment variables to run tests:
-//! - GEMINI_API_KEY: Google Gemini API key
-//! - OPENAI_API_KEY: OpenAI API key
-//! - ANTHROPIC_API_KEY: Anthropic Claude API key
-//! - OPENROUTER_API_KEY: OpenRouter API key
+//!   cargo test -p fold-core --test provider_integration
 //!
-//! Run specific provider tests:
-//!   cargo test provider_integration::gemini -- --ignored
-//!   cargo test provider_integration::openai -- --ignored
-//!   cargo test provider_integration::anthropic -- --ignored
-//!   cargo test provider_integration::openrouter -- --ignored
+//! Two kinds of tests live here:
 //!
-//! Run all provider tests:
-//!   cargo test provider_integration -- --ignored
+//! 1. The `provider_endpoints` module: API endpoint tests moved out of
+//!    api_integration.rs (issue #46) because their handlers store or
+//!    search vectors, which needs a reachable Qdrant at
+//!    http://localhost:6334. They are not `#[ignore]`d: the explicit
+//!    invocation above runs them.
+//! 2. Direct provider tests using actual API keys from environment
+//!    variables (GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY,
+//!    OPENROUTER_API_KEY). These are `#[ignore]`d as well, so they
+//!    additionally need `-- --ignored`:
+//!
+//!   cargo test -p fold-core --test provider_integration gemini -- --ignored
+//!   cargo test -p fold-core --test provider_integration openai -- --ignored
+//!   cargo test -p fold-core --test provider_integration anthropic -- --ignored
+//!   cargo test -p fold-core --test provider_integration openrouter -- --ignored
+
+mod common;
 
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -48,6 +57,119 @@ fn create_client() -> Client {
         .timeout(Duration::from_secs(60))
         .build()
         .expect("Failed to create HTTP client")
+}
+
+// ============================================================================
+// Provider-dependent endpoint tests (issue #46)
+//
+// Moved from api_integration.rs: the memory create, memory search,
+// unified search and context handlers all reach Qdrant (vector upsert or
+// search), so without a Qdrant at http://localhost:6334 they return 500.
+// Everything else in their app state is stubbed in-process (hash-fallback
+// embeddings, stub LLM), so a local Qdrant is the only requirement.
+// ============================================================================
+
+mod provider_endpoints {
+    use crate::common::{bearer_auth, build_test_app, create_test_project, create_test_token};
+    use axum::http::header::AUTHORIZATION;
+    use serde_json::{json, Value};
+
+    #[tokio::test]
+    async fn test_create_memory_success() {
+        let (server, pool) = build_test_app().await;
+
+        let token = create_test_token(&pool, "test-user", None).await;
+        let project_id = create_test_project(&pool, "mem-create", "Memory Create Test").await;
+
+        let response = server
+            .post(&format!("/projects/{}/memories", project_id))
+            .add_header(AUTHORIZATION, bearer_auth(&token))
+            .json(&json!({
+                "content": "This is a test memory content that should be stored.",
+                "type": "general",
+                "title": "Test Memory",
+                "tags": ["test", "integration"]
+            }))
+            .await;
+
+        response.assert_status_ok();
+        let body: Value = response.json();
+        assert_eq!(body["title"], "Test Memory");
+        assert_eq!(body["type"], "general");
+        assert!(body["id"].is_string());
+    }
+
+    #[tokio::test]
+    async fn test_search_memories_with_query() {
+        let (server, pool) = build_test_app().await;
+
+        let token = create_test_token(&pool, "test-user", None).await;
+        let project_id = create_test_project(&pool, "mem-search-2", "Memory Search Test 2").await;
+
+        let response = server
+            .post(&format!("/projects/{}/memories/search", project_id))
+            .add_header(AUTHORIZATION, bearer_auth(&token))
+            .json(&json!({
+                "query": "authentication implementation",
+                "limit": 10
+            }))
+            .await;
+
+        response.assert_status_ok();
+        let body: Value = response.json();
+        assert!(body["results"].is_array());
+        assert_eq!(body["query"], "authentication implementation");
+    }
+
+    #[tokio::test]
+    async fn test_unified_search_success() {
+        let (server, pool) = build_test_app().await;
+
+        let token = create_test_token(&pool, "test-user", None).await;
+        let project_id = create_test_project(&pool, "search-test-2", "Search Test 2").await;
+
+        let response = server
+            .post(&format!("/projects/{}/search", project_id))
+            .add_header(AUTHORIZATION, bearer_auth(&token))
+            .json(&json!({
+                "query": "database connection handling",
+                "include_code": true,
+                "include_memories": true,
+                "limit": 20
+            }))
+            .await;
+
+        response.assert_status_ok();
+        let body: Value = response.json();
+        assert_eq!(body["query"], "database connection handling");
+        assert!(body["results"].is_array());
+        assert!(body["took_ms"].is_number());
+    }
+
+    #[tokio::test]
+    async fn test_context_endpoint_success() {
+        let (server, pool) = build_test_app().await;
+
+        let token = create_test_token(&pool, "test-user", None).await;
+        let project_id = create_test_project(&pool, "context-test", "Context Test").await;
+
+        let response = server
+            .post(&format!("/projects/{}/context", project_id))
+            .add_header(AUTHORIZATION, bearer_auth(&token))
+            .json(&json!({
+                "task": "Implement user authentication with OAuth2",
+                "include_code": true,
+                "include_sessions": true,
+                "limit": 15
+            }))
+            .await;
+
+        response.assert_status_ok();
+        let body: Value = response.json();
+        assert_eq!(body["task"], "Implement user authentication with OAuth2");
+        assert!(body["context"].is_array());
+        assert!(body["suggestions"].is_array());
+    }
 }
 
 // ============================================================================

@@ -125,6 +125,15 @@ dirs = "5.0"
 # File system watching
 notify = "7"
 
+# Needs provider infrastructure (a local Qdrant; API keys for the ignored
+# modules), which a bare CI runner does not have. test = false keeps it out
+# of `cargo test --workspace` so CI can be a real merge gate (issue #46);
+# run it explicitly with `cargo test -p fold-core --test provider_integration`.
+[[test]]
+name = "provider_integration"
+path = "tests/provider_integration.rs"
+test = false
+
 [dev-dependencies]
 fold-qdrant = { path = "../fold-qdrant", features = ["test-utils"] }
 # Testing
