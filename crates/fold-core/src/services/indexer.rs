@@ -390,6 +390,13 @@ pub struct IndexResult {
     /// First [`MAX_FILE_ERROR_DETAILS`] per-file failures.
     #[serde(default)]
     pub error_details: Vec<FileIndexError>,
+    /// Of `errors`, how many were on files that already carried an
+    /// `index_failed` marker before this pass began (issue #48): the
+    /// failure was recorded by a previous job, not discovered now. The
+    /// snapshot is taken before the walk starts, so markers this pass
+    /// writes itself never count.
+    #[serde(default)]
+    pub errors_previously_known: usize,
     /// Files over [`LEGACY_MAX_FILE_SIZE`] that this pass was willing to
     /// index, with what each one costs to summarise. Recorded on the job so
     /// whoever raised the cap can see what they bought (#43).
@@ -402,6 +409,28 @@ impl IndexResult {
     /// Skipped (unchanged) files do not count as attempts.
     pub fn all_attempted_failed(&self) -> bool {
         self.errors > 0 && self.indexed_files == 0
+    }
+
+    /// True when every error this pass recorded was on a file that
+    /// already carried a current `index_failed` marker before the pass
+    /// began (issue #48).
+    pub fn only_known_failures(&self) -> bool {
+        self.errors > 0 && self.errors_previously_known >= self.errors
+    }
+
+    /// Whether the pass outcome should fail the job (issue #48).
+    ///
+    /// The all-attempted-failed rule exists so a pass where every file
+    /// that needed indexing failed does not read as success with a null
+    /// error. But when each of those failures was already recorded by a
+    /// previous job (a current `index_failed` marker predates this
+    /// pass), a job-level error only re-buys the same LLM work on every
+    /// retry without adding information: the per-file records already
+    /// carry the failure and keep the health verdict degraded. Such a
+    /// pass completes with its failed counts instead. A new failure, or
+    /// a previously clean file starting to fail, still trips the rule.
+    pub fn errors_should_fail_job(&self) -> bool {
+        self.all_attempted_failed() && !self.only_known_failures()
     }
 
     /// Per-file diagnostic lines for the job log: one line per captured
@@ -748,6 +777,7 @@ impl IndexerService {
             orphans_removed: 0,
             duration_seconds: 0.0,
             error_details: Vec::new(),
+            errors_previously_known: 0,
             large_files: Vec::new(),
         };
 
@@ -841,10 +871,27 @@ impl IndexerService {
             "MEMORY_PROFILE: index_project start"
         );
 
+        // Paths that already carried an index_failed marker before this
+        // pass started (issue #48). Snapshot taken now so failures this
+        // pass writes itself never read as previously known. On a query
+        // error the set is empty, which only means a pure repeat-failure
+        // pass errors into retry as it always did.
+        let previously_failed: Arc<std::collections::HashSet<String>> = Arc::new(
+            self.memory_service
+                .list_index_failed_paths(&project.id)
+                .await
+                .unwrap_or_else(|e| {
+                    warn!(project = %project.slug, error = %e,
+                        "Could not load prior index-failure markers; treating all failures as new");
+                    Default::default()
+                }),
+        );
+
         // Use atomic counters for thread-safe stats
         let indexed_count = Arc::new(AtomicUsize::new(0));
         let skipped_count = Arc::new(AtomicUsize::new(0));
         let error_count = Arc::new(AtomicUsize::new(0));
+        let known_error_count = Arc::new(AtomicUsize::new(0));
         let processed_count = Arc::new(AtomicUsize::new(0));
         let error_details = Arc::new(std::sync::Mutex::new(Vec::<FileIndexError>::new()));
 
@@ -866,6 +913,8 @@ impl IndexerService {
                 let indexed_count = Arc::clone(&indexed_count);
                 let skipped_count = Arc::clone(&skipped_count);
                 let error_count = Arc::clone(&error_count);
+                let known_error_count = Arc::clone(&known_error_count);
+                let previously_failed = Arc::clone(&previously_failed);
                 let error_details = Arc::clone(&error_details);
                 let processed_count = Arc::clone(&processed_count);
                 let progress = Arc::clone(&progress);
@@ -919,16 +968,19 @@ impl IndexerService {
                             if matches!(&e, Error::EmbeddingUnavailable(_)) {
                                 embeddings_stalled.store(true, Ordering::Relaxed);
                             } else {
+                                let rel_path = Self::relative_path(&root, &file_path);
+                                // A failure already recorded by a previous
+                                // job (marker predates this pass) is known,
+                                // not news; the count feeds the issue #48
+                                // complete-with-failures decision.
+                                if previously_failed.contains(&rel_path) {
+                                    known_error_count.fetch_add(1, Ordering::Relaxed);
+                                }
                                 // Leave a countable record so the file does
                                 // not read as healthy until it is retried
                                 // (#43). Skipped for a provider outage
                                 // above: that says nothing about the file.
-                                self.mark_file_failed(
-                                    &project,
-                                    &Self::relative_path(&root, &file_path),
-                                    &e,
-                                )
-                                .await;
+                                self.mark_file_failed(&project, &rel_path, &e).await;
                             }
                             warn!(
                                 file = %file_path.display(),
@@ -973,6 +1025,7 @@ impl IndexerService {
         stats.indexed_files = indexed_count.load(Ordering::Relaxed);
         stats.skipped_files = skipped_count.load(Ordering::Relaxed);
         stats.errors = error_count.load(Ordering::Relaxed);
+        stats.errors_previously_known = known_error_count.load(Ordering::Relaxed);
         stats.error_details = std::mem::take(&mut *error_details.lock().unwrap());
 
         // A sustained embedding outage stops the pass. Completed files are
@@ -2581,6 +2634,7 @@ mod tests {
             orphans_removed: 0,
             duration_seconds: 0.0,
             error_details: Vec::new(),
+            errors_previously_known: 0,
             large_files: Vec::new(),
         }
     }
@@ -2705,6 +2759,44 @@ mod tests {
         assert!(!result_with(0, 0, 0).all_attempted_failed());
     }
 
+    /// Issue #48: a pass whose only errors are failures a previous job
+    /// already recorded (the reindex-loop scenario: 0 indexed, N skipped,
+    /// every error on a file with a current index_failed marker)
+    /// completes with its counts instead of failing the job into retry.
+    #[test]
+    fn known_failure_only_passes_complete_instead_of_failing_the_job() {
+        let mut known = result_with(0, 1050, 2);
+        known.errors_previously_known = 2;
+        assert!(known.all_attempted_failed());
+        assert!(known.only_known_failures());
+        assert!(!known.errors_should_fail_job());
+    }
+
+    /// Issue #48: a new failure, or a previously clean file starting to
+    /// fail, still trips the all-attempted-failed rule.
+    #[test]
+    fn new_failures_still_fail_the_job() {
+        // One inherited failure plus one new one: the rule trips.
+        let mut mixed = result_with(0, 1050, 2);
+        mixed.errors_previously_known = 1;
+        assert!(!mixed.only_known_failures());
+        assert!(mixed.errors_should_fail_job());
+
+        // A previously clean project failing outright: unchanged.
+        let fresh = result_with(0, 0, 5);
+        assert_eq!(fresh.errors_previously_known, 0);
+        assert!(fresh.errors_should_fail_job());
+
+        // Any indexed file already kept the job out of the rule.
+        let mut partial = result_with(1, 0, 5);
+        partial.errors_previously_known = 5;
+        assert!(!partial.errors_should_fail_job());
+
+        // No errors: nothing to decide, and "only known" is not claimed.
+        assert!(!result_with(0, 10, 0).errors_should_fail_job());
+        assert!(!result_with(0, 10, 0).only_known_failures());
+    }
+
     #[test]
     fn error_log_lines_lists_each_captured_failure() {
         let mut result = result_with(0, 0, 2);
@@ -2767,5 +2859,9 @@ mod tests {
         let result: IndexResult = serde_json::from_str(json).unwrap();
         assert_eq!(result.errors, 1);
         assert!(result.error_details.is_empty());
+        // Older results also lack errors_previously_known; the default of
+        // zero is the conservative side (failures read as new).
+        assert_eq!(result.errors_previously_known, 0);
+        assert!(!result.only_known_failures());
     }
 }

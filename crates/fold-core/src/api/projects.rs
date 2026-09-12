@@ -5137,6 +5137,101 @@ mod tests {
         }
     }
 
+    async fn seed_health_project(pool: &crate::db::DbPool, id: &str) {
+        crate::db::create_project(
+            pool,
+            crate::db::CreateProject {
+                id: id.to_string(),
+                slug: id.to_string(),
+                name: id.to_string(),
+                description: None,
+                provider: "local".to_string(),
+                root_path: "/tmp/test".to_string(),
+                remote_owner: None,
+                remote_repo: None,
+                remote_branch: None,
+                access_token: None,
+                connected_account_id: None,
+                project_group: None,
+                index_patterns: None,
+                ignore_patterns: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Issue #48: an all-known-failures pass now completes with failed
+    /// counts instead of erroring into retry. The health verdict must
+    /// read degraded either way, because the per-file records and the
+    /// job's failed count carry it: nothing is hidden by completing.
+    #[tokio::test]
+    async fn index_health_verdict_degrades_for_known_failure_completions() {
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        crate::db::migrate(&pool).await.unwrap();
+        seed_health_project(&pool, "proj-complete").await;
+        seed_health_project(&pool, "proj-fail").await;
+
+        // Baseline: nothing recorded, both healthy.
+        for id in ["proj-complete", "proj-fail"] {
+            let health = project_index_health(&pool, id, 0, 10).await.unwrap();
+            assert_eq!(health.verdict, IndexHealthVerdict::Healthy);
+        }
+
+        // The #48 path: the reindex job COMPLETED, carrying its failed
+        // count, and the failing file carries its index_failed marker.
+        crate::db::create_job(
+            &pool,
+            crate::db::CreateJob::new("job-complete".to_string(), crate::db::JobType::ReindexRepo)
+                .with_project("proj-complete"),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE jobs SET status = 'completed', completed_at = datetime('now'), \
+             processed_items = 0, failed_items = 2 WHERE id = 'job-complete'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO memories (id, project_id, type, source, content, file_path, metadata) \
+             VALUES ('m-known', 'proj-complete', 'codebase', 'file', ?, 'docs/broken.md', \
+             '{\"index_failed\":true,\"failure_stage\":\"summary\"}')",
+        )
+        .bind(crate::models::SKIP_MARKER_CONTENT)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let health = project_index_health(&pool, "proj-complete", 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(health.verdict, IndexHealthVerdict::Degraded);
+        assert_eq!(health.files_failed, 1);
+        assert_eq!(health.last_reindex_job.as_ref().unwrap().failed, 2);
+        assert_eq!(health.last_reindex_job.as_ref().unwrap().status, "completed");
+
+        // The unchanged path: a job that errored into failed status still
+        // degrades, marker or not.
+        crate::db::create_job(
+            &pool,
+            crate::db::CreateJob::new("job-fail".to_string(), crate::db::JobType::ReindexRepo)
+                .with_project("proj-fail"),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE jobs SET status = 'failed', completed_at = datetime('now') \
+             WHERE id = 'job-fail'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let health = project_index_health(&pool, "proj-fail", 0, 10).await.unwrap();
+        assert_eq!(health.verdict, IndexHealthVerdict::Degraded);
+    }
+
     #[test]
     fn token_usage_ranges_are_unambiguous_and_retention_bounded() {
         let now = Utc.with_ymd_and_hms(2026, 7, 30, 12, 0, 0).unwrap();

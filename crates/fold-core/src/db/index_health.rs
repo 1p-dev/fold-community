@@ -217,6 +217,29 @@ pub async fn count_unindexed_files_by_reason(
     Ok(rows)
 }
 
+/// Paths that currently carry an indexer `index_failed` marker.
+///
+/// The pre-pass snapshot behind issue #48: the indexer reads this before
+/// a walk starts, so failures recorded by an earlier job can be told
+/// apart from failures the running pass writes itself. Only indexer
+/// markers count; client-reported skips describe files the server never
+/// attempted, so they say nothing about what a server walk will do.
+pub async fn list_index_failed_paths(pool: &DbPool, project_id: &str) -> Result<Vec<String>> {
+    let sql = format!(
+        "SELECT DISTINCT m.file_path FROM memories m \
+         WHERE m.project_id = ?1 AND m.source = 'file' AND m.file_path IS NOT NULL \
+           AND {} \
+           AND json_extract(m.metadata, '$.index_failed') = 1",
+        marker_predicate("m")
+    );
+    let paths: Vec<String> = sqlx::query_scalar(&sql)
+        .bind(project_id)
+        .bind(SKIP_MARKER_CONTENT)
+        .fetch_all(pool)
+        .await?;
+    Ok(paths)
+}
+
 /// One page of the unindexed-file list, ordered by path.
 ///
 /// Marker rows surface the size ($.file_size, the key issue #43 pins for
@@ -560,6 +583,34 @@ mod tests {
         assert_eq!(rest[2].job_id, Some("job-9".to_string()));
         assert_eq!(rest[2].size_bytes, None);
         assert_eq!(rest[2].origin, "indexer");
+    }
+
+    #[tokio::test]
+    async fn failed_path_list_returns_only_index_failed_markers() {
+        let pool = setup_test_db().await;
+        seed_rows(&pool).await;
+
+        // Deliberate skips, the oversize marker, the legacy marker and
+        // the agent memory must all stay out: only src/broken.rs carries
+        // an index_failed marker.
+        let paths = list_index_failed_paths(&pool, "proj-1").await.unwrap();
+        assert_eq!(paths, vec!["src/broken.rs".to_string()]);
+
+        // Client-reported failures are not server-attempted files and
+        // must not appear either.
+        upsert_reported_skips(
+            &pool,
+            "proj-1",
+            &[ReportedSkip {
+                path: "docs/reported.md".into(),
+                size_bytes: None,
+                reason: "index_failed".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        let paths = list_index_failed_paths(&pool, "proj-1").await.unwrap();
+        assert_eq!(paths, vec!["src/broken.rs".to_string()]);
     }
 
     #[test]

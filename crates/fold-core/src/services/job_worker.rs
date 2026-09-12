@@ -1748,9 +1748,27 @@ impl JobWorker {
 
                 // A pass where every attempted file failed must not read as
                 // success with a null error (the shape behind issue reports
-                // of failed_items > 0, error: null).
-                if result.all_attempted_failed() {
+                // of failed_items > 0, error: null). Exception (#48): when
+                // every failure was already recorded by a previous pass
+                // (current index_failed markers predating this one), a
+                // job-level retry would only re-spend LLM work on the same
+                // files; the job completes with its failed counts and the
+                // per-file records keep the health verdict degraded.
+                if result.errors_should_fail_job() {
                     return Err(Error::Internal(result.all_failed_error()));
+                }
+                if result.all_attempted_failed() {
+                    self.log_job(
+                        job_id,
+                        LogLevel::Warn,
+                        &format!(
+                            "All {} failing files already carry index_failed markers from a \
+                             previous pass; completing with failed counts instead of retrying. \
+                             Each file is retried when its content changes.",
+                            result.errors
+                        ),
+                    )
+                    .await?;
                 }
             }
             Err(e) => {

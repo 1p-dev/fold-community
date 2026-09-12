@@ -970,6 +970,21 @@ Return JSON:
         insert_memory_row(&self.db, &memory).await
     }
 
+    /// Paths that currently carry an `index_failed` marker for a project.
+    ///
+    /// Snapshot taken before an index pass starts (issue #48), so the
+    /// pass can tell failures it inherited from a previous job apart
+    /// from failures it records itself.
+    pub async fn list_index_failed_paths(
+        &self,
+        project_id: &str,
+    ) -> Result<std::collections::HashSet<String>> {
+        Ok(crate::db::list_index_failed_paths(&self.db, project_id)
+            .await?
+            .into_iter()
+            .collect())
+    }
+
     async fn add_with_indexing_job(
         &self,
         project_id: &str,
