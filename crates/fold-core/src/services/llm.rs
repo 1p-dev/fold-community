@@ -1237,7 +1237,7 @@ Type: {language}
 
 Return JSON:
 - "title": What this file contains or does (max 80 chars)
-- "summary": 1-2 sentences describing the content. State what it says/does.
+- "summary": 1-3 sentences describing the content. State what it says/does. Keep the specifics a reader would search for: exact figures, dates, identifiers, URLs, names and short quoted phrases that appear in the file, verbatim; a summary that drops them sends the reader back to the source for every fact.
 - "keywords": Key terms or identifiers from the file (max 10), empty array if none
 - "tags": Relevant categories (max 5), empty array if none obvious - never use vague tags like "unclear" or "insufficient-information"
 - "created_date": Earliest date found (YYYY-MM-DD) or null
@@ -1252,7 +1252,7 @@ ONLY valid JSON."#,
             content = &content[..floor_char_boundary(content, content.len().min(4000))]
         );
 
-        let response = self.complete(&prompt, 400).await?;
+        let response = self.complete(&prompt, 500).await?;
 
         let json = self.extract_json(&response).unwrap_or_else(|| json!({}));
 
@@ -1316,7 +1316,7 @@ Section {chunk_index} of {total_chunks}
 
 Return JSON:
 - "title": A short title for this section (max 80 chars)
-- "summary": 2-4 sentences covering the section's overall purpose and responsibilities. Summarise the whole section at a high level; do not narrate the code step by step.
+- "summary": 2-5 sentences covering the section's overall purpose and responsibilities. Summarise the whole section at a high level; do not narrate the code step by step. Keep the specifics a reader would search for: exact figures, dates, identifiers, URLs, names and short quoted phrases that appear in the section, verbatim; a summary that drops them sends the reader back to the source for every fact.
 
 ONLY valid JSON."#,
             file_path = file_path,
@@ -1326,7 +1326,7 @@ ONLY valid JSON."#,
         );
 
         let response = self
-            .complete_for_indexing_job(project_id, job_id, &prompt, 500)
+            .complete_for_indexing_job(project_id, job_id, &prompt, 650)
             .await?;
         let json = self.extract_json(&response).unwrap_or_else(|| json!({}));
 
@@ -1460,7 +1460,7 @@ Size: {total_size} bytes, {n} sections (the entire file is shown)
 {sections}Return ONLY valid JSON in this shape:
 {{
   "sections": [
-    {{"id": 1, "title": "short title (max 80 chars)", "summary": "2-4 sentences covering the section's overall purpose and responsibilities. High level; do not narrate the code step by step."}}
+    {{"id": 1, "title": "short title (max 80 chars)", "summary": "2-5 sentences covering the section's overall purpose and responsibilities. High level; do not narrate the code step by step. Keep the specifics a reader would search for: exact figures, dates, identifiers, URLs, names and short quoted phrases that appear in the section, verbatim; a summary that drops them sends the reader back to the source for every fact."}}
   ],
   "file": {{
     "title": "what this file contains or is about (max 80 chars)",
@@ -1483,7 +1483,7 @@ One sections object per section, in order."#,
         );
 
         // ~250 output tokens per section plus the file object.
-        let max_tokens = (chunk_contents.len() as u32) * 250 + 500;
+        let max_tokens = (chunk_contents.len() as u32) * 320 + 500;
         let response = self
             .complete_for_indexing_job(project_id, job_id, &prompt, max_tokens)
             .await?;
@@ -1600,7 +1600,7 @@ This batch covers sections {from}-{to} of {total} (numbered 1-{n} below).
 
 {sections}Return a JSON array with exactly one object per section, in order:
 [
-  {{"id": 1, "title": "short title (max 80 chars)", "summary": "2-4 sentences covering the section's overall purpose and responsibilities. High level; do not narrate the code step by step."}},
+  {{"id": 1, "title": "short title (max 80 chars)", "summary": "2-5 sentences covering the section's overall purpose and responsibilities. High level; do not narrate the code step by step. Keep the specifics a reader would search for: exact figures, dates, identifiers, URLs, names and short quoted phrases that appear in the section, verbatim; a summary that drops them sends the reader back to the source for every fact."}},
   ...
 ]
 
@@ -1613,8 +1613,8 @@ ONLY valid JSON."#,
             sections = sections,
         );
 
-        // ~250 output tokens per section plus headroom.
-        let max_tokens = (chunk_contents.len() as u32) * 250 + 200;
+        // ~320 output tokens per section plus headroom: the summaries keep the specifics now.
+        let max_tokens = (chunk_contents.len() as u32) * 320 + 200;
         let response = self
             .complete_for_indexing_job(project_id, job_id, &prompt, max_tokens)
             .await?;
