@@ -802,14 +802,20 @@ impl JobWorker {
             .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
             .unwrap_or_default();
         let count = |key: &str| expected.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+        let origin = match expected.get("missing_rows").and_then(|v| v.as_u64()) {
+            Some(rows) => format!(
+                "{} rows without a vector across {} files at scan time",
+                rows,
+                count("files_affected")
+            ),
+            None => "on-demand request, scanning now".to_string(),
+        };
         self.log_job(
             job_id,
             LogLevel::Info,
             &format!(
-                "Heal: rebuilding vectors in place for {} ({} rows without a vector across {} files at scan time). Embeddings only, no LLM calls.",
-                project.name,
-                count("missing_rows"),
-                count("files_affected")
+                "Heal: rebuilding vectors in place for {} ({}). Embeddings only, no LLM calls.",
+                project.name, origin
             ),
         )
         .await?;

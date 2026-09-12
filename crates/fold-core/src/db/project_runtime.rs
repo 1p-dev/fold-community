@@ -887,6 +887,8 @@ async fn advance_project_work_tx(tx: &mut Transaction<'_, Sqlite>, job: &Job) ->
     Ok(queued)
 }
 
+/// A `None` result keeps whatever the processor already stored via
+/// `set_job_result` (issue #42: heal counts were being erased on completion).
 /// Complete an owned project job and advance its work generation atomically.
 pub async fn complete_project_job_owned(
     pool: &DbPool,
@@ -900,7 +902,7 @@ pub async fn complete_project_job_owned(
         r#"
         UPDATE jobs SET
             status = 'completed', completed_at = datetime('now'),
-            locked_at = NULL, locked_by = NULL, result = ?, blocked_reason = NULL
+            locked_at = NULL, locked_by = NULL, result = COALESCE(?, result), blocked_reason = NULL
         WHERE id = ? AND status = 'running' AND locked_by = ?
           AND NOT EXISTS (
               SELECT 1 FROM project_runtime_state AS runtime
