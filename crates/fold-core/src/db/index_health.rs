@@ -18,19 +18,17 @@ use crate::models::SKIP_MARKER_CONTENT;
 use crate::Result;
 use sqlx::FromRow;
 
-/// Reasons the indexer records on a skip marker today.
+/// Reasons the indexer records on a skip marker.
 ///
 /// Only a backstop for the marker predicate: every marker written since
-/// issue #37 carries the placeholder content, so this list exists for
-/// legacy rows that lack it, and those predate the reasons issue #43
-/// adds ("file_too_large", "index_failed"). Nothing else in this module
-/// names a marker reason; the aggregation reads whatever key a row
-/// carries via json_each, so #43's reasons surface the moment any marker
-/// carries them. Whoever lands #43 should point this function at
-/// fold_models::SKIP_MARKER_REASONS and delete the local list; until
-/// then it stands as written.
+/// issue #37 carries the placeholder content, so this matters for legacy
+/// rows that lack it. Nothing else in this module names a marker reason;
+/// the aggregation reads whatever key a row carries via json_each.
+///
+/// Points at the canonical list (the #43 seam switchover), so a reason
+/// added to the indexer is matched here without a second edit.
 fn marker_reason_keys() -> &'static [&'static str] {
-    &["tiny_file", "binary_file", "no_chunks"]
+    &crate::models::SKIP_MARKER_REASONS
 }
 
 /// Reasons a client may report for a file it did not send (upload model).
