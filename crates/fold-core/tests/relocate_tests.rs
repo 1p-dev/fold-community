@@ -114,13 +114,14 @@ async fn create_local_project(pool: &DbPool, id: &str, slug: &str, root_path: &s
 }
 
 async fn build_test_state(pool: DbPool) -> AppState {
+    // new_unchecked: no eager connect (see file_access_tests.rs — the eager
+    // `new` hangs ~60s per test on a runner without Qdrant).
     let qdrant = Arc::new(
-        QdrantService::new(&fold_qdrant::QdrantConfig::new(
+        QdrantService::new_unchecked(&fold_qdrant::QdrantConfig::new(
             "http://localhost:6334",
             "test_",
         ))
-        .await
-        .expect("Failed to create Qdrant service"),
+        .expect("Failed to configure Qdrant client"),
     );
     let embeddings = Arc::new(
         EmbeddingService::new(

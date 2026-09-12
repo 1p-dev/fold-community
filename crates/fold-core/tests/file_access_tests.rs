@@ -135,13 +135,15 @@ fn create_test_files(dir: &TempDir) {
 }
 
 async fn build_test_state(pool: DbPool) -> AppState {
+    // new_unchecked: no eager connect. The eager `new` retries with backoff
+    // against localhost:6334, so on a runner without Qdrant every test in
+    // this target hung ~60s and failed; nothing here exercises vectors.
     let qdrant = Arc::new(
-        QdrantService::new(&fold_qdrant::QdrantConfig::new(
+        QdrantService::new_unchecked(&fold_qdrant::QdrantConfig::new(
             "http://localhost:6334",
             "test_",
         ))
-        .await
-        .expect("Failed to create Qdrant service"),
+        .expect("Failed to configure Qdrant client"),
     );
     let embeddings = Arc::new(
         EmbeddingService::new(

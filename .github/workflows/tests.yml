@@ -5,6 +5,13 @@ name: Tests
 #   gh workflow run Tests --ref <branch>
 on:
   workflow_dispatch:
+    inputs:
+      targets:
+        description: >-
+          Space-separated fold-core integration test target names (e.g.
+          "file_access_tests relocate_tests"). Empty runs the full workspace.
+        required: false
+        default: ''
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,5 +30,14 @@ jobs:
       # --no-fail-fast: without it a failing target hides every target
       # after it alphabetically — db_integration never ran in CI until
       # #46 made api_integration pass, masking a three-month-stale test.
+      # With `targets`, only those fold-core integration targets run —
+      # a lane check in minutes instead of the full workspace sequence.
       - name: Run test suites
-        run: cargo test --workspace --no-fail-fast
+        run: |
+          if [ -n "${{ inputs.targets }}" ]; then
+            args=""
+            for t in ${{ inputs.targets }}; do args="$args --test $t"; done
+            cargo test -p fold-core $args --no-fail-fast
+          else
+            cargo test --workspace --no-fail-fast
+          fi
