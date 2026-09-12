@@ -84,7 +84,7 @@ async fn main() -> Result<()> {
         state.events.clone(),
         config.storage.repos_path.clone().into(),
     );
-    let _job_worker_handle = job_worker.start().await;
+    let job_worker_handle = job_worker.start().await;
     tracing::info!("Background job worker started");
 
     // Start file watcher for local projects (unless disabled for network filesystems)
@@ -251,8 +251,55 @@ async fn main() -> Result<()> {
         tracing::info!("Running on HTTP (not HTTPS)");
     }
 
-    // Start HTTP server
-    axum::serve(listener, app).await?;
+    // Start HTTP server. SIGTERM and Ctrl-C stop the listener gracefully
+    // after the job worker has returned its running jobs to the queue
+    // (issue #49).
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal(job_worker_handle))
+        .await?;
+    tracing::info!("Fold server stopped");
 
     Ok(())
+}
+
+/// Resolve on SIGTERM or Ctrl-C, after returning this worker's running
+/// jobs to the queue (issue #49).
+///
+/// Docker and Kubernetes give a stopping container about ten seconds
+/// before they force-kill it. Before this, fold ignored the signal while a
+/// large file was chunking, was killed mid-pass, and the orphaned attempt
+/// came back as a retry that re-spent the summariser and had lost its
+/// failure markers. The yield is a single UPDATE, the listener then stops
+/// accepting and in-flight requests finish, so the process exits well
+/// inside the grace period and the next worker resumes the same jobs.
+async fn shutdown_signal(job_worker: services::JobWorkerHandle) {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::warn!(error = %e, "Cannot listen for Ctrl-C");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Cannot listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("Ctrl-C received, shutting down"),
+        _ = terminate => tracing::info!("SIGTERM received, shutting down"),
+    }
+
+    let yielded = job_worker.shutdown().await;
+    tracing::info!(yielded, "Job worker stopped; finishing in-flight requests");
 }

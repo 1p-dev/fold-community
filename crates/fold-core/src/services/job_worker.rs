@@ -2310,6 +2310,36 @@ impl JobWorker {
         *self.inner.running.write().await = false;
     }
 
+    /// Graceful shutdown (issue #49): stop claiming, then return every
+    /// attempt this worker owns to the queue so the process can exit at
+    /// once. Yielded jobs keep their identity, progress and retry count and
+    /// are resumed by the next worker. An in-flight task dies with the
+    /// process; its later retry, pause and completion writes are no-ops
+    /// because they are lock-guarded and the lock is gone, while a
+    /// progress write is keyed by id only and may still land, harmlessly,
+    /// before exit and is overwritten on resume. Without this, a watchdog's SIGTERM
+    /// force-killed fold mid-pass after Docker's grace period and the
+    /// orphaned attempt came back as a retry. Returns the number yielded.
+    pub async fn shutdown(&self) -> usize {
+        self.stop().await;
+        match db::yield_all_jobs_owned_by(&self.inner.db, &self.inner.worker_id).await {
+            Ok(ids) => {
+                if !ids.is_empty() {
+                    info!(
+                        count = ids.len(),
+                        jobs = ?ids,
+                        "Yielded running jobs back to the queue for shutdown"
+                    );
+                }
+                ids.len()
+            }
+            Err(e) => {
+                error!(error = %e, "Failed to yield running jobs during shutdown");
+                0
+            }
+        }
+    }
+
     /// Get current job worker status.
     pub async fn status(&self) -> JobWorkerStatus {
         JobWorkerStatus {
@@ -2330,6 +2360,12 @@ impl JobWorkerHandle {
     /// Stop the job worker.
     pub async fn stop(self) {
         self.worker.stop().await;
+    }
+
+    /// Graceful shutdown: stop claiming and yield this worker's running
+    /// jobs back to the queue (issue #49). Returns the number yielded.
+    pub async fn shutdown(&self) -> usize {
+        self.worker.shutdown().await
     }
 }
 

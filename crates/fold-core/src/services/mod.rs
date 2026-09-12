@@ -80,7 +80,7 @@ pub use indexer::{
     format_rebuild_requested, FileIndexError, IndexJobCheckpoint, IndexResult, IndexerService,
     ProgressCallback, INDEX_FORMAT_VERSION, MAX_FILE_ERROR_DETAILS,
 };
-pub use job_worker::JobWorker;
+pub use job_worker::{JobWorker, JobWorkerHandle};
 pub use linker::LinkerService;
 pub use llm::LlmService;
 pub use memory::{MemorySearchFilters, MemoryService};

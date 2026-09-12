@@ -628,6 +628,28 @@ pub async fn yield_job_owned(pool: &DbPool, job_id: &str, worker_id: &str) -> Re
     .map_err(Error::Database)
 }
 
+/// Return every attempt this worker owns to the queue, for a graceful
+/// shutdown (issue #49). The jobs become pending again with their
+/// identity, progress and retry count intact, so the next worker resumes
+/// them instead of treating the stop as a failed attempt. Returns the ids
+/// yielded.
+pub async fn yield_all_jobs_owned_by(pool: &DbPool, worker_id: &str) -> Result<Vec<String>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        r#"
+        UPDATE jobs SET
+            status = 'pending', locked_at = NULL, locked_by = NULL,
+            scheduled_at = NULL
+        WHERE status = 'running' AND locked_by = ?
+        RETURNING id
+        "#,
+    )
+    .bind(worker_id)
+    .fetch_all(pool)
+    .await
+    .map_err(Error::Database)?;
+    Ok(ids)
+}
+
 /// Schedule a job for retry with exponential backoff.
 pub async fn retry_job(pool: &DbPool, job_id: &str, error: &str) -> Result<Option<Job>> {
     // First, get the job to check retry count
@@ -2186,6 +2208,51 @@ mod tests {
             assert_eq!(JobType::from_str(jt.as_str()), Some(jt));
         }
         assert_eq!(JobType::HealEmbeddings.as_str(), "heal_embeddings");
+    }
+
+    /// Issue #49: a graceful shutdown returns only this worker's running
+    /// attempts to the queue, as pending, without touching other workers'
+    /// jobs or the yielded jobs' retry counts.
+    #[tokio::test]
+    async fn yield_all_jobs_owned_by_returns_only_this_workers_running_jobs() {
+        let pool = setup_test_db().await;
+        for id in ["job-a", "job-b", "job-c"] {
+            create_job(&pool, CreateJob::new(id.to_string(), JobType::IndexRepo))
+                .await
+                .unwrap();
+        }
+        assert!(claim_job_by_id(&pool, "job-a", "worker-1")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(claim_job_by_id(&pool, "job-b", "worker-2")
+            .await
+            .unwrap()
+            .is_some());
+        // job-c stays pending and unclaimed.
+
+        let mut yielded = yield_all_jobs_owned_by(&pool, "worker-1").await.unwrap();
+        yielded.sort();
+        assert_eq!(yielded, vec!["job-a".to_string()]);
+
+        let a = get_job(&pool, "job-a").await.unwrap();
+        assert_eq!(a.status, "pending");
+        assert!(a.locked_by.is_none());
+        assert!(a.locked_at.is_none());
+        assert_eq!(a.retry_count.unwrap_or(0), 0, "a yield is not a retry");
+
+        let b = get_job(&pool, "job-b").await.unwrap();
+        assert_eq!(b.status, "running");
+        assert_eq!(b.locked_by.as_deref(), Some("worker-2"));
+
+        let c = get_job(&pool, "job-c").await.unwrap();
+        assert_eq!(c.status, "pending");
+
+        // Nothing left to yield for worker-1; idempotent.
+        assert!(yield_all_jobs_owned_by(&pool, "worker-1")
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
