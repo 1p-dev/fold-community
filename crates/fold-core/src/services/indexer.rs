@@ -1424,20 +1424,44 @@ impl IndexerService {
             return Ok(false);
         }
 
+        // UTF-8 validation and the SHA-256 content hash both scan every
+        // byte of the file on the CPU. On the async runtime that scan
+        // occupies a worker thread, and with several multi-megabyte files
+        // in flight the runtime starves: on mai /health stopped answering
+        // and the container watchdog force-restarted fold mid-pass, which
+        // any K8s liveness probe reproduces (issue #49). Run the scan on
+        // the blocking pool; the bytes move in, the decoded string moves
+        // back out. A text file hashes its content (computed before any
+        // provider-backed path so a force job can resume the same file
+        // without repeating completed work); undecodable bytes hash raw,
+        // so the binary marker below is revisited only when the bytes
+        // change.
+        let (decoded, content_hash_value) =
+            tokio::task::spawn_blocking(move || match String::from_utf8(raw) {
+                Ok(content) => {
+                    let hash = Self::content_hash(&content);
+                    (Some(content), hash)
+                }
+                Err(err) => {
+                    let mut hasher = Sha256::new();
+                    hasher.update(err.as_bytes());
+                    (None, hex::encode(hasher.finalize()))
+                }
+            })
+            .await
+            .map_err(|e| {
+                Error::Internal(format!("Decode/hash task failed for {}: {}", rel_path, e))
+            })?;
+
         // Binary content that slipped past the extension ignores (e.g. a
         // Word backup with an unlisted extension, #41). Erroring here would
         // fail the file on every pass forever; mark it done like a tiny
         // file instead — skipped, excluded from search, revisited only when
         // its bytes change. The cache/db short-circuit keeps the marker
         // from being rewritten on every scan.
-        let content = match String::from_utf8(raw) {
-            Ok(content) => content,
-            Err(err) => {
-                let content_hash_value = {
-                    let mut hasher = Sha256::new();
-                    hasher.update(err.as_bytes());
-                    hex::encode(hasher.finalize())
-                };
+        let content = match decoded {
+            Some(content) => content,
+            None => {
                 let memory_id = Self::path_hash(&project.slug, &rel_path);
                 {
                     let hashes = self.file_hashes.read().await;
@@ -1477,9 +1501,6 @@ impl IndexerService {
             }
         };
 
-        // Calculate content hash before any provider-backed path so a force
-        // job can resume the same file without repeating completed work.
-        let content_hash_value = Self::content_hash(&content);
         if let Some(checkpoint) = checkpoint {
             if crate::db::is_job_item_checkpointed(
                 &checkpoint.db,
@@ -2108,7 +2129,24 @@ impl IndexerService {
             "MEMORY_PROFILE: before chunking"
         );
         let chunk_start = std::time::Instant::now();
-        let mut code_chunks = self.chunker.chunk(content, language);
+        // Chunking is CPU-bound and proportional to file size. Under the
+        // 25 MB cap (#43) several multi-megabyte files can chunk at once;
+        // on mai that pinned every runtime worker, /health starved, the
+        // healthcheck failed three times and the container watchdog
+        // force-restarted fold mid-pass (issue #49). Run it on the
+        // blocking pool so the runtime stays responsive whatever the file
+        // sizes and concurrency. The content clone is transient and small
+        // next to the owned copies the chunker produces anyway.
+        let mut code_chunks = {
+            let chunker = Arc::clone(&self.chunker);
+            let content_owned = content.to_string();
+            let language_owned = language.to_string();
+            tokio::task::spawn_blocking(move || chunker.chunk(&content_owned, &language_owned))
+                .await
+                .map_err(|e| {
+                    Error::Internal(format!("Chunking task failed for {}: {}", rel_path, e))
+                })?
+        };
         let chunk_ms = chunk_start.elapsed().as_millis() as u64;
         if code_chunks.is_empty() {
             // The file passed min_file_chars, so it has real content even
