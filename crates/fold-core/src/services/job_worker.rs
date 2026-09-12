@@ -1711,14 +1711,16 @@ impl JobWorker {
                     .await?;
                 }
 
-                // What the large files actually cost, next to the estimate
-                // logged before the pass started (#43).
-                for large in &result.large_files {
+                // The large files this pass actually indexed, with the
+                // estimate that was logged before it started (#43). The
+                // pricing list also holds large files change detection
+                // skipped; those are not reported as indexed.
+                for large in result.large_files.iter().filter(|l| l.indexed) {
                     self.log_job(
                         job_id,
                         LogLevel::Info,
                         &format!(
-                            "Indexed large file {} ({} bytes): about {} chunks, {} summariser input tokens",
+                            "Indexed large file {} ({} bytes): roughly {} chunks, about {} summariser input tokens",
                             large.path, large.bytes, large.chunks, large.summary_input_tokens
                         ),
                     )

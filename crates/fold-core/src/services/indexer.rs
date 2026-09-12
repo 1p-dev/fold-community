@@ -89,9 +89,10 @@ use super::{ChunkerService, FoldStorageService, LinkerService, LlmService, Memor
 
 /// The size cap Fold shipped with before it became configurable (#43).
 ///
-/// No longer enforced — `Project::effective_max_file_bytes` is. It stays as
-/// the threshold for "this file is big enough that its cost is worth
-/// stating up front", so raising the cap tells you what you bought.
+/// No longer enforced — `crate::config::effective_max_file_bytes` (given
+/// the project's `max_file_bytes`) is. It stays as the threshold for "this
+/// file is big enough that its cost is worth stating up front", so raising
+/// the cap tells you what you bought.
 pub const LEGACY_MAX_FILE_SIZE: u64 = 2_000_000;
 
 /// The chunk count and summariser input a file of `bytes` implies.
@@ -106,11 +107,27 @@ pub struct IndexCostEstimate {
 
 /// Estimate what summarising a file of `bytes` will cost, before spending it.
 ///
-/// An upper bound by design. Chunks are counted at the byte budget's
-/// stride, which is what a single-line export or a minified asset actually
-/// produces; a semantic splitter usually finds a boundary sooner, so real
-/// files land at or under this. Tokens use the conventional four-bytes-a-
-/// token ratio over the prompted content.
+/// Size-only, so it never reads the file. `chunks` is an approximation
+/// with a known direction of error per chunking path, not a bound. It
+/// counts chunks at the byte budget's stride, which is exactly what a
+/// single-line export or minified asset produces. Content with many short
+/// lines runs HIGHER, because line chunking cuts every `line_chunk_size`
+/// lines and only the byte budget caps a chunk from above; a 2.2 MB
+/// pretty-printed JSON file measured 238 against an estimate of 146 (#43).
+/// Prose and markdown can run LOWER, because text-splitter targets
+/// 4000..16000 characters with no overlap. The only relation that always
+/// holds is the one the test asserts: `chunks * max_chunk_bytes >= bytes`.
+///
+/// `summary_input_tokens` holds across the line and byte paths. Prompted
+/// bytes are the file size times one plus the overlap fraction whatever
+/// the cutting strategy, and those two strategies share that fraction by
+/// construction: `line_overlap / line_chunk_size` is 20/400 and
+/// `byte_overlap / max_chunk_bytes` is 800/16000, both 5%. Whoever changes
+/// one overlap without the other decouples the token figure from the line
+/// path. Text-splitter has no overlap, so for prose and markdown the token
+/// figure overstates by about that 5%: the safe direction for a cost
+/// warning, and deliberate. Tokens use the conventional four-bytes-a-token
+/// ratio.
 pub fn estimate_index_cost(bytes: u64) -> IndexCostEstimate {
     let indexing = &crate::config::config().indexing;
     let budget = indexing.max_chunk_bytes.max(1) as u64;
@@ -132,8 +149,15 @@ pub struct LargeFileCost {
     /// Path relative to the project root.
     pub path: String,
     pub bytes: u64,
+    /// Chunk estimate (see [`estimate_index_cost`] for its error direction).
     pub chunks: u64,
     pub summary_input_tokens: u64,
+    /// Set after the walk: true only when this pass actually indexed the
+    /// file. The pricing list is built before change detection runs, so an
+    /// unchanged file is priced but never read; the completion log must not
+    /// claim it was indexed (#43).
+    #[serde(default)]
+    pub indexed: bool,
 }
 
 /// Price every file in the walk that is over [`LEGACY_MAX_FILE_SIZE`] and
@@ -163,6 +187,7 @@ async fn large_file_costs(
             bytes,
             chunks: estimate.chunks,
             summary_input_tokens: estimate.summary_input_tokens,
+            indexed: false,
         });
     }
     costs.sort_by(|a, b| b.bytes.cmp(&a.bytes));
@@ -824,8 +849,14 @@ impl IndexerService {
                 .iter()
                 .map(|f| f.summary_input_tokens)
                 .sum();
+            // Priced from size alone, before change detection: an unchanged
+            // large file is counted here but skipped by the walk, and the
+            // chunk figure is an approximation (short-line content runs
+            // higher, prose can run lower). The token figure is what the
+            // summariser bill scales with.
             let message = format!(
-                "{} file(s) over {} MB will be indexed: about {} chunks and {} summariser input tokens.                  Largest: {}",
+                "{} file(s) over {} MB will be summarised if all are new or changed: about {} chunks \
+                 (content with many short lines runs higher) and about {} summariser input tokens. Largest: {}",
                 stats.large_files.len(),
                 LEGACY_MAX_FILE_SIZE / 1_000_000,
                 chunks,
@@ -887,6 +918,14 @@ impl IndexerService {
                 }),
         );
 
+        // Which of the priced large files this pass actually indexes, by
+        // relative path; marked onto stats.large_files after the walk.
+        let large_paths: Arc<std::collections::HashSet<String>> =
+            Arc::new(stats.large_files.iter().map(|f| f.path.clone()).collect());
+        let large_indexed = Arc::new(std::sync::Mutex::new(
+            std::collections::HashSet::<String>::new(),
+        ));
+
         // Use atomic counters for thread-safe stats
         let indexed_count = Arc::new(AtomicUsize::new(0));
         let skipped_count = Arc::new(AtomicUsize::new(0));
@@ -926,6 +965,8 @@ impl IndexerService {
                 let checkpoint = checkpoint.clone();
                 let git_dates = git_dates.clone();
                 let embeddings_stalled = Arc::clone(&embeddings_stalled);
+                let large_paths = Arc::clone(&large_paths);
+                let large_indexed = Arc::clone(&large_indexed);
 
                 async move {
                     // Check cancellation before processing each file
@@ -960,6 +1001,12 @@ impl IndexerService {
                         Ok(indexed) => {
                             if indexed {
                                 indexed_count.fetch_add(1, Ordering::Relaxed);
+                                if !large_paths.is_empty() {
+                                    let rel = IndexerService::relative_path(&root, &file_path);
+                                    if large_paths.contains(&rel) {
+                                        large_indexed.lock().unwrap().insert(rel);
+                                    }
+                                }
                             } else {
                                 skipped_count.fetch_add(1, Ordering::Relaxed);
                             }
@@ -1027,6 +1074,12 @@ impl IndexerService {
         stats.errors = error_count.load(Ordering::Relaxed);
         stats.errors_previously_known = known_error_count.load(Ordering::Relaxed);
         stats.error_details = std::mem::take(&mut *error_details.lock().unwrap());
+        {
+            let indexed = large_indexed.lock().unwrap();
+            for large in &mut stats.large_files {
+                large.indexed = indexed.contains(&large.path);
+            }
+        }
 
         // A sustained embedding outage stops the pass. Completed files are
         // durable (change detection skips them on the next attempt), the
@@ -2641,10 +2694,27 @@ mod tests {
 
     // ── Oversize files and their cost (issue #43) ───────────────────
 
-    /// The estimate is what an operator sees before raising the cap, so it
-    /// must be an upper bound and never zero for a real file.
+    /// The size-only estimate accounts for every byte at the budget and is
+    /// never zero for a real file; the token figure is what the bill scales
+    /// with (#43).
     #[test]
-    fn cost_estimate_scales_with_size_and_never_underreports() {
+    fn cost_estimate_accounts_for_every_byte_and_scales_with_size() {
+        // The chunk figure accounts for the whole file at the byte budget:
+        // chunks * max_chunk_bytes >= bytes. That is the only relation it
+        // guarantees; it is neither a ceiling nor a floor on the real chunk
+        // count, whose direction depends on the chunking path (#43).
+        let budget = crate::config::config().indexing.max_chunk_bytes.max(1) as u64;
+        for bytes in [1_000u64, 2_210_782, 2_441_154, 40_800_000] {
+            let est = estimate_index_cost(bytes);
+            assert!(
+                est.chunks.saturating_mul(budget) >= bytes,
+                "whole-file relation violated for {} bytes: {} chunks x {} budget",
+                bytes,
+                est.chunks,
+                budget
+            );
+        }
+
         let small = estimate_index_cost(1_000);
         assert_eq!(small.chunks, 1, "a small file is one chunk");
         assert!(small.summary_input_tokens > 0);
