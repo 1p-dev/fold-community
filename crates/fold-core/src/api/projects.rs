@@ -847,8 +847,9 @@ pub struct IndexJobSummary {
 #[derive(Debug, Serialize)]
 pub struct ProjectIndexHealth {
     /// "degraded" while any file failed indexing, any file was skipped as
-    /// oversize, or the latest index or reindex attempt reported failures;
-    /// "healthy" otherwise.
+    /// oversize, or the most recent finished index or reindex attempt
+    /// reported failures (an attempt still running is not judged until it
+    /// ends); "healthy" otherwise.
     pub verdict: IndexHealthVerdict,
     /// files_indexed + files_skipped + files_failed.
     pub files_seen: u64,
@@ -1432,8 +1433,8 @@ fn index_job_summary(job: crate::db::Job) -> IndexJobSummary {
 /// skips, and the jobs table. Reasons are read from whatever the rows
 /// carry, so reasons added later (issue #43) appear here unchanged. The
 /// verdict degrades on recorded failures, on oversize skips, and on
-/// failures reported by the latest index or reindex attempt, which covers
-/// files that failed without leaving a marker.
+/// failures reported by the most recent finished index or reindex attempt
+/// (issue #51), which covers files that failed without leaving a marker.
 async fn project_index_health(
     db: &crate::db::DbPool,
     project_id: &str,
@@ -1503,10 +1504,22 @@ async fn project_index_health(
     .map(index_job_summary)
     .collect();
 
+    // Issue #51: judge only the most recent FINISHED attempt. Before this
+    // the leg degraded when either of the two latest jobs had failures,
+    // so a clean full reindex could never clear a verdict pinned by an
+    // older incremental job that failed, and polled verdicts went stale.
+    // An attempt still pending or running has not reported yet: it is not
+    // judged until it finishes, so the verdict neither flips early nor
+    // loses the last finished outcome while a reindex is in flight. On
+    // equal timestamps the reindex is taken (it is later in the chain and
+    // max_by_key keeps the last maximum).
     let last_attempt_failed = last_index_job
         .iter()
         .chain(last_reindex_job.iter())
-        .any(|job| job.failed > 0 || job.status == "failed");
+        .filter(|job| matches!(job.status.as_str(), "completed" | "failed"))
+        .max_by_key(|job| job.completed_at.unwrap_or(job.created_at))
+        .map(|job| job.failed > 0 || job.status == "failed")
+        .unwrap_or(false);
     let verdict = if files_failed > 0 || oversize > 0 || last_attempt_failed {
         IndexHealthVerdict::Degraded
     } else {
@@ -5230,6 +5243,88 @@ mod tests {
         .unwrap();
         let health = project_index_health(&pool, "proj-fail", 0, 10).await.unwrap();
         assert_eq!(health.verdict, IndexHealthVerdict::Degraded);
+    }
+
+    /// Issue #51: the last-attempt leg judges the most recent finished
+    /// attempt only. A clean full reindex supersedes an older incremental
+    /// job that failed; a newer failed attempt of either type degrades
+    /// again; an attempt still running is not judged until it finishes.
+    /// One project per scenario, so "latest job of type" never depends on
+    /// same-second creation order.
+    #[tokio::test]
+    async fn index_health_verdict_follows_the_most_recent_finished_attempt() {
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        crate::db::migrate(&pool).await.unwrap();
+
+        async fn job(
+            pool: &crate::db::DbPool,
+            project: &str,
+            id: &str,
+            kind: crate::db::JobType,
+            status: &str,
+            failed: i32,
+            completed_at: Option<&str>,
+        ) {
+            crate::db::create_job(
+                pool,
+                crate::db::CreateJob::new(id.to_string(), kind).with_project(project),
+            )
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE jobs SET status = ?, failed_items = ?, completed_at = ? WHERE id = ?",
+            )
+            .bind(status)
+            .bind(failed)
+            .bind(completed_at)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        use crate::db::JobType::{IndexRepo, ReindexRepo};
+
+        // Today's shape on 1p-dev: an incremental job from July
+        // failed one file and left no marker, then a clean full reindex
+        // ran months later. Healthy, and the stale job is still reported.
+        seed_health_project(&pool, "p-stale").await;
+        job(&pool, "p-stale", "stale-index", IndexRepo, "completed", 1, Some("2026-07-23 14:28:59")).await;
+        job(&pool, "p-stale", "clean-reindex", ReindexRepo, "completed", 0, Some("2026-09-12 19:36:38")).await;
+        let health = project_index_health(&pool, "p-stale", 0, 10).await.unwrap();
+        assert_eq!(health.verdict, IndexHealthVerdict::Healthy);
+        assert_eq!(health.last_index_job.as_ref().unwrap().failed, 1);
+
+        // Inverse: a newer incremental job that fails degrades again.
+        seed_health_project(&pool, "p-newer-index").await;
+        job(&pool, "p-newer-index", "old-reindex", ReindexRepo, "completed", 0, Some("2026-09-12 19:36:38")).await;
+        job(&pool, "p-newer-index", "newer-index", IndexRepo, "completed", 1, Some("2026-09-12 19:39:51")).await;
+        let health = project_index_health(&pool, "p-newer-index", 0, 10).await.unwrap();
+        assert_eq!(health.verdict, IndexHealthVerdict::Degraded);
+
+        // Inverse: a newer reindex that errored into failed status degrades.
+        seed_health_project(&pool, "p-newer-reindex").await;
+        job(&pool, "p-newer-reindex", "old-index", IndexRepo, "completed", 0, Some("2026-09-12 19:36:38")).await;
+        job(&pool, "p-newer-reindex", "failed-reindex", ReindexRepo, "failed", 0, Some("2026-09-12 20:00:00")).await;
+        let health = project_index_health(&pool, "p-newer-reindex", 0, 10).await.unwrap();
+        assert_eq!(health.verdict, IndexHealthVerdict::Degraded);
+
+        // In flight: a reindex still running is not judged. The verdict
+        // keeps the last finished outcome (the stale failure) until the
+        // reindex completes clean, then flips.
+        seed_health_project(&pool, "p-running").await;
+        job(&pool, "p-running", "stale-index-2", IndexRepo, "completed", 1, Some("2026-07-23 14:28:59")).await;
+        job(&pool, "p-running", "running-reindex", ReindexRepo, "running", 0, None).await;
+        let health = project_index_health(&pool, "p-running", 0, 10).await.unwrap();
+        assert_eq!(health.verdict, IndexHealthVerdict::Degraded);
+        sqlx::query(
+            "UPDATE jobs SET status = 'completed', completed_at = '2026-09-12 20:10:00' \
+             WHERE id = 'running-reindex'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let health = project_index_health(&pool, "p-running", 0, 10).await.unwrap();
+        assert_eq!(health.verdict, IndexHealthVerdict::Healthy);
     }
 
     #[test]
