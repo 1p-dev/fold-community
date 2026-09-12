@@ -927,6 +927,14 @@ pub struct ProjectStatusResponse {
 }
 
 /// The latest heal_embeddings job for a project.
+///
+/// Deliberately carries no error text (issue #47, same rule as
+/// [`IndexJobSummary`]): raw job errors can embed provider detail,
+/// credentials included, and this endpoint is readable by every project
+/// member. Failure is signalled by the status string and the failed
+/// count; the full error stays on the job endpoints with their own
+/// access rules. `result` is safe: it is the structured
+/// `HealProjectReport` counts, never provider output.
 #[derive(Debug, Serialize)]
 pub struct ProjectHealStatus {
     pub job_id: String,
@@ -943,7 +951,6 @@ pub struct ProjectHealStatus {
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
-    pub error: Option<String>,
 }
 
 /// Project identification info.
@@ -1060,6 +1067,12 @@ pub struct JobTypeCounts {
 }
 
 /// Recent job info.
+///
+/// Deliberately carries no error text (issue #47, same rule as
+/// [`IndexJobSummary`]): raw job errors can embed provider detail,
+/// credentials included, and the status endpoint is readable by every
+/// project member. Failure is signalled by the status string; the full
+/// error stays on the job endpoints with their own access rules.
 #[derive(Debug, Serialize)]
 pub struct RecentJob {
     pub id: String,
@@ -1068,7 +1081,6 @@ pub struct RecentJob {
     pub progress: Option<u32>,
     pub created_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
-    pub error: Option<String>,
 }
 
 /// Filesystem statistics (for local projects).
@@ -2917,7 +2929,6 @@ async fn get_project_status(
                 progress,
                 created_at: parse_datetime(&j.created_at),
                 completed_at: j.completed_at.map(|s| parse_datetime(&s)),
-                error: j.error,
             }
         })
         .collect();
@@ -3106,7 +3117,6 @@ async fn get_project_status(
         created_at: parse_datetime(&j.created_at),
         started_at: j.started_at.map(|s| parse_datetime(&s)),
         completed_at: j.completed_at.map(|s| parse_datetime(&s)),
-        error: j.error,
     });
 
     Ok(Json(ProjectStatusResponse {

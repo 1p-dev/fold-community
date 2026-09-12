@@ -1233,6 +1233,87 @@ async fn project_health_never_exposes_raw_job_or_provider_errors() {
     }
 }
 
+/// Sibling of the health leak test above (issue #47): the project status
+/// endpoint (RecentJob rows and the heal status shape) and the project
+/// detail response must not serialise raw job error or last_error text
+/// either. Both are readable by every project member; provider error
+/// strings can embed credentials.
+#[tokio::test]
+async fn project_status_and_detail_never_expose_raw_job_or_provider_errors() {
+    let (server, pool) = build_test_app().await;
+    let project_id = create_test_project(&pool, "safe-status", "Safe Status").await;
+    let token = create_test_token(&pool, "test-user", None).await;
+
+    // A failed index job with planted secrets in both error columns
+    // (lands in recent_jobs on the status response).
+    let index_job = uuid::Uuid::new_v4().to_string();
+    db::create_job(
+        &pool,
+        db::CreateJob::new(index_job.clone(), db::JobType::IndexRepo).with_project(&project_id),
+    )
+    .await
+    .unwrap();
+    // A failed heal job with planted secrets (lands in the heal status
+    // shape on the status response).
+    let heal_job = uuid::Uuid::new_v4().to_string();
+    db::create_job(
+        &pool,
+        db::CreateJob::new(heal_job.clone(), db::JobType::HealEmbeddings).with_project(&project_id),
+    )
+    .await
+    .unwrap();
+    for job_id in [&index_job, &heal_job] {
+        sqlx::query(
+            r#"
+            UPDATE jobs
+            SET status = 'failed', completed_at = datetime('now'),
+                error = 'Gemini credential abc-secret failed',
+                last_error = 'OpenAI upstream exposed-sensitive-detail'
+            WHERE id = ?
+            "#,
+        )
+        .bind(job_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let response = server
+        .get(&format!("/projects/{project_id}/status"))
+        .add_header(AUTHORIZATION, bearer_auth(&token))
+        .await;
+    response.assert_status_ok();
+    let body: Value = response.json();
+    // Failure still signalled by status strings and counts.
+    assert!(body["recent_jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|job| job["status"] == "failed"));
+    assert_eq!(body["heal"]["status"], "failed");
+    let serialised = serde_json::to_string(&body).unwrap().to_ascii_lowercase();
+    for secret_or_provider in ["gemini", "openai", "abc-secret", "sensitive-detail"] {
+        assert!(
+            !serialised.contains(secret_or_provider),
+            "status response leaked {secret_or_provider}"
+        );
+    }
+
+    let response = server
+        .get(&format!("/projects/{project_id}"))
+        .add_header(AUTHORIZATION, bearer_auth(&token))
+        .await;
+    response.assert_status_ok();
+    let body: Value = response.json();
+    let serialised = serde_json::to_string(&body).unwrap().to_ascii_lowercase();
+    for secret_or_provider in ["gemini", "openai", "abc-secret", "sensitive-detail"] {
+        assert!(
+            !serialised.contains(secret_or_provider),
+            "project detail response leaked {secret_or_provider}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn project_pause_rejects_a_non_future_until() {
     let (server, pool) = build_test_app().await;
