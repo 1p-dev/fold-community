@@ -20,5 +20,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # --no-fail-fast: without it a failing target hides every target
+      # after it alphabetically — db_integration never ran in CI until
+      # #46 made api_integration pass, masking a three-month-stale test.
       - name: Run test suites
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast

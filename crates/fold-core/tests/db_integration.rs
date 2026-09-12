@@ -1326,7 +1326,7 @@ async fn test_link_graph_traversal() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_link_duplicate_error() -> Result<()> {
+async fn test_link_duplicate_is_idempotent() -> Result<()> {
     let pool = setup_test_db_with_project().await;
 
     // Create memories
@@ -1372,8 +1372,14 @@ async fn test_link_duplicate_error() -> Result<()> {
     )
     .await?;
 
-    // Try to create duplicate link (same endpoints and type)
-    let result = db::create_link(
+    // A duplicate (same endpoints and type) is idempotent since 9e8cde5:
+    // create_link upserts on (source_id, target_id, link_type) and returns
+    // the existing row, coalescing in any newly supplied confidence/context.
+    // This test asserted Err(AlreadyExists) for three months while dead
+    // behind cargo test's fail-fast wall (api_integration always failed
+    // first in CI); rewritten to assert the real contract when #46 made
+    // the suite reach this target.
+    let existing = db::create_link(
         &pool,
         db::CreateLink {
             id: "link-2".to_string(),
@@ -1382,16 +1388,21 @@ async fn test_link_duplicate_error() -> Result<()> {
             target_id: "mem-2".to_string(),
             link_type: db::LinkType::References,
             created_by: db::LinkCreator::User,
-            confidence: None,
-            context: None,
+            confidence: Some(0.9),
+            context: Some("second sighting".to_string()),
             change_type: None,
             additions: None,
             deletions: None,
         },
     )
-    .await;
+    .await?;
 
-    assert!(matches!(result, Err(Error::AlreadyExists(_))));
+    assert_eq!(existing.id, "link-1", "duplicate returns the existing link");
+    assert_eq!(existing.confidence, Some(0.9), "new confidence coalesced in");
+    assert_eq!(existing.context.as_deref(), Some("second sighting"));
+
+    let all = db::list_project_links(&pool, "proj-1", 10, 0).await?;
+    assert_eq!(all.len(), 1, "no second row created");
 
     Ok(())
 }
