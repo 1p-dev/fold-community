@@ -10,7 +10,8 @@
 //! - DELETE /projects/:id - Delete project
 //! - PUT /projects/:id/pause - Pause project work
 //! - DELETE /projects/:id/pause - Resume project work
-//! - GET /projects/:id/health - Get fast project health
+//! - GET /projects/:id/health - Get fast project health, including index health
+//! - POST /projects/:id/files/skipped - Record client-reported skipped files
 //! - GET /projects/:id/token-usage - Get daily project token usage
 //! - GET /projects/:id/jobs/:job_id/token-usage - Get durable usage for one job
 
@@ -167,6 +168,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/:id/heal", post(heal_project))
         .route("/:id/sync", post(sync_project))
         .route("/:id/sync-commits", post(sync_commits))
+        .route("/:id/files/skipped", post(report_skipped_files))
         .route("/:id/notify-changes", post(notify_changes))
         .route("/:id/relocate", post(relocate_project))
         .route(
@@ -624,6 +626,11 @@ pub struct ProjectHealthQuery {
     pub until: Option<DateTime<Utc>>,
     /// Token-usage range shorthand. Supplying it implies `include_usage=true`.
     pub range: Option<TokenUsageRangePreset>,
+    /// Pagination offset into the unindexed-file list of the index block.
+    #[serde(default)]
+    pub files_offset: u32,
+    /// Page size for the unindexed-file list (default 50, max 200).
+    pub files_limit: Option<u32>,
 }
 
 /// Stable, consumer-facing project activity.
@@ -739,9 +746,122 @@ pub struct ProjectHealthResponse {
     pub queue: ProjectHealthQueue,
     pub indexing: ProjectIndexingHealth,
     pub errors: ProjectHealthErrors,
+    /// Per-project index health: what the index holds, what it does not,
+    /// and why (issue #44).
+    pub index: ProjectIndexHealth,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_usage: Option<crate::db::ProjectTokenUsageRange>,
     pub checked_at: DateTime<Utc>,
+}
+
+// ============================================================================
+// Index Health Types (issue #44)
+// ============================================================================
+
+/// Verdict over the index-health record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexHealthVerdict {
+    Healthy,
+    Degraded,
+}
+
+/// A file the index does not contain, with the recorded reason.
+#[derive(Debug, Serialize)]
+pub struct UnindexedFileEntry {
+    /// Path relative to the project root, forward slashes.
+    pub path: String,
+    /// Size in bytes when the skip record carries one: $.file_size on
+    /// issue #43 oversize markers, the reported size on client rows.
+    /// Older markers read as null.
+    pub size: Option<u64>,
+    /// Reason string as recorded. Indexer markers use "tiny_file",
+    /// "binary_file", "no_chunks" and, once issue #43 lands,
+    /// "file_too_large" and "index_failed"; client reports may also use
+    /// "summary_failed", "embedding_failed" and "excluded_by_pattern".
+    pub reason: String,
+    /// Failure stage for failed files: an index_failed marker's
+    /// failure_stage ("summary", "embedding", "vector_store", "storage",
+    /// "other"), or the stage a client-reported reason names. Null for
+    /// deliberate skips and stage-less records.
+    pub failure_stage: Option<String>,
+    /// True when the next indexing pass retries the file on its own:
+    /// index_failed markers store no content hash, so the next pass picks
+    /// the file up again. Settled skips and client reports read false.
+    pub transient: bool,
+    /// When the file was last seen and left out: the marker's update time,
+    /// or when the client reported the skip.
+    pub last_attempt: DateTime<Utc>,
+    /// Job that recorded the skip, when the record carries one.
+    pub job_id: Option<String>,
+    /// "indexer" for skip markers, "client" for reported skips.
+    pub origin: String,
+}
+
+/// One page of the unindexed-file list, ordered by path.
+#[derive(Debug, Serialize)]
+pub struct UnindexedFilesPage {
+    pub files: Vec<UnindexedFileEntry>,
+    pub total: u64,
+    pub offset: u32,
+    pub limit: u32,
+}
+
+/// Compact view of one job for the index-health report.
+///
+/// Deliberately carries no error or last_error text: raw job errors can
+/// embed provider detail, credentials included, and this endpoint is
+/// readable by every project member. Failure is signalled by the status
+/// string and the failed count only; the full error stays on the job
+/// endpoints with their own access rules.
+#[derive(Debug, Serialize)]
+pub struct IndexJobSummary {
+    pub id: String,
+    pub status: String,
+    pub processed: i32,
+    pub failed: i32,
+    pub total: Option<i32>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// Per-project index health, derived from skip markers, client-reported
+/// skips and job history (issue #44). No filesystem walks: files_seen is
+/// the union of what the index holds and what the records say was left
+/// out, so a file nothing ever recorded is not counted.
+#[derive(Debug, Serialize)]
+pub struct ProjectIndexHealth {
+    /// "degraded" while any file failed indexing, any file was skipped as
+    /// oversize, or the latest index or reindex attempt reported failures;
+    /// "healthy" otherwise.
+    pub verdict: IndexHealthVerdict,
+    /// files_indexed + files_skipped + files_failed.
+    pub files_seen: u64,
+    /// Distinct files with real indexed rows.
+    pub files_indexed: u64,
+    /// Files deliberately left out (tiny, binary, no chunks, oversize,
+    /// excluded by pattern, and any reason this build does not know yet).
+    pub files_skipped: u64,
+    /// Files that should be in the index and are not: index_failed
+    /// markers, plus client-reported summary_failed, embedding_failed and
+    /// index_failed.
+    pub files_failed: u64,
+    /// Unindexed-file counts keyed by recorded reason, skips and failures
+    /// together.
+    pub unindexed_by_reason: std::collections::HashMap<String, u64>,
+    /// Failed-file counts keyed by failure stage ("summary", "embedding",
+    /// "vector_store", "storage", "other"; "unknown" for records carrying
+    /// no stage). Sums to files_failed.
+    pub failed_by_stage: std::collections::HashMap<String, u64>,
+    /// Paged list of the files behind those counts.
+    pub unindexed_files: UnindexedFilesPage,
+    /// Latest index_repo job, any status.
+    pub last_index_job: Option<IndexJobSummary>,
+    /// Latest reindex_repo job, any status.
+    pub last_reindex_job: Option<IndexJobSummary>,
+    /// Recent heal_embeddings jobs, newest first (issue #42).
+    pub heal_history: Vec<IndexJobSummary>,
 }
 
 /// Response from requesting a project pause.
@@ -1260,6 +1380,133 @@ fn project_health_description(status: ProjectHealthStatus) -> &'static str {
     }
 }
 
+/// Default and maximum page sizes for the unindexed-file list.
+const UNINDEXED_FILES_DEFAULT_LIMIT: u32 = 50;
+const UNINDEXED_FILES_MAX_LIMIT: u32 = 200;
+
+/// Maximum files accepted in one client skip report.
+const MAX_REPORTED_SKIPS_PER_REQUEST: usize = 1000;
+
+fn index_job_summary(job: crate::db::Job) -> IndexJobSummary {
+    IndexJobSummary {
+        id: job.id,
+        status: job.status,
+        processed: job.processed_items,
+        failed: job.failed_items,
+        total: job.total_items,
+        created_at: parse_datetime(&job.created_at),
+        started_at: job.started_at.as_deref().map(parse_datetime),
+        completed_at: job.completed_at.as_deref().map(parse_datetime),
+    }
+}
+
+/// Build the per-project index-health block (issue #44).
+///
+/// Derived entirely from existing rows: skip markers, client-reported
+/// skips, and the jobs table. Reasons are read from whatever the rows
+/// carry, so reasons added later (issue #43) appear here unchanged. The
+/// verdict degrades on recorded failures, on oversize skips, and on
+/// failures reported by the latest index or reindex attempt, which covers
+/// files that failed without leaving a marker.
+async fn project_index_health(
+    db: &crate::db::DbPool,
+    project_id: &str,
+    files_offset: u32,
+    files_limit: u32,
+) -> Result<ProjectIndexHealth> {
+    let files_indexed =
+        u64::try_from(crate::db::count_indexed_files(db, project_id).await?).unwrap_or_default();
+
+    let mut unindexed_by_reason = std::collections::HashMap::new();
+    let mut failed_by_stage = std::collections::HashMap::new();
+    let mut files_skipped = 0u64;
+    let mut files_failed = 0u64;
+    let mut oversize = 0u64;
+    for group in crate::db::count_unindexed_files_by_reason(db, project_id).await? {
+        let count = u64::try_from(group.count).unwrap_or_default();
+        if crate::db::is_failure_reason(&group.reason) {
+            files_failed += count;
+            let stage = group.failure_stage.unwrap_or_else(|| "unknown".to_string());
+            *failed_by_stage.entry(stage).or_insert(0) += count;
+        } else {
+            files_skipped += count;
+        }
+        if group.reason == "file_too_large" {
+            oversize += count;
+        }
+        *unindexed_by_reason.entry(group.reason).or_insert(0) += count;
+    }
+    let total_unindexed = files_skipped + files_failed;
+
+    let files = crate::db::list_unindexed_files(
+        db,
+        project_id,
+        i64::from(files_limit),
+        i64::from(files_offset),
+    )
+    .await?
+    .into_iter()
+    .map(|row| UnindexedFileEntry {
+        path: row.path,
+        size: row.size_bytes.and_then(|value| u64::try_from(value).ok()),
+        transient: row.origin == "indexer" && crate::db::is_transient_reason(&row.reason),
+        reason: row.reason,
+        failure_stage: row.failure_stage,
+        last_attempt: parse_datetime(&row.last_attempt),
+        job_id: row.job_id,
+        origin: row.origin,
+    })
+    .collect();
+
+    let last_index_job =
+        crate::db::get_latest_project_job_of_type(db, project_id, crate::db::JobType::IndexRepo)
+            .await?
+            .map(index_job_summary);
+    let last_reindex_job =
+        crate::db::get_latest_project_job_of_type(db, project_id, crate::db::JobType::ReindexRepo)
+            .await?
+            .map(index_job_summary);
+    let heal_history: Vec<IndexJobSummary> = crate::db::list_project_jobs_of_type(
+        db,
+        project_id,
+        crate::db::JobType::HealEmbeddings,
+        10,
+    )
+    .await?
+    .into_iter()
+    .map(index_job_summary)
+    .collect();
+
+    let last_attempt_failed = last_index_job
+        .iter()
+        .chain(last_reindex_job.iter())
+        .any(|job| job.failed > 0 || job.status == "failed");
+    let verdict = if files_failed > 0 || oversize > 0 || last_attempt_failed {
+        IndexHealthVerdict::Degraded
+    } else {
+        IndexHealthVerdict::Healthy
+    };
+
+    Ok(ProjectIndexHealth {
+        verdict,
+        files_seen: files_indexed + total_unindexed,
+        files_indexed,
+        files_skipped,
+        files_failed,
+        unindexed_by_reason,
+        failed_by_stage,
+        unindexed_files: UnindexedFilesPage {
+            files,
+            total: total_unindexed,
+            offset: files_offset,
+            limit: files_limit,
+        },
+        last_index_job,
+        last_reindex_job,
+        heal_history,
+    })
+}
+
 // ============================================================================
 // Handlers
 // ============================================================================
@@ -1377,9 +1624,17 @@ async fn get_project_health(
     };
     let provider_checks =
         async { tokio::join!(state.llm.is_available(), state.embeddings.has_providers()) };
-    let (database_result, (llm_available, semantic_available)) =
-        tokio::join!(database_checks, provider_checks);
+    let files_limit = query
+        .files_limit
+        .unwrap_or(UNINDEXED_FILES_DEFAULT_LIMIT)
+        .clamp(1, UNINDEXED_FILES_MAX_LIMIT);
+    let index_health_check =
+        project_index_health(&state.db, &access.project_id, query.files_offset, files_limit);
+
+    let (database_result, (llm_available, semantic_available), index) =
+        tokio::join!(database_checks, provider_checks, index_health_check);
     let (project, pause_state, (job_counts, current_job), token_usage) = database_result?;
+    let index = index?;
 
     let pause = project_pause_details(&pause_state, job_counts.running);
     let (status, activity) =
@@ -1515,9 +1770,89 @@ async fn get_project_health(
             last_error_at: job_counts.last_error_at.as_deref().map(parse_datetime),
             issues,
         },
+        index,
         token_usage,
         checked_at,
     }))
+}
+
+/// Request body for reporting client-side skipped files.
+#[derive(Debug, Deserialize)]
+pub struct ReportSkippedFilesRequest {
+    /// Files the client saw but did not send.
+    pub files: Vec<ReportedSkipEntry>,
+}
+
+/// One client-reported skip.
+#[derive(Debug, Deserialize)]
+pub struct ReportedSkipEntry {
+    /// Path relative to the project root.
+    pub path: String,
+    /// Size in bytes as the client saw it.
+    pub size: Option<u64>,
+    /// Why the file was not sent. Must be one of the known skip reasons.
+    pub reason: String,
+}
+
+/// Response for the skip report endpoint.
+#[derive(Debug, Serialize)]
+pub struct ReportSkippedFilesResponse {
+    /// Entries recorded (created or updated in place).
+    pub recorded: u64,
+}
+
+/// Record files a client chose not to upload (issue #44).
+///
+/// POST /projects/:id/files/skipped
+///
+/// Where a client uploads content instead of pointing Fold at a
+/// directory, only the client knows which files it left out. Reported
+/// skips join the indexer's skip markers in the index-health block of
+/// GET /projects/:id/health. Reports are idempotent per path: resending
+/// the full skip list updates rows in place. A reported path that the
+/// server has since indexed, or holds its own skip marker for, is
+/// shadowed automatically in the report.
+#[axum::debug_handler]
+async fn report_skipped_files(
+    State(state): State<AppState>,
+    Extension(access): Extension<ProjectAccessContext>,
+    Json(body): Json<ReportSkippedFilesRequest>,
+) -> Result<Json<ReportSkippedFilesResponse>> {
+    if body.files.is_empty() {
+        return Err(Error::Validation(
+            "At least one file entry is required".into(),
+        ));
+    }
+    if body.files.len() > MAX_REPORTED_SKIPS_PER_REQUEST {
+        return Err(Error::Validation(format!(
+            "Maximum {} files per report",
+            MAX_REPORTED_SKIPS_PER_REQUEST
+        )));
+    }
+
+    let mut skips = Vec::with_capacity(body.files.len());
+    for entry in body.files {
+        // Normalise to the forward-slash relative form skip markers use,
+        // then validate, so a backslash path cannot smuggle traversal
+        // segments past the check.
+        let path = entry.path.replace('\\', "/");
+        validate_changed_file_path(&path)?;
+        if !crate::db::REPORTABLE_SKIP_REASONS.contains(&entry.reason.as_str()) {
+            return Err(Error::Validation(format!(
+                "Unknown skip reason '{}'. Known reasons: {}",
+                entry.reason,
+                crate::db::REPORTABLE_SKIP_REASONS.join(", ")
+            )));
+        }
+        skips.push(crate::db::ReportedSkip {
+            path,
+            size_bytes: entry.size.and_then(|value| i64::try_from(value).ok()),
+            reason: entry.reason,
+        });
+    }
+
+    let recorded = crate::db::upsert_reported_skips(&state.db, &access.project_id, &skips).await?;
+    Ok(Json(ReportSkippedFilesResponse { recorded }))
 }
 
 /// List all projects.

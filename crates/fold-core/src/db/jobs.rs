@@ -1594,6 +1594,27 @@ pub async fn get_latest_project_job_of_type(
     .map_err(Error::Database)
 }
 
+/// Recent jobs of one type for a project, newest first, any status.
+///
+/// Serves the heal history in the index health report (issue #44): the
+/// latest job alone cannot show a repeated pattern of repairs.
+pub async fn list_project_jobs_of_type(
+    pool: &DbPool,
+    project_id: &str,
+    job_type: JobType,
+    limit: i64,
+) -> Result<Vec<Job>> {
+    sqlx::query_as::<_, Job>(
+        "SELECT * FROM jobs WHERE project_id = ? AND type = ? ORDER BY created_at DESC LIMIT ?",
+    )
+    .bind(project_id)
+    .bind(job_type.as_str())
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(Error::Database)
+}
+
 /// Job counts by status for one job type across every project.
 pub async fn count_jobs_by_type(pool: &DbPool, job_type: JobType) -> Result<Vec<(String, i64)>> {
     sqlx::query_as::<_, (String, i64)>(

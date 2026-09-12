@@ -155,6 +155,22 @@ CREATE INDEX IF NOT EXISTS idx_memories_hash ON memories(content_hash);
 CREATE INDEX IF NOT EXISTS idx_memories_file ON memories(project_id, file_path);
 
 -- ============================================================================
+-- Client-reported skipped files (upload model, issue #44)
+-- ============================================================================
+-- Files a client chose not to upload, reported via
+-- POST /projects/:id/files/skipped. They join the indexer's skip markers
+-- in the per-project index health report. One row per (project, path);
+-- repeat reports update the row in place.
+CREATE TABLE IF NOT EXISTS reported_file_skips (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    file_path TEXT NOT NULL,
+    size_bytes INTEGER,
+    reason TEXT NOT NULL,
+    reported_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (project_id, file_path)
+);
+
+-- ============================================================================
 -- Per-project provider token usage (seven-day rolling retention)
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS project_token_usage_events (

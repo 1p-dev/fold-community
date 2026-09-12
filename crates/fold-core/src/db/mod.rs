@@ -7,6 +7,7 @@ mod attachments;
 mod connected_accounts;
 mod git;
 mod groups;
+mod index_health;
 mod jobs;
 mod links;
 mod maintenance;
@@ -27,6 +28,7 @@ pub use attachments::*;
 pub use connected_accounts::*;
 pub use git::*;
 pub use groups::*;
+pub use index_health::*;
 pub use jobs::*;
 pub use links::*;
 pub use maintenance::*;
@@ -200,6 +202,18 @@ async fn run_migrations(pool: &DbPool) {
                     "Index job token usage migration skipped"
                 );
             }
+        }
+    }
+
+    let reported_file_skips_migration =
+        include_str!("../../../../migrations/007_reported_file_skips.sql");
+    for statement in reported_file_skips_migration.split(';') {
+        let statement = statement.trim();
+        if statement.is_empty() {
+            continue;
+        }
+        if let Err(error) = sqlx::query(statement).execute(pool).await {
+            tracing::debug!(sql = statement, %error, "Reported file skips migration skipped");
         }
     }
 }

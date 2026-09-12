@@ -1,0 +1,617 @@
+//! Per-project index health queries (issue #44).
+//!
+//! Everything here is derived from rows that already exist: indexer skip
+//! markers (memories rows whose content is the skip-marker placeholder,
+//! with the reason recorded as a boolean key in the metadata JSON) and the
+//! `reported_file_skips` table, which holds skips a client reported for
+//! the upload model. There are no filesystem walks and every query is
+//! bounded by project_id, so the report stays cheap enough for a periodic
+//! poll.
+//!
+//! Reason handling is data driven: the queries read whatever reason key a
+//! marker row actually carries (the single boolean-true key in its
+//! metadata), so reasons added later, such as the ones issue #43
+//! introduces, appear in the report without changes here.
+
+use super::DbPool;
+use crate::models::SKIP_MARKER_CONTENT;
+use crate::Result;
+use sqlx::FromRow;
+
+/// Reasons the indexer records on a skip marker today.
+///
+/// Only a backstop for the marker predicate: every marker written since
+/// issue #37 carries the placeholder content, so this list exists for
+/// legacy rows that lack it, and those predate the reasons issue #43
+/// adds ("file_too_large", "index_failed"). Nothing else in this module
+/// names a marker reason; the aggregation reads whatever key a row
+/// carries via json_each, so #43's reasons surface the moment any marker
+/// carries them. Whoever lands #43 should point this function at
+/// fold_models::SKIP_MARKER_REASONS and delete the local list; until
+/// then it stands as written.
+fn marker_reason_keys() -> &'static [&'static str] {
+    &["tiny_file", "binary_file", "no_chunks"]
+}
+
+/// Reasons a client may report for a file it did not send (upload model).
+///
+/// A separate vocabulary from the marker reasons. It carries the full
+/// marker set ("tiny_file", "binary_file", "no_chunks", "file_too_large",
+/// "index_failed") plus reasons only a client can name:
+/// "excluded_by_pattern" happens before upload, and "summary_failed" and
+/// "embedding_failed" name the failed stage directly because a client
+/// report has no failure_stage field. On markers those two do not exist;
+/// the indexer writes "index_failed" with the stage in metadata.
+pub const REPORTABLE_SKIP_REASONS: &[&str] = &[
+    "file_too_large",
+    "binary_file",
+    "tiny_file",
+    "no_chunks",
+    "summary_failed",
+    "embedding_failed",
+    "excluded_by_pattern",
+    "index_failed",
+];
+
+/// True for reasons that mean the file should be in the index and is not.
+///
+/// "index_failed" is the indexer's failure reason (issue #43 markers,
+/// stage recorded in failure_stage metadata); "summary_failed" and
+/// "embedding_failed" occur only in client reports. These drive the
+/// files_failed counter and the degraded health verdict. The remaining
+/// reasons are deliberate skips: the indexer looked at the file and chose
+/// to leave it out. "file_too_large" is a deliberate skip too, but the
+/// verdict still degrades on it because the operator may not know the cap
+/// was hit; that rule lives with the verdict, not here. Unknown reasons
+/// count as deliberate skips so a future reason cannot flip fleets to
+/// degraded by accident.
+pub fn is_failure_reason(reason: &str) -> bool {
+    matches!(reason, "summary_failed" | "embedding_failed" | "index_failed")
+}
+
+/// True for failures the next indexing pass retries on its own.
+///
+/// Issue #43 writes "index_failed" markers without a content_hash, so
+/// the next pass sees the file as changed and tries again (and writes no
+/// marker at all when the failure was a provider being unavailable). A
+/// poller can treat transient entries as "will retry" and the rest as
+/// settled. This classifies the reason only; callers combine it with the
+/// row's origin, because a client-reported row is never transient however
+/// it is labelled: the server cannot retry a file the client did not
+/// send.
+pub fn is_transient_reason(reason: &str) -> bool {
+    reason == "index_failed"
+}
+
+/// SQL predicate matching indexer skip-marker rows under `alias`.
+///
+/// Matches the placeholder content (bound as ?2; every marker written
+/// since issue #37 carries it) or, for older rows, one of the known reason
+/// keys from the seam above. Wrapped in COALESCE so rows whose content is
+/// NULL (content stored externally) evaluate to false, not NULL, and
+/// survive a surrounding NOT.
+fn marker_predicate(alias: &str) -> String {
+    let mut clauses = vec![format!("{alias}.content = ?2")];
+    for reason in marker_reason_keys() {
+        clauses.push(format!("json_extract({alias}.metadata, '$.{reason}') = 1"));
+    }
+    format!("COALESCE(({}), 0)", clauses.join(" OR "))
+}
+
+/// Correlated subquery extracting the reason key from a marker row.
+///
+/// A marker's metadata holds exactly one boolean-true key (the reason)
+/// beside string and number entries such as content_hash, index_version
+/// and size, so filtering json_each on type 'true' finds it whatever it is
+/// called. Legacy markers with no metadata read as 'unknown'.
+fn reason_expression(alias: &str) -> String {
+    format!(
+        "COALESCE((SELECT je.key FROM json_each({alias}.metadata) je \
+         WHERE je.type = 'true' ORDER BY je.key LIMIT 1), 'unknown')"
+    )
+}
+
+/// SQL expression deriving the failure stage of a client-reported skip.
+///
+/// "summary_failed" and "embedding_failed" name their stage; every other
+/// reason reads as NULL, "index_failed" included, because the client does
+/// not know where the server-side pipeline failed.
+fn client_stage_expression(alias: &str) -> String {
+    format!(
+        "CASE {alias}.reason \
+            WHEN 'summary_failed' THEN 'summary' \
+            WHEN 'embedding_failed' THEN 'embedding' \
+            ELSE NULL END"
+    )
+}
+
+/// A client-reported skip to record for a project.
+#[derive(Debug, Clone)]
+pub struct ReportedSkip {
+    /// Path relative to the project root, forward slashes.
+    pub path: String,
+    /// Size in bytes as the client saw it, if known.
+    pub size_bytes: Option<i64>,
+    /// One of REPORTABLE_SKIP_REASONS (validated by the API layer).
+    pub reason: String,
+}
+
+/// One row of the unindexed-file list.
+#[derive(Debug, Clone, FromRow)]
+pub struct UnindexedFileRow {
+    pub path: String,
+    pub size_bytes: Option<i64>,
+    pub reason: String,
+    /// Failure stage for failed files: an index_failed marker's
+    /// failure_stage metadata ("summary", "embedding", "vector_store",
+    /// "storage", "other"), or the stage a client-reported reason names.
+    /// NULL for deliberate skips and stage-less records.
+    pub failure_stage: Option<String>,
+    pub last_attempt: String,
+    pub job_id: Option<String>,
+    /// "indexer" for skip markers, "client" for reported skips.
+    pub origin: String,
+}
+
+/// Grouped count of unindexed files by reason and failure stage.
+#[derive(Debug, Clone, FromRow)]
+pub struct UnindexedReasonCount {
+    pub reason: String,
+    /// Stage as on UnindexedFileRow; grouped separately so failed files
+    /// split by stage without a second scan.
+    pub failure_stage: Option<String>,
+    pub count: i64,
+}
+
+/// Distinct file paths with real indexed rows (source = 'file', not a
+/// skip marker). The population change detection and orphan cleanup
+/// maintain, minus the markers.
+pub async fn count_indexed_files(pool: &DbPool, project_id: &str) -> Result<i64> {
+    let sql = format!(
+        "SELECT COUNT(DISTINCT m.file_path) FROM memories m \
+         WHERE m.project_id = ?1 AND m.source = 'file' AND m.file_path IS NOT NULL \
+           AND NOT {}",
+        marker_predicate("m")
+    );
+    let count: i64 = sqlx::query_scalar(&sql)
+        .bind(project_id)
+        .bind(SKIP_MARKER_CONTENT)
+        .fetch_one(pool)
+        .await?;
+    Ok(count)
+}
+
+/// Files not in the index, counted by reason and failure stage: skip
+/// markers plus client-reported skips.
+///
+/// A reported skip only counts while no file-source row exists for its
+/// path, so a marker for the same path wins (the server saw the file) and
+/// a path that was later indexed drops out of the report on its own. The
+/// stage rides along in the grouping so callers can split failed files by
+/// stage from the same scan; deliberate skips carry a NULL stage.
+pub async fn count_unindexed_files_by_reason(
+    pool: &DbPool,
+    project_id: &str,
+) -> Result<Vec<UnindexedReasonCount>> {
+    let sql = format!(
+        "SELECT reason, failure_stage, COUNT(*) AS count FROM ( \
+            SELECT {reason} AS reason, \
+                   json_extract(m.metadata, '$.failure_stage') AS failure_stage \
+            FROM memories m \
+            WHERE m.project_id = ?1 AND m.source = 'file' AND m.file_path IS NOT NULL \
+              AND {marker} \
+            UNION ALL \
+            SELECT r.reason, {stage} FROM reported_file_skips r \
+            WHERE r.project_id = ?1 \
+              AND NOT EXISTS (SELECT 1 FROM memories m2 \
+                              WHERE m2.project_id = ?1 AND m2.source = 'file' \
+                                AND m2.file_path = r.file_path) \
+         ) GROUP BY reason, failure_stage ORDER BY reason",
+        reason = reason_expression("m"),
+        marker = marker_predicate("m"),
+        stage = client_stage_expression("r"),
+    );
+    let rows = sqlx::query_as::<_, UnindexedReasonCount>(&sql)
+        .bind(project_id)
+        .bind(SKIP_MARKER_CONTENT)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows)
+}
+
+/// One page of the unindexed-file list, ordered by path.
+///
+/// Marker rows surface the size ($.file_size, the key issue #43 pins for
+/// oversize markers), the job id and the failure stage when the metadata
+/// carries them; older markers report NULL. The last attempt is the
+/// marker's updated_at, or the time the client reported the skip.
+pub async fn list_unindexed_files(
+    pool: &DbPool,
+    project_id: &str,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<UnindexedFileRow>> {
+    let sql = format!(
+        "SELECT path, size_bytes, reason, failure_stage, last_attempt, job_id, origin FROM ( \
+            SELECT m.file_path AS path, \
+                   CAST(json_extract(m.metadata, '$.file_size') AS INTEGER) AS size_bytes, \
+                   {reason} AS reason, \
+                   json_extract(m.metadata, '$.failure_stage') AS failure_stage, \
+                   m.updated_at AS last_attempt, \
+                   json_extract(m.metadata, '$.job_id') AS job_id, \
+                   'indexer' AS origin \
+            FROM memories m \
+            WHERE m.project_id = ?1 AND m.source = 'file' AND m.file_path IS NOT NULL \
+              AND {marker} \
+            UNION ALL \
+            SELECT r.file_path, r.size_bytes, r.reason, {stage}, r.reported_at, NULL, 'client' \
+            FROM reported_file_skips r \
+            WHERE r.project_id = ?1 \
+              AND NOT EXISTS (SELECT 1 FROM memories m2 \
+                              WHERE m2.project_id = ?1 AND m2.source = 'file' \
+                                AND m2.file_path = r.file_path) \
+         ) ORDER BY path ASC LIMIT ?3 OFFSET ?4",
+        reason = reason_expression("m"),
+        marker = marker_predicate("m"),
+        stage = client_stage_expression("r"),
+    );
+    let rows = sqlx::query_as::<_, UnindexedFileRow>(&sql)
+        .bind(project_id)
+        .bind(SKIP_MARKER_CONTENT)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows)
+}
+
+/// Record client-reported skips, one row per (project, path).
+///
+/// Repeat reports for the same path update the existing row in place, so
+/// a client can resend its full skip list on every sweep without growing
+/// the table. Returns the number of entries written.
+pub async fn upsert_reported_skips(
+    pool: &DbPool,
+    project_id: &str,
+    skips: &[ReportedSkip],
+) -> Result<u64> {
+    let mut tx = pool.begin().await?;
+    for skip in skips {
+        sqlx::query(
+            "INSERT INTO reported_file_skips (project_id, file_path, size_bytes, reason, reported_at) \
+             VALUES (?, ?, ?, ?, datetime('now')) \
+             ON CONFLICT(project_id, file_path) DO UPDATE SET \
+                 size_bytes = excluded.size_bytes, \
+                 reason = excluded.reason, \
+                 reported_at = excluded.reported_at",
+        )
+        .bind(project_id)
+        .bind(&skip.path)
+        .bind(skip.size_bytes)
+        .bind(&skip.reason)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(skips.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{create_project, init_pool, migrate, CreateProject};
+
+    async fn setup_test_db() -> DbPool {
+        let pool = init_pool(":memory:").await.unwrap();
+        migrate(&pool).await.unwrap();
+
+        create_project(
+            &pool,
+            CreateProject {
+                id: "proj-1".to_string(),
+                slug: "test".to_string(),
+                name: "Test".to_string(),
+                description: None,
+                provider: "local".to_string(),
+                root_path: "/tmp/test".to_string(),
+                remote_owner: None,
+                remote_repo: None,
+                remote_branch: None,
+                access_token: None,
+                connected_account_id: None,
+                project_group: None,
+                index_patterns: None,
+                ignore_patterns: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        pool
+    }
+
+    async fn insert_file_row(
+        pool: &DbPool,
+        id: &str,
+        file_path: &str,
+        content: Option<&str>,
+        metadata: Option<&str>,
+    ) {
+        sqlx::query(
+            "INSERT INTO memories (id, project_id, type, source, content, file_path, metadata) \
+             VALUES (?, 'proj-1', 'codebase', 'file', ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(content)
+        .bind(file_path)
+        .bind(metadata)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn seed_rows(pool: &DbPool) {
+        // Indexed file: summary plus chunk, content stored externally on one.
+        insert_file_row(pool, "m1", "src/a.rs", None, Some(r#"{"index_version":3}"#)).await;
+        insert_file_row(
+            pool,
+            "m2",
+            "src/a.rs",
+            Some("summary"),
+            Some(r#"{"index_version":3}"#),
+        )
+        .await;
+        // Current-format markers.
+        insert_file_row(
+            pool,
+            "m3",
+            "assets/logo.png",
+            Some(SKIP_MARKER_CONTENT),
+            Some(r#"{"content_hash":"aaa","binary_file":true,"index_version":3}"#),
+        )
+        .await;
+        insert_file_row(
+            pool,
+            "m4",
+            ".gitkeep",
+            Some(SKIP_MARKER_CONTENT),
+            Some(r#"{"content_hash":"bbb","tiny_file":true,"index_version":3}"#),
+        )
+        .await;
+        // Simulated issue #43 oversize marker: a reason this module never
+        // names, size under the pinned $.file_size key. Must appear with
+        // no code change.
+        insert_file_row(
+            pool,
+            "m5",
+            "logs/dump.json",
+            Some(SKIP_MARKER_CONTENT),
+            Some(r#"{"content_hash":"ccc","file_too_large":true,"file_size":40800000,"max_file_bytes":26214400}"#),
+        )
+        .await;
+        // Legacy marker: placeholder content, no metadata.
+        insert_file_row(pool, "m6", "old/marker.txt", Some(SKIP_MARKER_CONTENT), None).await;
+        // Simulated issue #43 failure marker: index_failed with the stage
+        // in failure_stage and, per the contract, no content_hash so the
+        // next pass retries the file.
+        insert_file_row(
+            pool,
+            "m8",
+            "src/broken.rs",
+            Some(SKIP_MARKER_CONTENT),
+            Some(r#"{"index_failed":true,"failure_stage":"embedding","job_id":"job-9"}"#),
+        )
+        .await;
+        // Agent memory with a boolean metadata key: never counted.
+        sqlx::query(
+            "INSERT INTO memories (id, project_id, type, source, content, metadata) \
+             VALUES ('m7', 'proj-1', 'general', 'agent', 'a note', '{\"pinned\":true}')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn indexed_count_excludes_markers_and_counts_paths_once() {
+        let pool = setup_test_db().await;
+        seed_rows(&pool).await;
+        assert_eq!(count_indexed_files(&pool, "proj-1").await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn unindexed_counts_are_data_driven_over_marker_reasons() {
+        let pool = setup_test_db().await;
+        seed_rows(&pool).await;
+
+        let groups: std::collections::HashMap<String, (Option<String>, i64)> =
+            count_unindexed_files_by_reason(&pool, "proj-1")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|g| (g.reason, (g.failure_stage, g.count)))
+                .collect();
+        assert_eq!(groups.get("binary_file"), Some(&(None, 1)));
+        assert_eq!(groups.get("tiny_file"), Some(&(None, 1)));
+        // Novel reasons from the simulated #43 markers appear untouched,
+        // the failure marker with its stage riding along.
+        assert_eq!(groups.get("file_too_large"), Some(&(None, 1)));
+        assert_eq!(
+            groups.get("index_failed"),
+            Some(&(Some("embedding".to_string()), 1))
+        );
+        // Legacy marker with no metadata reads as unknown.
+        assert_eq!(groups.get("unknown"), Some(&(None, 1)));
+        assert_eq!(groups.values().map(|(_, n)| n).sum::<i64>(), 5);
+    }
+
+    #[tokio::test]
+    async fn reported_skips_are_idempotent_and_deduplicated_against_rows() {
+        let pool = setup_test_db().await;
+        seed_rows(&pool).await;
+
+        let skips = vec![
+            // Novel path: counts.
+            ReportedSkip {
+                path: "export/huge.json".into(),
+                size_bytes: Some(26_000_000),
+                reason: "file_too_large".into(),
+            },
+            // Marker exists for this path: the marker wins.
+            ReportedSkip {
+                path: "assets/logo.png".into(),
+                size_bytes: Some(5_000),
+                reason: "binary_file".into(),
+            },
+            // Indexed path: suppressed entirely.
+            ReportedSkip {
+                path: "src/a.rs".into(),
+                size_bytes: Some(100),
+                reason: "tiny_file".into(),
+            },
+            // Client-side failure reason: names its stage directly.
+            ReportedSkip {
+                path: "docs/big.md".into(),
+                size_bytes: None,
+                reason: "summary_failed".into(),
+            },
+        ];
+        upsert_reported_skips(&pool, "proj-1", &skips).await.unwrap();
+
+        // Repeat report for the same path: row updated, not duplicated.
+        upsert_reported_skips(
+            &pool,
+            "proj-1",
+            &[ReportedSkip {
+                path: "export/huge.json".into(),
+                size_bytes: Some(27_000_000),
+                reason: "excluded_by_pattern".into(),
+            }],
+        )
+        .await
+        .unwrap();
+
+        let (rows, reason): (i64, String) = sqlx::query_as(
+            "SELECT COUNT(*), MAX(reason) FROM reported_file_skips \
+             WHERE project_id = 'proj-1' AND file_path = 'export/huge.json'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(reason, "excluded_by_pattern");
+
+        let groups: std::collections::HashMap<String, (Option<String>, i64)> =
+            count_unindexed_files_by_reason(&pool, "proj-1")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|g| (g.reason, (g.failure_stage, g.count)))
+                .collect();
+        // Only the novel paths add to the counts; the shadowed reports
+        // are absorbed by the marker and the indexed rows.
+        assert_eq!(groups.get("excluded_by_pattern"), Some(&(None, 1)));
+        // A client-side failure reason maps onto its stage.
+        assert_eq!(
+            groups.get("summary_failed"),
+            Some(&(Some("summary".to_string()), 1))
+        );
+        assert_eq!(groups.values().map(|(_, n)| n).sum::<i64>(), 7);
+    }
+
+    #[tokio::test]
+    async fn unindexed_list_pages_in_path_order_with_sizes_and_origin() {
+        let pool = setup_test_db().await;
+        seed_rows(&pool).await;
+        upsert_reported_skips(
+            &pool,
+            "proj-1",
+            &[ReportedSkip {
+                path: "export/huge.json".into(),
+                size_bytes: Some(26_000_000),
+                reason: "file_too_large".into(),
+            }],
+        )
+        .await
+        .unwrap();
+
+        let page = list_unindexed_files(&pool, "proj-1", 3, 0).await.unwrap();
+        assert_eq!(page.len(), 3);
+        assert_eq!(page[0].path, ".gitkeep");
+        assert_eq!(page[0].size_bytes, None);
+        assert_eq!(page[0].origin, "indexer");
+        assert_eq!(page[1].path, "assets/logo.png");
+        assert_eq!(page[2].path, "export/huge.json");
+        assert_eq!(page[2].origin, "client");
+        assert_eq!(page[2].size_bytes, Some(26_000_000));
+        assert_eq!(page[2].failure_stage, None);
+
+        let rest = list_unindexed_files(&pool, "proj-1", 10, 3).await.unwrap();
+        assert_eq!(rest.len(), 3);
+        // Oversize marker: size read from the pinned $.file_size key.
+        assert_eq!(rest[0].path, "logs/dump.json");
+        assert_eq!(rest[0].reason, "file_too_large");
+        assert_eq!(rest[0].size_bytes, Some(40_800_000));
+        assert_eq!(rest[0].failure_stage, None);
+        assert_eq!(rest[1].path, "old/marker.txt");
+        assert_eq!(rest[1].reason, "unknown");
+        // Failure marker: stage and job id surface from the metadata.
+        assert_eq!(rest[2].path, "src/broken.rs");
+        assert_eq!(rest[2].reason, "index_failed");
+        assert_eq!(rest[2].failure_stage, Some("embedding".to_string()));
+        assert_eq!(rest[2].job_id, Some("job-9".to_string()));
+        assert_eq!(rest[2].size_bytes, None);
+        assert_eq!(rest[2].origin, "indexer");
+    }
+
+    #[test]
+    fn failure_reasons_drive_the_degraded_verdict() {
+        for reason in ["summary_failed", "embedding_failed", "index_failed"] {
+            assert!(is_failure_reason(reason), "{reason} should be a failure");
+        }
+        for reason in [
+            "tiny_file",
+            "binary_file",
+            "no_chunks",
+            "file_too_large",
+            "excluded_by_pattern",
+            "unknown",
+            "future_reason",
+        ] {
+            assert!(!is_failure_reason(reason), "{reason} should be a skip");
+        }
+    }
+
+    #[test]
+    fn only_index_failed_is_transient() {
+        assert!(is_transient_reason("index_failed"));
+        for reason in [
+            "tiny_file",
+            "binary_file",
+            "no_chunks",
+            "file_too_large",
+            "summary_failed",
+            "embedding_failed",
+            "excluded_by_pattern",
+            "unknown",
+        ] {
+            assert!(!is_transient_reason(reason), "{reason} should be settled");
+        }
+    }
+
+    #[test]
+    fn reportable_reasons_cover_the_union_set() {
+        for reason in [
+            "file_too_large",
+            "binary_file",
+            "tiny_file",
+            "no_chunks",
+            "summary_failed",
+            "embedding_failed",
+            "excluded_by_pattern",
+            "index_failed",
+        ] {
+            assert!(REPORTABLE_SKIP_REASONS.contains(&reason));
+        }
+    }
+}
