@@ -1214,7 +1214,12 @@ impl JobWorker {
                 // Must not match any exclude pattern
                 let excluded =
                     crate::services::IndexerService::matches_patterns_pub(&rel, &effective_ignore);
-                included && !excluded
+                // Default dotfile layer (#52): same read-time filter the
+                // walker applies, so webhook/watcher/notify-changes files
+                // are treated identically.
+                let dotfile_excluded =
+                    crate::services::IndexerService::is_default_dotfile_excluded(&rel, &index_pats);
+                included && !excluded && !dotfile_excluded
             })
             .collect();
 

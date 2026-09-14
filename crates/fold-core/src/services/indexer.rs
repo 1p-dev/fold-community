@@ -802,6 +802,43 @@ impl IndexerService {
         Self::matches_patterns(path, patterns)
     }
 
+    /// True when a glob pattern's final path segment explicitly targets a
+    /// dot-leading name (e.g. `**/.cursorrules`, `.editorconfig`, `**/.*`).
+    /// Generic patterns such as `**/*` do not count, even though
+    /// `glob::Pattern` with default options lets `*` match a leading dot.
+    pub fn pattern_targets_dotfile(pattern: &str) -> bool {
+        pattern
+            .rsplit('/')
+            .next()
+            .is_some_and(|segment| segment.starts_with('.'))
+    }
+
+    /// Default dotfile exclusion layer (#52): the `**/.*` exclude that is
+    /// merged at read time, the way safety ignores are, so existing projects
+    /// with a stored `exclude: []` get it too. It is overridable, unlike
+    /// safety ignores: an include pattern that explicitly targets a
+    /// dot-leading name (see [`Self::pattern_targets_dotfile`]) re-admits the
+    /// dotfiles it matches. A generic include such as `**/*` does not.
+    ///
+    /// Precedence: safety ignores are checked separately and always win, so a
+    /// credential dotfile like `.env` stays blocked even when explicitly
+    /// included. This function only answers whether the default layer
+    /// excludes `rel_path`.
+    ///
+    /// `rel_path` must be relative to the project root with `/` separators,
+    /// as produced by the walker, the watcher and the change-notification
+    /// paths.
+    pub fn is_default_dotfile_excluded(rel_path: &str, include_patterns: &[String]) -> bool {
+        let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        if !file_name.starts_with('.') {
+            return false;
+        }
+        !include_patterns.iter().any(|pattern| {
+            Self::pattern_targets_dotfile(pattern)
+                && Self::matches_patterns(rel_path, std::slice::from_ref(pattern))
+        })
+    }
+
     /// Generate a full SHA256 hash of file content for change detection.
     /// Returns the full 64-char hex hash.
     fn content_hash(content: &str) -> String {
@@ -1366,7 +1403,13 @@ impl IndexerService {
 
             if path.is_dir() {
                 Box::pin(self.walk_dir(root, &path, include, exclude, files)).await?;
-            } else if path.is_file() && Self::matches_patterns(&rel_path, include) {
+            } else if path.is_file()
+                && Self::matches_patterns(&rel_path, include)
+                // Default dotfile layer (#52): merged at read time; an
+                // explicit dotfile include re-admits, safety ignores were
+                // already checked above and always win.
+                && !Self::is_default_dotfile_excluded(&rel_path, include)
+            {
                 files.push(path);
             }
         }
@@ -2934,6 +2977,149 @@ mod tests {
         // A stored 0 or negative must not mean "index nothing".
         assert_eq!(crate::config::effective_max_file_bytes(Some(0)), default);
         assert_eq!(crate::config::effective_max_file_bytes(Some(-1)), default);
+    }
+
+    // ── Dotfile handling (#52) ──────────────────────────────────────
+
+    /// Documents the original bug: the dot-directory safety pattern
+    /// (`**/.*/**`) matches neither a root-level nor a nested dotfile,
+    /// while the default include (`**/*`) matches both — glob::Pattern
+    /// with default options lets `*` match a leading dot.
+    #[test]
+    fn dot_directory_safety_pattern_leaves_dotfiles_unmatched() {
+        let dot_dirs = vec!["**/.*/**".to_string()];
+        assert!(!IndexerService::matches_patterns(
+            ".prompt-capture.json",
+            &dot_dirs
+        ));
+        assert!(!IndexerService::matches_patterns("sub/dir/.hidden", &dot_dirs));
+        // Files inside dot-directories are covered, as before.
+        assert!(IndexerService::matches_patterns(".git/config", &dot_dirs));
+
+        let default_include = vec!["**/*".to_string()];
+        assert!(IndexerService::matches_patterns(
+            ".prompt-capture.json",
+            &default_include
+        ));
+        assert!(IndexerService::matches_patterns(
+            "sub/dir/.hidden",
+            &default_include
+        ));
+    }
+
+    /// Credential dotfiles are blocked by safety ignores at any depth,
+    /// regardless of project include/exclude patterns; the safe templates
+    /// `.env.example` and `.env.sample` are not.
+    #[test]
+    fn credential_dotfiles_blocked_by_safety_at_any_depth() {
+        let safety = fold_models::safety_ignore_patterns();
+        for path in [
+            ".env",
+            "src/.env",
+            "a/b/c/.env",
+            ".env.local",
+            ".env.development",
+            ".env.production",
+            ".env.test",
+            "app/.env.staging.local",
+            ".npmrc",
+            "packages/app/.npmrc",
+            ".netrc",
+            ".pgpass",
+            ".git-credentials",
+            ".pypirc",
+            ".dockercfg",
+            ".htpasswd",
+            "deep/nested/.htpasswd",
+        ] {
+            assert!(
+                IndexerService::matches_patterns(path, &safety),
+                "safety ignores must block {path}"
+            );
+        }
+        for path in [".env.example", ".env.sample", "config/.env.example"] {
+            assert!(
+                !IndexerService::matches_patterns(path, &safety),
+                "safety ignores must not block {path}"
+            );
+        }
+    }
+
+    /// The default dotfile layer excludes dotfiles at any depth under a
+    /// generic include, and leaves normal files alone.
+    #[test]
+    fn default_dotfile_layer_excludes_root_and_nested_dotfiles() {
+        let include = vec!["**/*".to_string()];
+        for path in [
+            ".prompt-capture.json",
+            ".elevare-install.json",
+            ".secrets.baseline",
+            "sub/dir/.hidden",
+        ] {
+            assert!(
+                IndexerService::is_default_dotfile_excluded(path, &include),
+                "default layer must exclude {path}"
+            );
+        }
+        for path in ["src/main.rs", "README.md", "src/app.config.json"] {
+            assert!(
+                !IndexerService::is_default_dotfile_excluded(path, &include),
+                "default layer must not exclude {path}"
+            );
+        }
+    }
+
+    /// An include pattern that explicitly names a dotfile re-admits only
+    /// the dotfiles it matches; `.env` stays blocked by safety even when
+    /// explicitly included.
+    #[test]
+    fn explicit_dotfile_include_readmits_only_what_it_names() {
+        let include = vec!["**/*".to_string(), "**/.cursorrules".to_string()];
+        assert!(!IndexerService::is_default_dotfile_excluded(
+            ".cursorrules",
+            &include
+        ));
+        assert!(!IndexerService::is_default_dotfile_excluded(
+            "sub/.cursorrules",
+            &include
+        ));
+        // Other dotfiles stay excluded by the layer.
+        assert!(IndexerService::is_default_dotfile_excluded(
+            ".prompt-capture.json",
+            &include
+        ));
+
+        // .env.example can be opted back in the same way.
+        let include_example = vec!["**/*".to_string(), "**/.env.example".to_string()];
+        assert!(!IndexerService::is_default_dotfile_excluded(
+            ".env.example",
+            &include_example
+        ));
+
+        // An explicit "**/.env" include gets past the default layer, but
+        // the safety ignores (checked first everywhere) still block it.
+        let include_env = vec!["**/.env".to_string()];
+        assert!(!IndexerService::is_default_dotfile_excluded(
+            ".env",
+            &include_env
+        ));
+        assert!(IndexerService::matches_patterns(
+            ".env",
+            &fold_models::safety_ignore_patterns()
+        ));
+    }
+
+    /// Only a literal leading dot in the final segment counts as targeting
+    /// a dotfile; generic wildcards do not.
+    #[test]
+    fn pattern_targets_dotfile_requires_a_literal_leading_dot() {
+        assert!(IndexerService::pattern_targets_dotfile("**/.env"));
+        assert!(IndexerService::pattern_targets_dotfile(".editorconfig"));
+        assert!(IndexerService::pattern_targets_dotfile("**/.*"));
+        assert!(IndexerService::pattern_targets_dotfile("docs/.foo*"));
+        assert!(!IndexerService::pattern_targets_dotfile("**/*"));
+        assert!(!IndexerService::pattern_targets_dotfile("src/**/*.rs"));
+        assert!(!IndexerService::pattern_targets_dotfile("**/env"));
     }
 
     /// The default cap has to clear the sizes in the report that prompted

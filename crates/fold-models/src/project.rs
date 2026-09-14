@@ -326,6 +326,25 @@ pub fn safety_ignore_patterns() -> Vec<String> {
         "**/id_dsa",
         "**/id_ecdsa",
         "**/id_ed25519",
+        // Credential dotfiles (#52). Listed explicitly even though the
+        // default dotfile exclude layer would normally catch them: safety
+        // ignores cannot be overridden, while the dotfile layer can be.
+        // Deliberately absent: .env.example and .env.sample, which are safe
+        // templates (a literal "**/.env" component only matches the exact
+        // name ".env", never ".env.example").
+        "**/.env",
+        "**/.env.local",
+        "**/.env.*.local",
+        "**/.env.development",
+        "**/.env.production",
+        "**/.env.test",
+        "**/.npmrc",
+        "**/.netrc",
+        "**/.pgpass",
+        "**/.git-credentials",
+        "**/.pypirc",
+        "**/.dockercfg",
+        "**/.htpasswd",
         // Archives and packages
         "**/*.zip",
         "**/*.tar",
@@ -816,5 +835,43 @@ mod tests {
                 "missing safety ignore pattern: {expected}"
             );
         }
+    }
+
+    /// Credential dotfiles are safety ignores (#52): non-overridable,
+    /// regardless of the project's include/exclude patterns.
+    #[test]
+    fn test_safety_ignores_include_credential_dotfiles() {
+        let project = Project::new("Test Project".to_string());
+        let patterns = project.effective_ignore_patterns();
+
+        for expected in [
+            "**/.env",
+            "**/.env.local",
+            "**/.env.*.local",
+            "**/.env.development",
+            "**/.env.production",
+            "**/.env.test",
+            "**/.npmrc",
+            "**/.netrc",
+            "**/.pgpass",
+            "**/.git-credentials",
+            "**/.pypirc",
+            "**/.dockercfg",
+            "**/.htpasswd",
+        ] {
+            assert!(
+                patterns.iter().any(|pattern| pattern == expected),
+                "missing credential dotfile safety ignore: {expected}"
+            );
+        }
+
+        // .env.example and .env.sample stay indexable: no safety pattern
+        // may name them.
+        assert!(
+            !patterns
+                .iter()
+                .any(|p| p.contains(".env.example") || p.contains(".env.sample")),
+            "safety ignores must not target .env.example or .env.sample"
+        );
     }
 }

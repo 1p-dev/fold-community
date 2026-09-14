@@ -3196,7 +3196,13 @@ fn count_indexable_files(
 
             if path.is_dir() {
                 visit_dir(&path, root, include, exclude, count);
-            } else if path.is_file() && matches_glob(&rel_path, include) {
+            } else if path.is_file()
+                && matches_glob(&rel_path, include)
+                // Default dotfile layer (#52), same as the indexer's walker
+                && !crate::services::IndexerService::is_default_dotfile_excluded(
+                    &rel_path, include,
+                )
+            {
                 *count += 1;
             }
         }

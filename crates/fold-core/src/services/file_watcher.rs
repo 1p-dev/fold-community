@@ -234,16 +234,18 @@ impl FileWatcher {
             return;
         }
 
-        // Compile ignore patterns for filtering
+        // Compile ignore patterns for filtering. Uses the effective set
+        // (safety ignores + user excludes) so watcher events match what the
+        // indexer would accept (#52).
         let ignore_patterns: Vec<Pattern> = project
-            .ignore_patterns_vec()
+            .effective_ignore_patterns()
             .iter()
             .filter_map(|p| Pattern::new(p).ok())
             .collect();
 
         // Compile index patterns for filtering (only watch files we'd actually index)
-        let index_patterns: Vec<Pattern> = project
-            .index_patterns_vec()
+        let index_pattern_strings = project.index_patterns_vec();
+        let index_patterns: Vec<Pattern> = index_pattern_strings
             .iter()
             .filter_map(|p| Pattern::new(p).ok())
             .collect();
@@ -276,6 +278,14 @@ impl FileWatcher {
                             if !index_patterns.is_empty()
                                 && !index_patterns.iter().any(|p| p.matches(&rel_str))
                             {
+                                return;
+                            }
+                            // Default dotfile layer (#52): same read-time
+                            // filter as the walker and job worker.
+                            if crate::services::IndexerService::is_default_dotfile_excluded(
+                                &rel_str,
+                                &index_pattern_strings,
+                            ) {
                                 return;
                             }
                             let _ = tx.send(WatchEvent {
