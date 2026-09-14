@@ -250,19 +250,33 @@ impl EmbeddingService {
         self.inner.get_error_info().await
     }
 
-    /// Map an embedding-service failure to the transient unavailable error.
+    /// Map an embedding-service failure onto fold-core's error classes.
     ///
-    /// The inner service only errors after every configured provider failed,
-    /// which by contract means the dependency is down (outage, quota, bad
-    /// credentials) — a state that recovers, so callers pause and retry
-    /// rather than recording permanent failures.
-    fn unavailable(e: fold_embeddings::Error) -> Error {
-        Error::EmbeddingUnavailable(e.to_string())
+    /// The inner service only errors after every configured provider
+    /// failed. For outages (transport failures, 5xx, 429/quota, bad
+    /// credentials) that means the dependency is down — a state that
+    /// recovers, so callers pause and retry rather than recording
+    /// permanent failures: `EmbeddingUnavailable`.
+    ///
+    /// A deterministic input rejection (`fold_embeddings::Error::
+    /// InvalidInput`: a 400-class answer or a provider-stable
+    /// invalid-input message, classified at the provider call sites where
+    /// the HTTP status survives) is not an outage — the same text fails
+    /// the same way on every attempt, so waiting for recovery, tripping
+    /// the breaker and pausing the job can only loop forever (issue #53).
+    /// It maps to the per-item `Embedding` class instead: the indexer
+    /// records `index_failed` for the file (failure_stage "embedding")
+    /// and the pass continues.
+    fn classify(e: fold_embeddings::Error) -> Error {
+        match &e {
+            fold_embeddings::Error::InvalidInput(_) => Error::Embedding(e.to_string()),
+            _ => Error::EmbeddingUnavailable(e.to_string()),
+        }
     }
 
     /// Generate embeddings for multiple texts.
     pub async fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
-        self.inner.embed(texts).await.map_err(Self::unavailable)
+        self.inner.embed(texts).await.map_err(Self::classify)
     }
 
     /// Generate embeddings and attribute the successful provider call to one project.
@@ -279,7 +293,7 @@ impl EmbeddingService {
             .inner
             .embed_with_usage(texts)
             .await
-            .map_err(Self::unavailable)?;
+            .map_err(Self::classify)?;
         Ok(self
             .record_scoped_usage(
                 project_id,
@@ -296,7 +310,7 @@ impl EmbeddingService {
         self.inner
             .embed_single(text)
             .await
-            .map_err(Self::unavailable)
+            .map_err(Self::classify)
     }
 
     /// Generate one embedding and attribute the successful provider call to one project.
@@ -306,7 +320,7 @@ impl EmbeddingService {
             .inner
             .embed_single_with_usage(text)
             .await
-            .map_err(Self::unavailable)?;
+            .map_err(Self::classify)?;
         Ok(self
             .record_scoped_usage(
                 project_id,
@@ -335,7 +349,7 @@ impl EmbeddingService {
             .inner
             .embed_single_with_usage(text)
             .await
-            .map_err(Self::unavailable)?;
+            .map_err(Self::classify)?;
         Ok(self
             .record_scoped_usage(
                 project_id,
@@ -354,7 +368,7 @@ impl EmbeddingService {
         self.inner
             .embed_single_for_search(text)
             .await
-            .map_err(Self::unavailable)
+            .map_err(Self::classify)
     }
 
     /// Generate one search embedding and attribute it to one canonical project ID.
@@ -368,7 +382,7 @@ impl EmbeddingService {
             .inner
             .embed_single_for_search_with_usage(text)
             .await
-            .map_err(Self::unavailable)?;
+            .map_err(Self::classify)?;
         Ok(self
             .record_scoped_usage(
                 project_id,
@@ -389,7 +403,7 @@ impl EmbeddingService {
         self.inner
             .embed_batch(texts, batch_size)
             .await
-            .map_err(Self::unavailable)
+            .map_err(Self::classify)
     }
 
     /// Generate bounded batches and record each successful provider request once.
@@ -499,6 +513,28 @@ mod tests {
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].len(), 768);
         assert_eq!(result[1].len(), 768);
+    }
+
+    /// Issue #53: only a deterministic input rejection becomes the
+    /// per-item Embedding error the indexer marks the file failed with
+    /// (failure_stage "embedding"); every other failure keeps the
+    /// transient EmbeddingUnavailable contract (pause and retry).
+    #[test]
+    fn deterministic_rejection_is_per_item_everything_else_is_outage() {
+        let rejected = EmbeddingService::classify(fold_embeddings::Error::InvalidInput(
+            "OpenAI error: Invalid 'input': maximum context length is 8192 tokens".to_string(),
+        ));
+        assert!(matches!(rejected, Error::Embedding(_)), "{rejected:?}");
+
+        for outage in [
+            fold_embeddings::Error::Provider("500".to_string()),
+            fold_embeddings::Error::Internal("request failed".to_string()),
+            fold_embeddings::Error::NoCredentials,
+            fold_embeddings::Error::AllProvidersFailed,
+        ] {
+            let mapped = EmbeddingService::classify(outage);
+            assert!(matches!(mapped, Error::EmbeddingUnavailable(_)), "{mapped:?}");
+        }
     }
 
     #[tokio::test]

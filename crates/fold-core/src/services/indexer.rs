@@ -210,6 +210,73 @@ fn failure_stage(error: &Error) -> &'static str {
     }
 }
 
+/// Maximum input tokens the embedding provider accepts for one text.
+///
+/// 8,192 is the limit of OpenAI's `text-embedding-3-*` models — the family
+/// behind the production rejections in issue #53 — and a common ceiling
+/// elsewhere. The indexer cannot know which provider in the fallback chain
+/// will serve a request, and the provider config carries no per-model
+/// input limit today, so this stays one conservative constant rather than
+/// new config surface; a provider with a larger window merely receives
+/// slightly shorter embedding texts.
+const EMBED_INPUT_TOKEN_LIMIT: usize = 8_192;
+
+/// Byte budget for one embedding input: a conservative estimate of
+/// 1.5 bytes per token (`EMBED_INPUT_TOKEN_LIMIT * 3 / 2` = 12,288 bytes).
+///
+/// The ratio comes from the failing production content, not the usual
+/// 3-4 bytes-per-token prose heuristics: the issue #53 tenant's dense
+/// markdown tables, JSON and code passed 8,192 tokens within a 16,000-byte
+/// chunk plus a short summary — under 2 bytes per token — so 2 is the
+/// observed edge, not a safe margin. 1.5 keeps punctuation-dense text
+/// inside the limit and leaves headroom for the metadata lines
+/// `build_embedding_text` appends (title, context), while still letting
+/// three quarters of a maximal 16,000-byte chunk reach the vector.
+const EMBED_INPUT_BYTE_BUDGET: usize = EMBED_INPUT_TOKEN_LIMIT / 2 * 3;
+
+/// Largest index not exceeding `index` that lies on a UTF-8 character
+/// boundary of `s`. (Mirror of the private helpers in llm.rs/memory.rs.)
+fn floor_char_boundary(s: &str, index: usize) -> usize {
+    if index >= s.len() {
+        return s.len();
+    }
+    let mut i = index;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Bound one chunk's embedding text to the provider input budget (#53).
+///
+/// Preference order: chunk plus summary (the normal, most searchable
+/// input); the chunk alone when the pair would overflow; a UTF-8-safe
+/// prefix of the chunk when even the chunk alone would. Truncation only
+/// affects the embedded text — the stored memory content is untouched,
+/// and a shortened embedding still lands the chunk in search.
+///
+/// Returns the text and whether anything was dropped, so the caller can
+/// record that bounding kicked in.
+fn bounded_embedding_text(chunk: &str, summary: &str, budget: usize) -> (String, bool) {
+    let combined_len = if summary.is_empty() {
+        chunk.len()
+    } else {
+        chunk.len() + 2 + summary.len()
+    };
+    if combined_len <= budget {
+        let text = if summary.is_empty() {
+            chunk.to_string()
+        } else {
+            format!("{}\n\n{}", chunk, summary)
+        };
+        return (text, false);
+    }
+    if chunk.len() <= budget {
+        return (chunk.to_string(), true);
+    }
+    (chunk[..floor_char_boundary(chunk, budget)].to_string(), true)
+}
+
 /// Seconds since the Unix epoch for a file's mtime, or 0 when the platform
 /// or filesystem does not report one. Only ever compared with itself, as
 /// part of the synthetic hash standing in for unread content.
@@ -1931,6 +1998,11 @@ impl IndexerService {
     /// provider instead of hammering it. When the patience window expires
     /// the EmbeddingUnavailable error propagates, the walk stops, and the
     /// job pauses until the provider recovers.
+    ///
+    /// Only the transient class waits. A deterministic input rejection
+    /// arrives as `Error::Embedding` (issue #53) and falls straight
+    /// through to the caller: retrying the identical input cannot succeed,
+    /// so the file is marked failed and the pass continues.
     async fn add_for_indexing_with_embed_wait(
         &self,
         project: &Project,
@@ -2024,10 +2096,26 @@ impl IndexerService {
         );
 
         let title = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
+
+        // Bound the embedded copy to the provider input budget (#53); the
+        // stored content stays whole.
+        let (embed_text, embed_bounded) =
+            bounded_embedding_text(content, "", EMBED_INPUT_BYTE_BUDGET);
+        if embed_bounded {
+            debug!(
+                file = %rel_path,
+                content_bytes = content.len(),
+                embedded_bytes = embed_text.len(),
+                budget = EMBED_INPUT_BYTE_BUDGET,
+                "Embedding input bounded to the provider token budget"
+            );
+        }
+
         let create = MemoryCreate {
             id: Some(memory_id.to_string()),
             memory_type: MemoryType::Codebase,
             content: content.to_string(),
+            embedding_content: embed_bounded.then_some(embed_text),
             author: author.map(String::from),
             title: Some(title),
             context: Some(format!(
@@ -2491,12 +2579,28 @@ impl IndexerService {
 
             // Memory content = LLM summary (matching system convention: content is the summary,
             // file_path + line_start/line_end point to the source).
-            // Embedding = raw text + summary combined (for accurate vector search).
+            // Embedding = raw text + summary combined (for accurate vector
+            // search), bounded to the provider's input token budget so an
+            // oversized text never reaches the provider as a 400 (#53).
+            let (embed_text, embed_bounded) =
+                bounded_embedding_text(&chunk.content, &chunk_summary, EMBED_INPUT_BYTE_BUDGET);
+            if embed_bounded {
+                debug!(
+                    file = %rel_path,
+                    chunk = i + 1,
+                    chunk_bytes = chunk.content.len(),
+                    summary_bytes = chunk_summary.len(),
+                    embedded_bytes = embed_text.len(),
+                    budget = EMBED_INPUT_BYTE_BUDGET,
+                    "Embedding input bounded to the provider token budget"
+                );
+            }
             let (chunk_content, chunk_embedding) = if chunk_summary.is_empty() {
-                (chunk.content.clone(), None)
+                // No summary: the chunk itself is stored and embedded; an
+                // explicit embedding copy is only needed when bounding cut it.
+                (chunk.content.clone(), embed_bounded.then_some(embed_text))
             } else {
-                let embedding_text = format!("{}\n\n{}", chunk.content, chunk_summary);
-                (chunk_summary, Some(embedding_text))
+                (chunk_summary, Some(embed_text))
             };
 
             let mut chunk_metadata = HashMap::new();
@@ -2999,5 +3103,209 @@ mod tests {
         // zero is the conservative side (failures read as new).
         assert_eq!(result.errors_previously_known, 0);
         assert!(!result.only_known_failures());
+    }
+
+    // ── Embedding input bounding (issue #53) ────────────────────────
+
+    /// Within budget nothing changes: the embedded text stays chunk plus
+    /// summary, exactly as before.
+    #[test]
+    fn embedding_text_within_budget_keeps_chunk_and_summary() {
+        let (text, bounded) = bounded_embedding_text("fn main() {}", "Entry point.", 1000);
+        assert_eq!(text, "fn main() {}\n\nEntry point.");
+        assert!(!bounded);
+    }
+
+    /// A chunk-plus-summary overflow drops the summary and embeds the
+    /// chunk alone — whole, since it fits on its own.
+    #[test]
+    fn overflowing_chunk_plus_summary_embeds_the_chunk_alone() {
+        let chunk = "x".repeat(90);
+        let summary = "y".repeat(20);
+        let (text, bounded) = bounded_embedding_text(&chunk, &summary, 100);
+        assert_eq!(text, chunk);
+        assert!(bounded);
+    }
+
+    /// A chunk that alone exceeds the budget is truncated on a UTF-8
+    /// character boundary, never past the budget.
+    #[test]
+    fn oversized_chunk_is_truncated_at_a_char_boundary_within_budget() {
+        // Three-byte characters guarantee the naive byte cut would land
+        // inside a character.
+        let chunk = "€".repeat(50); // 150 bytes
+        let (text, bounded) = bounded_embedding_text(&chunk, "summary", 100);
+        assert!(bounded);
+        assert!(text.len() <= 100, "len {} exceeds budget", text.len());
+        assert_eq!(text.len() % 3, 0, "cut mid-character");
+        assert!(chunk.starts_with(&text));
+        assert!(text.chars().all(|c| c == '€'));
+
+        // Empty-summary path bounds the raw content the same way.
+        let (raw, raw_bounded) = bounded_embedding_text(&chunk, "", 100);
+        assert!(raw_bounded);
+        assert!(raw.len() <= 100);
+    }
+
+    /// The real budget stays conservative: a maximal 16,000-byte chunk
+    /// plus a summary — the exact shape behind the production 400s — is
+    /// always bounded below the byte budget of the 8,192-token limit.
+    #[test]
+    fn production_shape_is_bounded_below_the_token_budget() {
+        assert_eq!(EMBED_INPUT_BYTE_BUDGET, 12_288);
+        let chunk = "a".repeat(16_000);
+        let summary = "b".repeat(400);
+        let (text, bounded) = bounded_embedding_text(&chunk, &summary, EMBED_INPUT_BYTE_BUDGET);
+        assert!(bounded);
+        assert!(text.len() <= EMBED_INPUT_BYTE_BUDGET);
+    }
+
+    // ── Per-item rejection keeps the pass alive (issue #53) ─────────
+
+    /// A deterministic embedding rejection (the provider's 400 for an
+    /// over-limit input) must fail the FILE, not the pass: the file gets
+    /// an index_failed marker with failure_stage "embedding", the walk
+    /// carries on (no embeddings_stalled, no EmbeddingUnavailable), the
+    /// pass completes and orphan cleanup runs. Before this fix the same
+    /// rejection was classified as an outage: 300 s of identical retries,
+    /// a paused job, and a breaker trip that froze other projects too.
+    #[tokio::test]
+    async fn per_item_embedding_rejection_fails_the_file_and_the_pass_continues() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use serde_json::json;
+
+        // Project tree: one small markdown note. One line stays under the
+        // chunker's min_chunk_lines, so the raw-content path embeds it
+        // without needing the LLM summariser.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("note.md"),
+            "A single-line note that the embedding provider will reject.",
+        )
+        .unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+
+        let db = crate::db::init_pool(":memory:").await.unwrap();
+        crate::db::migrate(&db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO projects (id, slug, name, provider, root_path) VALUES ('proj-53', 'proj-53', 'Issue 53', 'local', ?)",
+        )
+        .bind(&root)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        // Embedding provider stub: every request is the observed OpenAI
+        // 400 invalid-input rejection.
+        let app = Router::new().route(
+            "/embeddings",
+            post(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": {
+                            "message": "Invalid 'input': maximum context length is 8192 tokens.",
+                            "type": "invalid_request_error"
+                        }
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let embeddings = Arc::new(
+            crate::services::EmbeddingService::from_config(&crate::config::EmbeddingConfig {
+                providers: vec![crate::config::EmbeddingProvider {
+                    name: "openai".to_string(),
+                    base_url: format!("http://{address}"),
+                    model: "text-embedding-3-small".to_string(),
+                    api_key: "test-key".to_string(),
+                    priority: 1,
+                    search_priority: None,
+                }],
+                dimension: 768,
+            })
+            .unwrap(),
+        );
+
+        // The LLM is configured (so the walk does not wait for it) but the
+        // raw-content path never calls it. Qdrant is a dead endpoint: the
+        // embed fails first, and orphan cleanup treats vector deletion as
+        // non-fatal.
+        let llm = Arc::new(crate::services::LlmService::from_config(
+            &crate::config::LlmConfig {
+                providers: vec![crate::config::LlmProvider {
+                    name: "test".to_string(),
+                    provider_type: Some("openai_compat".to_string()),
+                    base_url: "http://127.0.0.1:9".to_string(),
+                    model: "test".to_string(),
+                    api_key: "unused".to_string(),
+                    priority: 1,
+                    extra_headers: None,
+                }],
+            },
+        ));
+        let qdrant = Arc::new(
+            crate::services::QdrantService::new_unchecked(&fold_qdrant::QdrantConfig::new(
+                "http://127.0.0.1:1",
+                "test53_",
+            ))
+            .unwrap(),
+        );
+        let fold_storage = Arc::new(FoldStorageService::new());
+        let memory = MemoryService::new(
+            db.clone(),
+            qdrant,
+            embeddings.clone(),
+            llm.clone(),
+            fold_storage,
+        );
+
+        // A stale row for a file that is no longer on disk: proof that
+        // orphan cleanup ran after the failed file.
+        memory
+            .add_index_skip_marker("proj-53", "orphan-53", "gone.md", HashMap::new())
+            .await
+            .unwrap();
+
+        let indexer = IndexerService::new(memory, llm);
+
+        let mut project = Project::new("Issue 53".to_string());
+        project.id = "proj-53".to_string();
+        project.slug = "proj-53".to_string();
+        project.root_path = Some(root);
+
+        let result = indexer
+            .index_project(&project, None, None, None, false, "job-53", None)
+            .await
+            .expect("a per-item rejection must not stall the pass into EmbeddingUnavailable");
+
+        // The file failed, the pass completed, orphan cleanup ran.
+        assert_eq!(result.total_files, 1);
+        assert_eq!(result.indexed_files, 0);
+        assert_eq!(result.errors, 1);
+        assert_eq!(result.orphans_removed, 1, "orphan cleanup must run");
+
+        // The file carries a countable index_failed marker attributing the
+        // failure to the embedding stage.
+        let metadata: String = sqlx::query_scalar(
+            "SELECT metadata FROM memories WHERE project_id = 'proj-53' AND file_path = 'note.md'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&metadata).unwrap();
+        assert_eq!(meta["index_failed"], json!(true));
+        assert_eq!(meta["failure_stage"], json!("embedding"));
+
+        // The rejection never touched the provider breaker, so other
+        // projects' indexing is not paused by this file.
+        assert!(!embeddings.is_in_error_state().await);
+        assert!(embeddings.get_error_info().await.is_none());
+        assert!(embeddings.is_available().await);
+
+        server.abort();
     }
 }

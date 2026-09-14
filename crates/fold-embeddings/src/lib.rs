@@ -72,6 +72,15 @@ pub enum Error {
     #[error("Provider error: {0}")]
     Provider(String),
 
+    /// The provider rejected this input as invalid (HTTP 400/413/422, or a
+    /// provider-stable invalid-input message such as an exceeded token
+    /// limit). Deterministic for this text: resending the same input fails
+    /// the same way every time, so callers must treat it as a per-item
+    /// failure — never as a provider outage — and it is excluded from the
+    /// retry loop and the failure breaker (issue #53).
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
+
     /// No credentials configured
     #[error("No credentials configured")]
     NoCredentials,
@@ -83,6 +92,45 @@ pub enum Error {
 
 /// Result type for embedding operations.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Classify a provider's error answer by HTTP status (issue #53).
+///
+/// A 400-class invalid-input status is a deterministic per-item rejection:
+/// the same text fails the same way on every attempt, so retrying,
+/// failing over, and tripping the outage breaker cannot help and only
+/// stall unrelated work. Authentication (401/403), rate limiting (429)
+/// and server-side failures stay outage-class [`Error::Provider`] — they
+/// say nothing about the input and recover with time or operator action.
+///
+/// Status is the most structured signal the HTTP providers preserve. When
+/// it is inconclusive (a proxy such as OpenRouter can answer 200 with the
+/// upstream error in the body), fall back to matching provider-stable
+/// message signatures — and only those, mirroring the issue #50 transport
+/// classifier in fold-core's llm.rs, so arbitrary provider text is never
+/// interpreted.
+fn classify_provider_error(status: u16, message: String) -> Error {
+    // Outage-class first: these recover without the input changing, so
+    // they must keep pausing work rather than failing items.
+    if matches!(status, 401 | 403 | 408 | 429) || (500..600).contains(&status) {
+        return Error::Provider(message);
+    }
+    if matches!(status, 400 | 413 | 422) || is_invalid_input_message(&message) {
+        return Error::InvalidInput(message);
+    }
+    Error::Provider(message)
+}
+
+/// Provider-stable signatures of an input rejection, for responses whose
+/// HTTP status is inconclusive. The observed production rejection (issue
+/// #53) is OpenAI's `Invalid 'input': maximum context length is 8192
+/// tokens.`; only such known-stable phrases are matched, never arbitrary
+/// provider text (the #50 precedent).
+fn is_invalid_input_message(message: &str) -> bool {
+    let msg = message.to_ascii_lowercase();
+    msg.contains("maximum context length")
+        || msg.contains("invalid 'input'")
+        || msg.contains("input is too long")
+}
 
 // ============================================================================
 // Configuration types
@@ -612,6 +660,29 @@ impl EmbeddingService {
         *last_check = Some(Instant::now());
     }
 
+    /// Fold an all-provider failure into the breaker and return it.
+    ///
+    /// A deterministic input rejection ([`Error::InvalidInput`]) is
+    /// excluded: it is the item's fault, not the provider's, so it must
+    /// not open the breaker that pauses every other caller's indexing
+    /// (issue #53 — one oversized chunk paused unrelated projects).
+    async fn record_all_provider_failure(&self, err: Error) -> Error {
+        if !matches!(err, Error::InvalidInput(_)) {
+            self.record_error(&err.to_string()).await;
+        }
+        err
+    }
+
+    /// Whether a per-provider failure should reach the error callback that
+    /// persists provider error counters (issue #40). A deterministic input
+    /// rejection is excluded for the same reason it skips the breaker: a
+    /// healthy provider correctly refusing one bad input must not read as
+    /// a broken provider (issue #53 — 71,958 recorded errors on one
+    /// tenant were this single rejection repeated).
+    fn counts_as_provider_error(error: &Error) -> bool {
+        !matches!(error, Error::InvalidInput(_))
+    }
+
     /// Clear the breaker after a successful call.
     async fn clear_error(&self) {
         if self.inner.error_count.swap(0, Ordering::Relaxed) > 0 {
@@ -699,7 +770,7 @@ impl EmbeddingService {
                         error = %e,
                         "Embedding provider failed, trying next"
                     );
-                    if !provider.id.is_empty() {
+                    if !provider.id.is_empty() && Self::counts_as_provider_error(&e) {
                         if let Some(callbacks) = &self.inner.callbacks {
                             callbacks
                                 .on_provider_error(&provider.id, &e.to_string())
@@ -714,8 +785,7 @@ impl EmbeddingService {
         // When providers are configured but ALL fail, return error (don't use hash fallback)
         // This ensures indexing stops and waits for providers to come back online
         let err = last_error.unwrap_or(Error::AllProvidersFailed);
-        self.record_error(&err.to_string()).await;
-        Err(err)
+        Err(self.record_all_provider_failure(err).await)
     }
 
     /// Generate embedding for a single text.
@@ -760,7 +830,7 @@ impl EmbeddingService {
                         error = %e,
                         "Embedding provider failed, trying next"
                     );
-                    if !provider.id.is_empty() {
+                    if !provider.id.is_empty() && Self::counts_as_provider_error(&e) {
                         if let Some(callbacks) = &self.inner.callbacks {
                             callbacks
                                 .on_provider_error(&provider.id, &e.to_string())
@@ -774,8 +844,7 @@ impl EmbeddingService {
 
         // When providers are configured but ALL fail, return error
         let err = last_error.unwrap_or(Error::AllProvidersFailed);
-        self.record_error(&err.to_string()).await;
-        Err(err)
+        Err(self.record_all_provider_failure(err).await)
     }
 
     /// Generate embedding for a single text using search-priority ordering.
@@ -837,7 +906,7 @@ impl EmbeddingService {
                         error = %e,
                         "Search embedding provider failed, trying next"
                     );
-                    if !provider.id.is_empty() {
+                    if !provider.id.is_empty() && Self::counts_as_provider_error(&e) {
                         if let Some(callbacks) = &self.inner.callbacks {
                             callbacks
                                 .on_provider_error(&provider.id, &e.to_string())
@@ -851,8 +920,7 @@ impl EmbeddingService {
 
         // When providers are configured but ALL fail, return error
         let err = last_error.unwrap_or(Error::AllProvidersFailed);
-        self.record_error(&err.to_string()).await;
-        Err(err)
+        Err(self.record_all_provider_failure(err).await)
     }
 
     /// Generate embeddings in batches for large inputs.
@@ -1041,11 +1109,11 @@ impl EmbeddingService {
         let resp: GeminiEmbedResponse = Self::read_json_response(response, "Gemini embed").await?;
 
         if let Some(error) = resp.error {
-            return Err(Error::Provider(format!(
-                "Gemini error ({}): {}",
-                error.code.unwrap_or(status.as_u16() as i32),
-                error.message
-            )));
+            let code = error.code.unwrap_or(status.as_u16() as i32);
+            return Err(classify_provider_error(
+                u16::try_from(code).unwrap_or(0),
+                format!("Gemini error ({}): {}", code, error.message),
+            ));
         }
 
         resp.embedding
@@ -1094,11 +1162,11 @@ impl EmbeddingService {
             Self::read_json_response(response, "Gemini batch embed").await?;
 
         if let Some(error) = resp.error {
-            return Err(Error::Provider(format!(
-                "Gemini batch error ({}): {}",
-                error.code.unwrap_or(status.as_u16() as i32),
-                error.message
-            )));
+            let code = error.code.unwrap_or(status.as_u16() as i32);
+            return Err(classify_provider_error(
+                u16::try_from(code).unwrap_or(0),
+                format!("Gemini batch error ({}): {}", code, error.message),
+            ));
         }
 
         resp.embeddings
@@ -1148,11 +1216,15 @@ impl EmbeddingService {
             .await
             .map_err(|e| Error::Internal(format!("OpenAI request failed: {}", e)))?;
 
+        let status = response.status().as_u16();
         let resp: OpenAIEmbedResponse = Self::read_json_response(response, "OpenAI embed").await?;
         let usage = resp.usage.map(Into::into).unwrap_or_default();
 
         if let Some(error) = resp.error {
-            return Err(Error::Provider(format!("OpenAI error: {}", error.message)));
+            return Err(classify_provider_error(
+                status,
+                format!("OpenAI error: {}", error.message),
+            ));
         }
 
         resp.data
@@ -1198,15 +1270,16 @@ impl EmbeddingService {
             .await
             .map_err(|e| Error::Internal(format!("OpenAI batch request failed: {}", e)))?;
 
+        let status = response.status().as_u16();
         let resp: OpenAIEmbedResponse =
             Self::read_json_response(response, "OpenAI batch embed").await?;
         let usage = resp.usage.map(Into::into).unwrap_or_default();
 
         if let Some(error) = resp.error {
-            return Err(Error::Provider(format!(
-                "OpenAI batch error: {}",
-                error.message
-            )));
+            return Err(classify_provider_error(
+                status,
+                format!("OpenAI batch error: {}", error.message),
+            ));
         }
 
         let mut data = resp
@@ -1309,6 +1382,11 @@ impl EmbeddingService {
 
     /// Check if an error is retryable (rate limit, temporary failure).
     fn is_retryable(error: &Error) -> bool {
+        // A deterministic input rejection never becomes valid by resending
+        // the identical input (issue #53).
+        if matches!(error, Error::InvalidInput(_)) {
+            return false;
+        }
         let msg = error.to_string().to_lowercase();
         msg.contains("rate")
             || msg.contains("limit")
@@ -1528,5 +1606,123 @@ mod tests {
         }
         assert!(service.is_available().await);
         assert!(!service.is_in_error_state().await);
+    }
+
+    // ── Deterministic input rejections (issue #53) ──────────────────
+
+    /// The exact rejection observed in production — OpenAI's 400 for an
+    /// input over the model's 8,192-token limit — classifies as a per-item
+    /// InvalidInput, by status and by message signature alone.
+    #[test]
+    fn observed_openai_token_limit_rejection_is_invalid_input() {
+        let observed = "Invalid 'input': maximum context length is 8192 tokens";
+
+        // Status 400: deterministic regardless of message.
+        assert!(matches!(
+            classify_provider_error(400, format!("OpenAI error: {}", observed)),
+            Error::InvalidInput(_)
+        ));
+
+        // Inconclusive status (a proxy answering 200 with the upstream
+        // error in the body): the stable message signature still catches it.
+        assert!(matches!(
+            classify_provider_error(200, format!("OpenAI error: {}", observed)),
+            Error::InvalidInput(_)
+        ));
+        assert!(is_invalid_input_message(observed));
+    }
+
+    /// Outage-class answers keep their outage classification: auth, quota
+    /// and server errors recover without the input changing, and an
+    /// unknown answer defaults to outage (the conservative side — it
+    /// pauses and retries instead of failing files).
+    #[test]
+    fn outage_class_statuses_stay_provider_errors() {
+        for status in [401u16, 403, 408, 429, 500, 502, 503] {
+            assert!(
+                matches!(
+                    classify_provider_error(status, "anything".to_string()),
+                    Error::Provider(_)
+                ),
+                "status {status} must stay outage-class"
+            );
+        }
+        // 429 stays outage-class even when the message mentions a limit.
+        assert!(matches!(
+            classify_provider_error(429, "maximum context length reached".to_string()),
+            Error::Provider(_)
+        ));
+        // Unknown answer, no known signature: outage-class by default.
+        assert!(matches!(
+            classify_provider_error(200, "something unexpected".to_string()),
+            Error::Provider(_)
+        ));
+        // Other deterministic rejections: 413 and 422.
+        assert!(matches!(
+            classify_provider_error(413, "payload too large".to_string()),
+            Error::InvalidInput(_)
+        ));
+        assert!(matches!(
+            classify_provider_error(422, "unprocessable".to_string()),
+            Error::InvalidInput(_)
+        ));
+    }
+
+    /// Resending an invalid input can never succeed, so the per-provider
+    /// retry loop must not spend attempts on it.
+    #[test]
+    fn invalid_input_is_never_retryable() {
+        assert!(!EmbeddingService::is_retryable(&Error::InvalidInput(
+            "maximum context length is 8192 tokens".to_string()
+        )));
+        // Sanity: rate limits stay retryable.
+        assert!(EmbeddingService::is_retryable(&Error::Provider(
+            "429 rate limit".to_string()
+        )));
+    }
+
+    /// One bad input must not open the breaker that pauses every other
+    /// project's indexing (issue #53): the deterministic class bypasses
+    /// record_error entirely, while real failures still count.
+    #[tokio::test]
+    async fn invalid_input_leaves_the_breaker_and_error_state_untouched() {
+        let service = breaker_test_service();
+
+        for _ in 0..ERROR_THRESHOLD {
+            let err = service
+                .record_all_provider_failure(Error::InvalidInput(
+                    "Invalid 'input': maximum context length is 8192 tokens".to_string(),
+                ))
+                .await;
+            assert!(matches!(err, Error::InvalidInput(_)), "error passes through");
+        }
+
+        assert!(service.is_available().await);
+        assert!(!service.is_in_error_state().await);
+        assert!(service.get_error_info().await.is_none());
+
+        // Contrast: the same number of outage-class failures opens it.
+        for _ in 0..ERROR_THRESHOLD {
+            service
+                .record_all_provider_failure(Error::Provider("down".to_string()))
+                .await;
+        }
+        assert!(service.is_in_error_state().await);
+    }
+
+    /// The persisted per-provider error counter (issue #40) is likewise
+    /// spared: a healthy provider refusing one bad input must not read as
+    /// broken. Everything else still counts.
+    #[test]
+    fn invalid_input_is_excluded_from_provider_error_callbacks() {
+        assert!(!EmbeddingService::counts_as_provider_error(
+            &Error::InvalidInput("too long".to_string())
+        ));
+        assert!(EmbeddingService::counts_as_provider_error(&Error::Provider(
+            "500".to_string()
+        )));
+        assert!(EmbeddingService::counts_as_provider_error(&Error::Internal(
+            "timeout".to_string()
+        )));
     }
 }
