@@ -15,3 +15,9 @@ serde_json = "1.0"
 thiserror = "1.0"
 tracing = "0.1"
 async-trait = "0.1"
+
+[dev-dependencies]
+# The probe-asymmetry tests (issue #54) answer one real HTTP request from a
+# raw socket, which needs tokio's net and io-util on top of the runtime
+# features the library itself uses.
+tokio = { version = "1.0", features = ["rt-multi-thread", "sync", "macros", "net", "io-util"] }

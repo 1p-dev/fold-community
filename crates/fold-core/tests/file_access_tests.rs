@@ -207,6 +207,8 @@ async fn build_test_state(pool: DbPool) -> AppState {
     let providers = Arc::new(ProviderRegistry::with_defaults());
     let events = Arc::new(EventBroadcaster::new());
 
+    let index_guard = fold_core::services::IndexGuard::new(llm.clone(), embeddings.clone());
+
     AppState {
         db: pool,
         qdrant,
@@ -226,6 +228,7 @@ async fn build_test_state(pool: DbPool) -> AppState {
         content_resolver,
         fold_storage,
         events,
+        index_guard,
     }
 }
 

@@ -32,6 +32,9 @@ use super::decay::{
     DEFAULT_STRENGTH_WEIGHT,
 };
 use super::fold_storage::FoldStorageService;
+use super::index_guard::{
+    GuardRequest, IndexGuard, IndexPath, ProviderNeeds, RefusalReason, ScopeEstimate, WorkOrigin,
+};
 use super::EmbeddingService;
 use super::LlmService;
 use fold_qdrant::{QdrantService, SearchFilter};
@@ -83,6 +86,12 @@ pub struct HealProjectReport {
     pub files_deferred: u64,
     /// Rows whose in-place rebuild failed for a non-provider reason.
     pub failed: u64,
+    /// Set when the index guard refused the heal (issue #54): the provider
+    /// was not answering, or the heal would have re-embedded more rows
+    /// than fold may start on its own. Nothing was embedded; `reembedded`
+    /// is zero and the job completes rather than failing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guard_refusal: Option<RefusalReason>,
 }
 
 /// Snapshot of a source file for in-place heals: its current content hash
@@ -1884,15 +1893,16 @@ Return JSON:
     /// returned unchanged so the job worker can pause the job.
     pub async fn heal_project_embeddings<F>(
         &self,
+        guard: &IndexGuard,
+        origin: WorkOrigin,
         project_id: &str,
         job_id: &str,
-        mut progress: F,
+        progress: F,
     ) -> Result<HealProjectReport>
     where
         F: FnMut(u64, u64) + Send,
     {
         let project = db::get_project(&self.db, project_id).await?;
-        let project_root = std::path::PathBuf::from(&project.root_path);
         let slug = project.slug.clone();
 
         let rows = self.list_non_marker_rows(project_id).await?;
@@ -1904,11 +1914,60 @@ Return JSON:
         // Group rows by file so each source file is read and hashed once.
         missing.sort_by(|a, b| a.1.cmp(&b.1));
 
+        self.heal_missing_rows(guard, origin, &project, missing, job_id, progress)
+            .await
+    }
+
+    /// The spending half of the heal: one guard check for the whole pass,
+    /// then the rows.
+    ///
+    /// Split from the scan above so the refusal path can be exercised
+    /// without a vector store (issue #54), and so the guard sees the real
+    /// row count rather than an estimate.
+    async fn heal_missing_rows<F>(
+        &self,
+        guard: &IndexGuard,
+        origin: WorkOrigin,
+        project: &db::Project,
+        missing: Vec<(String, Option<String>, Option<String>)>,
+        job_id: &str,
+        mut progress: F,
+    ) -> Result<HealProjectReport>
+    where
+        F: FnMut(u64, u64) + Send,
+    {
+        let project_root = std::path::PathBuf::from(&project.root_path);
+        let slug = project.slug.clone();
+        let project_id = project.id.as_str();
+
         let mut report = HealProjectReport {
             rows_missing: missing.len() as u64,
             ..Default::default()
         };
         if missing.is_empty() {
+            return Ok(report);
+        }
+
+        // Issue #54: one question for the whole pass, before the first
+        // embedding call. A heal against a provider that is failing would
+        // otherwise grind row by row, spending a call per row to learn the
+        // same answer; above the bound it would re-embed more than fold
+        // may start on its own.
+        let verdict = guard
+            .check(
+                GuardRequest::self_initiated(
+                    IndexPath::HealJob,
+                    ScopeEstimate::Rows {
+                        rows: report.rows_missing,
+                    },
+                    ProviderNeeds::Embedding,
+                )
+                .with_origin(origin)
+                .for_project(project_id, &slug),
+            )
+            .await;
+        if let Some(reason) = verdict.into_refusal() {
+            report.guard_refusal = Some(reason);
             return Ok(report);
         }
 
@@ -1924,7 +1983,7 @@ Return JSON:
                 Some(m) => m,
                 None => continue,
             };
-            self.resolve_memory_content(&mut memory, &project, &project_root)
+            self.resolve_memory_content(&mut memory, project, &project_root)
                 .await;
 
             let is_file_row = source.as_deref() == Some("file") && file_path.is_some();
@@ -3084,5 +3143,201 @@ mod heal_tests {
         );
         let empty = memory_row("   ", json!({"is_file_summary": true}), 0, 0);
         assert!(rebuild_file_embed_source(&empty, None).is_none());
+    }
+
+    // ── The heal asks before it spends (issue #54) ──────────────────
+
+    /// A counting embeddings endpoint that answers every request with a
+    /// 500, plus the service pointed at it.
+    async fn failing_embeddings() -> (
+        Arc<EmbeddingService>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/embeddings",
+                post(|axum::extract::State(hits): axum::extract::State<Arc<AtomicUsize>>| async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": {"message": "upstream is down"}})),
+                    )
+                }),
+            )
+            .with_state(hits.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let embeddings = Arc::new(
+            EmbeddingService::from_config(&crate::config::EmbeddingConfig {
+                providers: vec![crate::config::EmbeddingProvider {
+                    name: "openai".to_string(),
+                    base_url: format!("http://{address}"),
+                    model: "text-embedding-3-small".to_string(),
+                    api_key: "test-key".to_string(),
+                    priority: 1,
+                    search_priority: None,
+                }],
+                dimension: 768,
+            })
+            .unwrap(),
+        );
+        (embeddings, hits, server)
+    }
+
+    fn heal_service(db: DbPool, embeddings: Arc<EmbeddingService>) -> (MemoryService, IndexGuard) {
+        let qdrant = Arc::new(
+            QdrantService::new_unchecked(&fold_qdrant::QdrantConfig::new(
+                "http://127.0.0.1:1",
+                "test54_",
+            ))
+            .unwrap(),
+        );
+        let llm = Arc::new(LlmService::from_config(&crate::config::LlmConfig {
+            providers: vec![],
+        }));
+        let service = MemoryService::new(
+            db,
+            qdrant,
+            embeddings.clone(),
+            llm.clone(),
+            Arc::new(FoldStorageService::new()),
+        );
+        (service, IndexGuard::new(llm, embeddings))
+    }
+
+    fn rows(n: usize) -> Vec<(String, Option<String>, Option<String>)> {
+        (0..n)
+            .map(|i| (format!("row-{i}"), None, Some("agent".to_string())))
+            .collect()
+    }
+
+    const HEAL_PROJECT: &str = "project-54";
+
+    async fn heal_test_db() -> DbPool {
+        let pool = db::init_pool(":memory:").await.unwrap();
+        db::migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO projects (id, slug, name, provider, root_path)
+             VALUES (?, ?, ?, 'local', '/tmp/project-54')",
+        )
+        .bind(HEAL_PROJECT)
+        .bind(HEAL_PROJECT)
+        .bind(HEAL_PROJECT)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool
+    }
+
+    /// The heal that started this: a provider that has been failing for
+    /// months must cost ONE call, not one per row. Before the guard, the
+    /// heal ground through every vectorless row, spending a provider call
+    /// each to learn the same answer, and reported failures instead of a
+    /// reason.
+    #[tokio::test]
+    async fn a_failing_provider_costs_the_heal_one_probe_not_one_call_per_row() {
+        use std::sync::atomic::Ordering;
+
+        let pool = heal_test_db().await;
+        let (embeddings, hits, server) = failing_embeddings().await;
+
+        // Arm the breaker the way real work does, then forget the cost.
+        for _ in 0..3 {
+            let _ = embeddings.embed_single("real work").await;
+        }
+        assert!(embeddings.is_in_error_state().await);
+        hits.store(0, Ordering::SeqCst);
+
+        let (service, guard) = heal_service(pool.clone(), embeddings);
+        let project = db::get_project(&pool, HEAL_PROJECT).await.unwrap();
+
+        let report = service
+            .heal_missing_rows(
+                &guard,
+                WorkOrigin::SelfInitiated,
+                &project,
+                rows(25),
+                "job-54",
+                |_, _| {},
+            )
+            .await
+            .expect("a refusal is a normal outcome, never an error");
+
+        assert_eq!(
+            report.guard_refusal.as_ref().map(|r| r.code),
+            Some(crate::services::RefusalCode::EmbeddingProviderFailing)
+        );
+        assert_eq!(report.reembedded, 0);
+        assert_eq!(report.failed, 0, "a refusal is not 25 failed rows");
+        assert_eq!(report.rows_missing, 25, "the report still says what it found");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "one probe for the pass, not one call per row"
+        );
+
+        server.abort();
+    }
+
+    /// Above the bound the heal stops even with a healthy provider: more
+    /// than SELF_INITIATED_REEMBED_BOUND rows is work a person asks for.
+    /// Nothing is probed — the size answers it.
+    #[tokio::test]
+    async fn a_heal_above_the_bound_is_refused_without_probing() {
+        use std::sync::atomic::Ordering;
+
+        let pool = heal_test_db().await;
+        let (embeddings, hits, server) = failing_embeddings().await;
+        let (service, guard) = heal_service(pool.clone(), embeddings);
+        let project = db::get_project(&pool, HEAL_PROJECT).await.unwrap();
+
+        let over = crate::services::SELF_INITIATED_REEMBED_BOUND as usize + 1;
+        let report = service
+            .heal_missing_rows(
+                &guard,
+                WorkOrigin::SelfInitiated,
+                &project,
+                rows(over),
+                "job-54",
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            report.guard_refusal.as_ref().map(|r| r.code),
+            Some(crate::services::RefusalCode::ScopeExceedsBound)
+        );
+        assert_eq!(report.reembedded, 0);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "the breaker is closed, so the healthy path never probes"
+        );
+
+        // The same heal asked for by a person is not refused: it gets past
+        // the bound and fails on the dead vector store instead, which is
+        // proof it went on to do the work.
+        let asked = service
+            .heal_missing_rows(
+                &guard,
+                WorkOrigin::OperatorRequest,
+                &project,
+                rows(over),
+                "job-54",
+                |_, _| {},
+            )
+            .await;
+        assert!(asked.is_err(), "an operator heal proceeds past the bound");
+
+        server.abort();
     }
 }

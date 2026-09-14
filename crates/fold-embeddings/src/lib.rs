@@ -57,6 +57,11 @@ const ERROR_THRESHOLD: u32 = 3;
 /// Minimum seconds between optimistic retries once the breaker is open.
 const HEALTH_CHECK_INTERVAL_SECS: u64 = 60;
 
+/// The one input [`EmbeddingService::probe`] sends. Short enough that no
+/// provider can reject it for size, so a failed probe always means the
+/// provider, never the input (issue #54).
+const PROBE_TEXT: &str = "fold embedding health probe";
+
 // ============================================================================
 // Error types
 // ============================================================================
@@ -632,13 +637,40 @@ impl EmbeddingService {
 
     /// Issue one tiny live embedding to test provider health.
     ///
-    /// Success resets the breaker (via the normal success path); failure
-    /// re-arms it. Intended for the job worker's provider check loop while
-    /// the breaker is open — never call this on a hot path.
+    /// Deliberately asymmetric (issue #54). A SUCCESS travels the normal
+    /// success path: the provider-used callback fires and the breaker
+    /// clears, so the job worker's recovery sweep can see the dependency
+    /// come back. A FAILURE records NOTHING: no `error_count` increment,
+    /// no `last_error`, no `on_provider_error` callback (the persisted
+    /// counter that reached 71,958 on one tenant), no breaker arming. A
+    /// probe is a question, not work: answering "still broken" must not
+    /// deepen the very state the caller is asking about, or a health check
+    /// run every 30 s would itself keep the provider looking worse.
+    ///
+    /// One request per credentialed provider, first success wins, no
+    /// retries — this is a health check, not an attempt to get an
+    /// embedding. Never call it on a hot path.
     pub async fn probe(&self) -> bool {
-        self.embed_single("fold embedding health probe")
-            .await
-            .is_ok()
+        let providers = {
+            let guard = self.inner.providers.read().await;
+            guard.clone()
+        };
+        for provider in providers.iter().filter(|p| p.has_credentials()) {
+            if self
+                .call_provider_single(provider, PROBE_TEXT)
+                .await
+                .is_ok()
+            {
+                if !provider.id.is_empty() {
+                    if let Some(callbacks) = &self.inner.callbacks {
+                        callbacks.on_provider_used(&provider.id).await;
+                    }
+                }
+                self.clear_error().await;
+                return true;
+            }
+        }
+        false
     }
 
     /// Last all-provider failure message and the consecutive failure count.
@@ -1708,6 +1740,170 @@ mod tests {
                 .await;
         }
         assert!(service.is_in_error_state().await);
+    }
+
+    // ── Probe asymmetry (issue #54) ─────────────────────────────────
+
+    /// Counts what the service reports about its providers.
+    struct CountingCallbacks {
+        used: Arc<AtomicU32>,
+        errors: Arc<AtomicU32>,
+    }
+
+    #[async_trait::async_trait]
+    impl EmbeddingCallbacks for CountingCallbacks {
+        async fn on_provider_used(&self, _provider_id: &str) {
+            self.used.fetch_add(1, Ordering::SeqCst);
+        }
+        async fn on_provider_error(&self, _provider_id: &str, _error: &str) {
+            self.errors.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Minimal HTTP/1.1 embeddings endpoint on a raw socket: counts the
+    /// requests it receives and answers each with a 200 vector or a 500.
+    async fn serve_embeddings(
+        listener: tokio::net::TcpListener,
+        healthy: Arc<std::sync::atomic::AtomicBool>,
+        hits: Arc<AtomicU32>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let Ok(n) = socket.read(&mut chunk).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                    let want = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= end + 4 + want {
+                        break;
+                    }
+                }
+            }
+            hits.fetch_add(1, Ordering::SeqCst);
+            let (status, body) = if healthy.load(Ordering::SeqCst) {
+                (
+                    "200 OK",
+                    json!({"data": [{"embedding": vec![0.01_f32; 768], "index": 0}]}).to_string(),
+                )
+            } else {
+                (
+                    "500 Internal Server Error",
+                    json!({"error": {"message": "upstream is down"}}).to_string(),
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    }
+
+    /// The probe's asymmetry, which the whole index guard rests on (issue
+    /// #54): a FAILING probe records nothing at all — no breaker count, no
+    /// last_error, no persisted provider-error callback — while a
+    /// SUCCEEDING probe travels the normal success path and clears the
+    /// breaker, which is what lets the worker's recovery sweep resume
+    /// paused jobs.
+    #[tokio::test]
+    async fn probe_failure_records_nothing_and_probe_success_clears_the_breaker() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hits = Arc::new(AtomicU32::new(0));
+        let server = tokio::spawn(serve_embeddings(
+            listener,
+            healthy.clone(),
+            hits.clone(),
+        ));
+
+        let used = Arc::new(AtomicU32::new(0));
+        let errors = Arc::new(AtomicU32::new(0));
+        let service = EmbeddingService::from_providers(
+            vec![RuntimeEmbeddingProvider {
+                id: "p1".to_string(),
+                name: "openai".to_string(),
+                base_url: format!("http://{address}"),
+                model: "text-embedding-3-small".to_string(),
+                api_key: Some("key".to_string()),
+                oauth_access_token: None,
+                dimension: Some(768),
+                priority: 1,
+                search_priority: None,
+            }],
+            768,
+            Some(Arc::new(CountingCallbacks {
+                used: used.clone(),
+                errors: errors.clone(),
+            })),
+        )
+        .unwrap();
+
+        // Arm the breaker the way real work does: three all-provider
+        // failures through the normal embed path.
+        for _ in 0..ERROR_THRESHOLD {
+            assert!(service.embed_single("real work").await.is_err());
+        }
+        assert!(service.is_in_error_state().await);
+        let errors_after_work = errors.load(Ordering::SeqCst);
+        assert!(errors_after_work > 0, "real failures still count");
+        let (_, count_after_work) = service.get_error_info().await.unwrap();
+
+        // A failing probe: one request, and nothing recorded anywhere.
+        hits.store(0, Ordering::SeqCst);
+        assert!(!service.probe().await);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "one request, no retries");
+        assert_eq!(
+            errors.load(Ordering::SeqCst),
+            errors_after_work,
+            "a failed probe must not touch the persisted provider error counter"
+        );
+        let (_, count_after_probe) = service.get_error_info().await.unwrap();
+        assert_eq!(
+            count_after_probe, count_after_work,
+            "a failed probe must not increment the breaker"
+        );
+
+        // A succeeding probe clears the breaker through the success path.
+        healthy.store(true, Ordering::SeqCst);
+        let used_before = used.load(Ordering::SeqCst);
+        assert!(service.probe().await);
+        assert!(!service.is_in_error_state().await);
+        assert!(service.is_available().await);
+        assert!(service.get_error_info().await.is_none());
+        assert_eq!(
+            used.load(Ordering::SeqCst),
+            used_before + 1,
+            "a successful probe reports the provider as used"
+        );
+
+        server.abort();
+    }
+
+    /// With no credentialed provider there is nothing to ask, so the probe
+    /// answers false rather than silently succeeding on a hash placeholder
+    /// (issue #54: the guard must never read placeholder mode as health).
+    #[tokio::test]
+    async fn probe_without_providers_is_false() {
+        let service = EmbeddingService::from_config(&test_config()).unwrap();
+        assert!(!service.probe().await);
     }
 
     /// The persisted per-provider error counter (issue #40) is likewise

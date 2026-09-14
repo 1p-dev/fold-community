@@ -3175,6 +3175,29 @@ mod tests {
         }
     }
 
+    /// Issue #54: the index format version must never widen a pass by
+    /// itself. This is the one self-initiated path with no guard call,
+    /// because it starts no work at all — it is a policy that answers
+    /// "no" by construction, and this test is what keeps it that way.
+    ///
+    /// A bump of `INDEX_FORMAT_VERSION` ships in an image. If an older or
+    /// unstamped row counted as stale, every tenant taking that image
+    /// would re-summarise and re-embed its whole index on the next pass,
+    /// unasked — the exact shape of the incident behind this issue, with
+    /// a release as the trigger instead of a provider fault. Only an
+    /// explicit 0 stamp, written by an operator for one project, requests
+    /// a rebuild.
+    #[test]
+    fn format_version_bump_never_widens_a_self_initiated_pass() {
+        // Unstamped (pre-versioning rows): current, never rebuilt.
+        assert!(!format_rebuild_requested(None));
+        // A NEWER stamp than this build knows: still current. A downgrade
+        // must not trigger a fleet rebuild either.
+        assert!(!format_rebuild_requested(Some(INDEX_FORMAT_VERSION + 1)));
+        // The deliberate opt-in, and the only one.
+        assert!(format_rebuild_requested(Some(0)));
+    }
+
     #[test]
     fn all_attempted_failed_requires_errors_and_no_successes() {
         assert!(result_with(0, 0, 5).all_attempted_failed());

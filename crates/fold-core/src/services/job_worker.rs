@@ -21,8 +21,9 @@ use crate::config;
 use crate::db::{self, DbPool, JobType, LogLevel};
 use crate::error::{Error, Result};
 use crate::services::{
-    CommitIndexerService, EmbeddingService, EventBroadcaster, GitHubService, GitLocalService,
-    IndexJobCheckpoint, IndexerService, LlmService, MemoryService, MetadataSyncService,
+    CommitIndexerService, EventBroadcaster, GitHubService, GitLocalService, GuardRequest,
+    IndexGuard, IndexJobCheckpoint, IndexPath, IndexerService, LlmService, MemoryService,
+    MetadataSyncService, ProviderNeeds, ScopeEstimate, WorkOrigin,
 };
 
 /// Poll interval for checking new jobs (seconds)
@@ -68,7 +69,6 @@ struct JobWorkerInner {
     git_local: Arc<GitLocalService>,
     indexer: IndexerService,
     llm: Arc<LlmService>,
-    embeddings: Arc<EmbeddingService>,
     events: Arc<EventBroadcaster>,
     running: RwLock<bool>,
     active_jobs: RwLock<usize>,
@@ -83,6 +83,11 @@ struct JobWorkerInner {
     providers_available: RwLock<bool>,
     /// Base path for cloned repositories
     repos_path: PathBuf,
+    /// The gate in front of every self-initiated path (issue #54).
+    guard: IndexGuard,
+    /// True while the deferred-work sweep is being refused, so the reason
+    /// is logged once per outage rather than once per second.
+    resume_refusal_logged: RwLock<bool>,
 }
 
 impl JobWorker {
@@ -95,9 +100,9 @@ impl JobWorker {
         git_local: Arc<GitLocalService>,
         indexer: IndexerService,
         llm: Arc<LlmService>,
-        embeddings: Arc<EmbeddingService>,
         events: Arc<EventBroadcaster>,
         repos_path: PathBuf,
+        guard: IndexGuard,
     ) -> Self {
         // Generate unique worker ID
         let worker_id = format!("worker-{}-{}", hostname(), nanoid::nanoid!(8));
@@ -114,7 +119,6 @@ impl JobWorker {
                 git_local,
                 indexer,
                 llm,
-                embeddings,
                 events,
                 running: RwLock::new(false),
                 active_jobs: RwLock::new(0),
@@ -124,6 +128,8 @@ impl JobWorker {
                 worker_id,
                 providers_available: RwLock::new(true),
                 repos_path,
+                guard,
+                resume_refusal_logged: RwLock::new(false),
             }),
         }
     }
@@ -228,8 +234,8 @@ impl JobWorker {
             }
 
             if last_pause_sweep.elapsed() >= Duration::from_secs(1) {
-                match db::resume_due_projects(&self.inner.db, 100).await {
-                    Ok(resumed) if !resumed.is_empty() => {
+                match self.sweep_due_project_resumes().await {
+                    Ok(Some(resumed)) if !resumed.is_empty() => {
                         info!(projects = resumed.len(), "Resumed timed project pauses");
                     }
                     Ok(_) => {}
@@ -293,21 +299,81 @@ impl JobWorker {
     ///
     /// Configuration alone is not availability: during the 2026-09 Gemini
     /// billing outage every provider was configured yet returned 403 for a
-    /// day (issue #39). When the embedding breaker is open, only a live
-    /// probe may report recovery — otherwise paused jobs would flap between
-    /// resume and re-pause on optimism alone. The probe costs one tiny
-    /// embedding call and runs only while the breaker is open.
+    /// day (issue #39). When a breaker is open, only a live probe may
+    /// report recovery — otherwise paused jobs would flap between resume
+    /// and re-pause on optimism alone.
+    ///
+    /// Delegated to the index guard (issue #54) so this loop, the claim
+    /// gate and every self-initiated call site share one cached answer: a
+    /// dead provider is asked once per 30 s for the whole process, not
+    /// once per caller.
     async fn check_providers_available(&self) -> bool {
-        if !self.inner.llm.is_available().await {
-            return false;
+        self.inner
+            .guard
+            .providers_healthy(ProviderNeeds::EmbeddingAndLlm)
+            .await
+    }
+
+    /// Un-pause provider-blocked jobs, but only on a live guard Allow for
+    /// [`IndexPath::BreakerRecovery`] (issue #54).
+    ///
+    /// `Ok(None)` means the guard refused: the jobs stay paused. A resume
+    /// restarts real indexing, so it must rest on an answer from the
+    /// provider, not on the breaker's optimism window — a resume decided
+    /// by optimism flaps the whole queue between resume and re-pause every
+    /// interval, which is how one tenant paid a skip-scan on every restart.
+    async fn resume_paused_jobs_if_recovered(&self) -> Result<Option<u64>> {
+        let verdict = self
+            .inner
+            .guard
+            .check(GuardRequest::self_initiated(
+                IndexPath::BreakerRecovery,
+                ScopeEstimate::incremental(),
+                ProviderNeeds::EmbeddingAndLlm,
+            ))
+            .await;
+        if let Some(reason) = verdict.refusal() {
+            debug!(
+                code = reason.code.as_str(),
+                "Paused jobs stay paused: {}", reason.detail
+            );
+            return Ok(None);
         }
-        if !self.inner.embeddings.has_providers().await {
-            return false;
+        db::resume_paused_jobs(&self.inner.db).await.map(Some)
+    }
+
+    /// Make deferred project work runnable again, once per sweep.
+    ///
+    /// Guarded (issue #54) because a resume is the start of real indexing:
+    /// resuming a queue into a dead provider only re-pauses it, one job at
+    /// a time, each paying its scan first. The check is made HERE, once
+    /// for the sweep — never per project and never inside the sweep's
+    /// transaction, where a probe would hold a database lock open across a
+    /// network call.
+    async fn sweep_due_project_resumes(&self) -> Result<Option<Vec<db::ProjectResumeResult>>> {
+        let verdict = self
+            .inner
+            .guard
+            .check(GuardRequest::self_initiated(
+                IndexPath::DeferredWorkResume,
+                ScopeEstimate::incremental(),
+                ProviderNeeds::EmbeddingAndLlm,
+            ))
+            .await;
+        if let Some(reason) = verdict.refusal() {
+            let mut logged = self.inner.resume_refusal_logged.write().await;
+            if !*logged {
+                warn!(
+                    code = reason.code.as_str(),
+                    "Timed project pauses stay paused: {}. The sweep resumes when the provider does",
+                    reason.detail
+                );
+                *logged = true;
+            }
+            return Ok(None);
         }
-        if self.inner.embeddings.is_in_error_state().await {
-            return self.inner.embeddings.probe().await;
-        }
-        true
+        *self.inner.resume_refusal_logged.write().await = false;
+        db::resume_due_projects(&self.inner.db, 100).await.map(Some)
     }
 
     /// Run provider availability check loop.
@@ -345,12 +411,13 @@ impl JobWorker {
                         .events
                         .provider_status_changed("embedding", "all", true);
                 }
-                match db::resume_paused_jobs(&self.inner.db).await {
-                    Ok(count) => {
+                match self.resume_paused_jobs_if_recovered().await {
+                    Ok(Some(count)) => {
                         if count > 0 {
                             info!(count, "Resumed provider-blocked jobs");
                         }
                     }
+                    Ok(None) => {}
                     Err(e) => {
                         error!(error = %e, "Failed to resume paused jobs");
                     }
@@ -802,6 +869,15 @@ impl JobWorker {
             .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
             .unwrap_or_default();
         let count = |key: &str| expected.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+        // A heal queued by `POST /projects/:id/heal` is a person asking;
+        // one queued by the startup scan is fold asking itself. Only the
+        // second is bound by the self-initiated size limit — otherwise a
+        // project with more than the bound's worth of vectorless rows
+        // could never be repaired at all (issue #54).
+        let work_origin = match expected.get("requested_via").and_then(|v| v.as_str()) {
+            Some("api") => WorkOrigin::OperatorRequest,
+            _ => WorkOrigin::SelfInitiated,
+        };
         let origin = match expected.get("missing_rows").and_then(|v| v.as_u64()) {
             Some(rows) => format!(
                 "{} rows without a vector across {} files at scan time",
@@ -819,6 +895,38 @@ impl JobWorker {
             ),
         )
         .await?;
+
+        // Ask before the scan (issue #54). The heal asks again once it
+        // knows the real row count; both share the guard's cached probe,
+        // so this costs nothing extra and saves a vector-store scan when
+        // the provider is already known to be down.
+        let precheck = self
+            .inner
+            .guard
+            .check(
+                GuardRequest::self_initiated(
+                    IndexPath::HealJob,
+                    ScopeEstimate::Rows {
+                        rows: count("missing_rows"),
+                    },
+                    ProviderNeeds::Embedding,
+                )
+                .with_origin(work_origin)
+                .for_project(&project.id, &project.slug),
+            )
+            .await;
+        if let Some(reason) = precheck.refusal() {
+            // A refusal is a normal outcome, not a failure: returning Err
+            // here would reach the retry path and burn this job's bounded
+            // retries against a provider that is down.
+            self.log_job(
+                job_id,
+                LogLevel::Warn,
+                &reason.job_log_message("the in-place vector heal"),
+            )
+            .await?;
+            return Ok(());
+        }
 
         let progress = {
             let db = self.inner.db.clone();
@@ -852,8 +960,35 @@ impl JobWorker {
         let report = self
             .inner
             .memory
-            .heal_project_embeddings(&project.id, job_id, progress)
+            .heal_project_embeddings(
+                &self.inner.guard,
+                work_origin,
+                &project.id,
+                job_id,
+                progress,
+            )
             .await?;
+
+        // The guard refused once it saw the real row count. Record the
+        // reason and complete: nothing was spent, and a heal that is
+        // above the self-initiated bound is waiting for a person, not for
+        // a retry.
+        if let Some(reason) = report.guard_refusal.as_ref() {
+            let result = serde_json::to_value(&report).unwrap_or_else(|_| serde_json::json!({}));
+            if let Err(e) = db::set_job_result(&self.inner.db, job_id, &result).await {
+                warn!(job_id, error = %e, "Failed to store heal result on job");
+            }
+            self.log_job(
+                job_id,
+                LogLevel::Warn,
+                &reason.job_log_message(&format!(
+                    "the in-place vector heal of {} rows",
+                    report.rows_missing
+                )),
+            )
+            .await?;
+            return Ok(());
+        }
 
         db::update_job_progress_with_total(
             &self.inner.db,
@@ -886,6 +1021,36 @@ impl JobWorker {
         // only what change detection flags, so its cost is the changed
         // files, not the project.
         if report.files_deferred > 0 {
+            // Issue #54: this is fold queueing indexing work for itself.
+            // The pass is change-detected, but its size is the deferred
+            // files, and the summariser is involved — so it needs both
+            // providers and stays under the self-initiated bound.
+            let verdict = self
+                .inner
+                .guard
+                .check(
+                    GuardRequest::self_initiated(
+                        IndexPath::HealDeferredReindex,
+                        ScopeEstimate::Rebuild {
+                            rebuild_files: report.files_deferred,
+                        },
+                        ProviderNeeds::EmbeddingAndLlm,
+                    )
+                    .for_project(&project.id, &project.slug),
+                )
+                .await;
+            if let Some(reason) = verdict.refusal() {
+                self.log_job(
+                    job_id,
+                    LogLevel::Warn,
+                    &reason.job_log_message(&format!(
+                        "the follow-on reindex of {} deferred files",
+                        report.files_deferred
+                    )),
+                )
+                .await?;
+                return Ok(());
+            }
             let reindex = db::CreateJob::new(crate::models::new_id(), JobType::ReindexRepo)
                 .with_project(project.id.clone());
             match db::create_project_job_deduplicated(&self.inner.db, reindex).await {
@@ -2412,5 +2577,331 @@ mod tests {
         assert!(!is_cancelled_sentinel(&Error::Internal(
             "PAUSED:project".into()
         )));
+    }
+
+    // ── The guard in the worker (issue #54) ─────────────────────────
+
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+
+    use crate::services::EmbeddingService;
+
+    /// A counting embeddings endpoint that can be switched between
+    /// answering and failing.
+    struct ProviderStub {
+        hits: Arc<AtomicUsize>,
+        healthy: Arc<AtomicBool>,
+        embeddings: Arc<EmbeddingService>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    async fn provider_stub(healthy: bool) -> ProviderStub {
+        use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+        use serde_json::json;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let healthy = Arc::new(AtomicBool::new(healthy));
+        let app = Router::new()
+            .route(
+                "/embeddings",
+                post(
+                    |State((hits, healthy)): State<(Arc<AtomicUsize>, Arc<AtomicBool>)>| async move {
+                        hits.fetch_add(1, AtomicOrdering::SeqCst);
+                        if healthy.load(AtomicOrdering::SeqCst) {
+                            (
+                                StatusCode::OK,
+                                Json(json!({"data": [{"embedding": vec![0.01_f32; 768], "index": 0}]})),
+                            )
+                        } else {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({"error": {"message": "upstream is down"}})),
+                            )
+                        }
+                    },
+                ),
+            )
+            .with_state((hits.clone(), healthy.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let embeddings = Arc::new(
+            EmbeddingService::from_config(&crate::config::EmbeddingConfig {
+                providers: vec![crate::config::EmbeddingProvider {
+                    name: "openai".to_string(),
+                    base_url: format!("http://{address}"),
+                    model: "text-embedding-3-small".to_string(),
+                    api_key: "test-key".to_string(),
+                    priority: 1,
+                    search_priority: None,
+                }],
+                dimension: 768,
+            })
+            .unwrap(),
+        );
+        ProviderStub {
+            hits,
+            healthy,
+            embeddings,
+            server,
+        }
+    }
+
+    /// An LLM that always answers, so the embedding half decides every
+    /// verdict in these tests.
+    async fn healthy_llm() -> (Arc<LlmService>, tokio::task::JoinHandle<()>) {
+        use axum::{routing::post, Json, Router};
+        use serde_json::json;
+
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|| async { Json(json!({"choices": [{"message": {"content": "ok"}}]})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let llm = Arc::new(LlmService::from_config(&crate::config::LlmConfig {
+            providers: vec![crate::config::LlmProvider {
+                name: "test".to_string(),
+                provider_type: Some("openai_compat".to_string()),
+                base_url: format!("http://{address}"),
+                model: "test".to_string(),
+                api_key: "unused".to_string(),
+                priority: 1,
+                extra_headers: None,
+            }],
+        }));
+        (llm, server)
+    }
+
+    const TEST_PROJECT: &str = "project-54";
+
+    async fn worker_db() -> DbPool {
+        let pool = db::init_pool(":memory:").await.unwrap();
+        db::migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO projects (id, slug, name, provider, root_path)
+             VALUES (?, ?, ?, 'local', '/tmp/project-54')",
+        )
+        .bind(TEST_PROJECT)
+        .bind(TEST_PROJECT)
+        .bind(TEST_PROJECT)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool
+    }
+
+    fn test_worker(
+        db: DbPool,
+        embeddings: Arc<EmbeddingService>,
+        llm: Arc<LlmService>,
+    ) -> JobWorker {
+        use crate::services::{FoldStorageService, QdrantService};
+
+        let qdrant = Arc::new(
+            QdrantService::new_unchecked(&fold_qdrant::QdrantConfig::new(
+                "http://127.0.0.1:1",
+                "test54_",
+            ))
+            .unwrap(),
+        );
+        let memory = MemoryService::new(
+            db.clone(),
+            qdrant,
+            embeddings.clone(),
+            llm.clone(),
+            Arc::new(FoldStorageService::new()),
+        );
+        let commit_indexer = CommitIndexerService::new(db.clone(), memory.clone());
+        let indexer = IndexerService::new(memory.clone(), llm.clone());
+        JobWorker::new(
+            db,
+            memory,
+            commit_indexer,
+            Arc::new(GitHubService::new()),
+            Arc::new(GitLocalService::with_base_dir("./test-repos")),
+            indexer,
+            llm.clone(),
+            Arc::new(EventBroadcaster::new()),
+            PathBuf::from("./test-repos"),
+            IndexGuard::new(llm, embeddings),
+        )
+    }
+
+    /// Drive the embedding breaker open with real calls, then forget what
+    /// they cost.
+    async fn arm_breaker(stub: &ProviderStub) {
+        for _ in 0..3 {
+            let _ = stub.embeddings.embed_single("real work").await;
+        }
+        assert!(stub.embeddings.is_in_error_state().await);
+        stub.hits.store(0, AtomicOrdering::SeqCst);
+    }
+
+    async fn job_log_messages(db: &DbPool, job_id: &str) -> Vec<(String, String)> {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT level, message FROM job_logs WHERE job_id = ? ORDER BY id",
+        )
+        .bind(job_id)
+        .fetch_all(db)
+        .await
+        .unwrap()
+    }
+
+    /// A heal job the guard refuses COMPLETES, with the reason on its log.
+    /// Returning an error instead would reach retry_job_owned and spend
+    /// the job's bounded retries on a provider that is down, and an
+    /// operator would read "failed" where the truth is "never started".
+    #[tokio::test]
+    async fn a_refused_heal_job_completes_with_the_reason_logged() {
+        let pool = worker_db().await;
+        let stub = provider_stub(false).await;
+        arm_breaker(&stub).await;
+        let (llm, llm_server) = healthy_llm().await;
+        let worker = test_worker(pool.clone(), stub.embeddings.clone(), llm);
+
+        let job_id = crate::models::new_id();
+        db::create_project_job_deduplicated(
+            &pool,
+            db::CreateJob::new(job_id.clone(), JobType::HealEmbeddings)
+                .with_project(TEST_PROJECT)
+                .with_payload(serde_json::json!({
+                    "missing_rows": 12,
+                    "mode": "in_place",
+                    "requested_via": "startup_scan",
+                })),
+        )
+        .await
+        .unwrap();
+        let claimed = db::claim_job(&pool, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("the job is claimable");
+        assert_eq!(claimed.id, job_id);
+
+        worker
+            .process_job(&job_id, "heal_embeddings")
+            .await
+            .expect("a refusal must not fail the job");
+
+        let job = db::get_job(&pool, &job_id).await.unwrap();
+        assert_eq!(job.status, "completed", "not failed, not retrying");
+        let logs = job_log_messages(&pool, &job_id).await;
+        assert!(
+            logs.iter()
+                .any(|(level, message)| level == "warn" && message.contains("Skipped")),
+            "the refusal is on the job log: {logs:?}"
+        );
+        // One probe for the whole job, and no per-row embedding calls.
+        assert_eq!(stub.hits.load(AtomicOrdering::SeqCst), 1);
+
+        stub.server.abort();
+        llm_server.abort();
+    }
+
+    /// Ten concurrent claim-gate checks cost one provider call: the gate,
+    /// the recovery loop and every other caller share the guard's cached
+    /// answer instead of each probing a provider that is already sick.
+    #[tokio::test]
+    async fn concurrent_provider_checks_cost_one_call() {
+        let pool = worker_db().await;
+        let stub = provider_stub(false).await;
+        arm_breaker(&stub).await;
+        let (llm, llm_server) = healthy_llm().await;
+        let worker = test_worker(pool, stub.embeddings.clone(), llm);
+
+        let mut handles = Vec::new();
+        for _ in 0..10 {
+            let worker = worker.clone();
+            handles.push(tokio::spawn(async move {
+                worker.check_providers_available().await
+            }));
+        }
+        for handle in handles {
+            assert!(!handle.await.unwrap());
+        }
+        assert_eq!(stub.hits.load(AtomicOrdering::SeqCst), 1);
+
+        stub.server.abort();
+        llm_server.abort();
+    }
+
+    /// Paused jobs stay paused while the probe says no, and resume once it
+    /// says yes. Resuming on the breaker's optimism window instead would
+    /// flap the whole queue between resume and re-pause every interval.
+    #[tokio::test]
+    async fn paused_jobs_resume_only_on_a_live_probe() {
+        let pool = worker_db().await;
+        let stub = provider_stub(false).await;
+        arm_breaker(&stub).await;
+        let (llm, llm_server) = healthy_llm().await;
+
+        let job_id = crate::models::new_id();
+        db::create_project_job_deduplicated(
+            &pool,
+            db::CreateJob::new(job_id.clone(), JobType::ReindexRepo).with_project(TEST_PROJECT),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE jobs SET status = 'paused', blocked_reason = 'provider_unavailable'
+             WHERE id = ?",
+        )
+        .bind(&job_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let worker = test_worker(pool.clone(), stub.embeddings.clone(), llm.clone());
+        assert_eq!(
+            worker.resume_paused_jobs_if_recovered().await.unwrap(),
+            None,
+            "a failing probe resumes nothing"
+        );
+        assert_eq!(db::get_job(&pool, &job_id).await.unwrap().status, "paused");
+        assert_eq!(stub.hits.load(AtomicOrdering::SeqCst), 1);
+
+        // The provider comes back. A fresh worker stands in for the next
+        // probe window, since the cached answer is deliberately sticky.
+        stub.healthy.store(true, AtomicOrdering::SeqCst);
+        let recovered = test_worker(pool.clone(), stub.embeddings.clone(), llm);
+        assert_eq!(
+            recovered.resume_paused_jobs_if_recovered().await.unwrap(),
+            Some(1),
+            "a succeeding probe resumes the queue once"
+        );
+        assert_eq!(db::get_job(&pool, &job_id).await.unwrap().status, "pending");
+
+        stub.server.abort();
+        llm_server.abort();
+    }
+
+    /// The deferred-work sweep asks once per sweep and no-ops on a
+    /// refusal. The check belongs here, not inside the sweep's
+    /// transaction: a probe holding a database lock open across a network
+    /// call is a different outage.
+    #[tokio::test]
+    async fn the_deferred_work_sweep_no_ops_while_the_provider_is_down() {
+        let pool = worker_db().await;
+        let stub = provider_stub(false).await;
+        arm_breaker(&stub).await;
+        let (llm, llm_server) = healthy_llm().await;
+        let worker = test_worker(pool, stub.embeddings.clone(), llm);
+
+        assert!(worker.sweep_due_project_resumes().await.unwrap().is_none());
+        // A second sweep within the TTL costs nothing and says nothing.
+        assert!(worker.sweep_due_project_resumes().await.unwrap().is_none());
+        assert_eq!(
+            stub.hits.load(AtomicOrdering::SeqCst),
+            1,
+            "one probe for the sweep, whatever the sweep rate"
+        );
+
+        stub.server.abort();
+        llm_server.abort();
     }
 }

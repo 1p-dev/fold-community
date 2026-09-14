@@ -7,9 +7,9 @@ use std::sync::Arc;
 use crate::db::DbPool;
 use crate::services::{
     AuthService, ContentResolverService, EmbeddingService, EventBroadcaster, FoldStorageService,
-    GitHubService, GitLabService, GitLocalService, GitService, GraphService, IndexerService,
-    LinkerService, LlmService, MemoryService, MetaStorageService, ProjectService, ProviderRegistry,
-    QdrantService,
+    GitHubService, GitLabService, GitLocalService, GitService, GraphService, IndexGuard,
+    IndexerService, LinkerService, LlmService, MemoryService, MetaStorageService, ProjectService,
+    ProviderRegistry, QdrantService,
 };
 use crate::{config, Result};
 use std::path::PathBuf;
@@ -53,6 +53,8 @@ pub struct AppState {
     pub fold_storage: Arc<FoldStorageService>,
     /// Event broadcaster for SSE notifications.
     pub events: Arc<EventBroadcaster>,
+    /// The gate every self-initiated indexing path asks first (issue #54).
+    pub index_guard: IndexGuard,
 }
 
 impl AppState {
@@ -72,6 +74,9 @@ impl AppState {
         let qdrant = Arc::new(QdrantService::new(&qdrant_config).await?);
         let embeddings = Arc::new(EmbeddingService::new(db.clone(), &config.embedding).await?);
         let llm = Arc::new(LlmService::new(db.clone(), &config.llm).await?);
+        // Built before any worker or handler that could start indexing, so
+        // every path shares one probe cache (issue #54).
+        let index_guard = IndexGuard::new(llm.clone(), embeddings.clone());
         let github = Arc::new(GitHubService::new());
         let gitlab = Arc::new(GitLabService::new());
         let git_local = Arc::new(GitLocalService::with_base_dir(&config.storage.repos_path));
@@ -149,6 +154,7 @@ impl AppState {
             content_resolver,
             fold_storage,
             events,
+            index_guard,
         })
     }
 
@@ -169,6 +175,9 @@ impl AppState {
         let qdrant = Arc::new(QdrantService::new(&qdrant_config).await?);
         let embeddings = Arc::new(EmbeddingService::new(db.clone(), &config.embedding).await?);
         let llm = Arc::new(LlmService::new(db.clone(), &config.llm).await?);
+        // Built before any worker or handler that could start indexing, so
+        // every path shares one probe cache (issue #54).
+        let index_guard = IndexGuard::new(llm.clone(), embeddings.clone());
         let github = Arc::new(GitHubService::new());
         let gitlab = Arc::new(GitLabService::new());
         let git_local = Arc::new(GitLocalService::with_base_dir(&config.storage.repos_path));
@@ -243,6 +252,7 @@ impl AppState {
             content_resolver,
             fold_storage,
             events,
+            index_guard,
         })
     }
 }

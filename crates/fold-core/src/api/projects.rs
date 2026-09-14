@@ -423,7 +423,19 @@ pub(crate) async fn setup_project_post_creation(
             }
         }
 
-        // Clone and index all files for remote projects
+        // Clone and index all files for remote projects. Creating a
+        // project is an operator request (issue #54): the initial index is
+        // queued whatever the providers are doing, with a note when one is
+        // failing, because the alternative — a new project that silently
+        // indexes nothing — is worse than a job that pauses visibly.
+        guard_advisory(
+            &state,
+            crate::services::IndexPath::PatternChange,
+            crate::services::ProviderNeeds::EmbeddingAndLlm,
+            &project.slug,
+            "project creation",
+        )
+        .await;
         let reindex_job_id = crate::models::new_id();
         match crate::db::admit_project_work(
             &state.db,
@@ -2359,6 +2371,18 @@ async fn update_project(
         } else {
             "pattern change"
         };
+        // Issue #54: a pattern or branch change is an operator request, so
+        // the guard advises and never refuses. The reindex it queues is
+        // change-detected, so a failing provider costs a paused job, not a
+        // rebuild — but the operator should still see that it is failing.
+        guard_advisory(
+            &state,
+            crate::services::IndexPath::PatternChange,
+            crate::services::ProviderNeeds::EmbeddingAndLlm,
+            &project.slug,
+            reason,
+        )
+        .await;
         let job_id = crate::models::new_id();
         match crate::db::admit_project_work(
             &state.db,
@@ -3959,6 +3983,33 @@ pub struct HealResponse {
     pub message: String,
 }
 
+/// Provider-health note for indexing a person asked for (issue #54).
+///
+/// Operator requests are never refused by the index guard: somebody asked,
+/// the size bound does not apply, and `force` still means "bypass change
+/// detection", never "override provider health". What they get instead is
+/// this note — in the server log, and in the response where the endpoint
+/// has somewhere to put it — so a reindex started during an outage is not
+/// a silent surprise.
+async fn guard_advisory(
+    state: &AppState,
+    path: crate::services::IndexPath,
+    needs: crate::services::ProviderNeeds,
+    project_slug: &str,
+    trigger: &str,
+) -> Option<String> {
+    let note = state.index_guard.advise(needs).await?;
+    warn!(
+        path = path.as_str(),
+        project = project_slug,
+        trigger,
+        code = note.code.as_str(),
+        "Operator-requested indexing proceeds while a provider is failing: {}",
+        note.detail
+    );
+    Some(note.detail)
+}
+
 /// Queue an in-place vector heal for a project (issue #42).
 ///
 /// POST /projects/:id/heal
@@ -3980,14 +4031,26 @@ async fn heal_project(
     let admission = crate::db::create_project_job_deduplicated(&state.db, job).await?;
     let already_queued = matches!(admission, crate::db::EnqueueResult::AlreadyQueued(_));
     let job = admission.into_job();
+    let advisory = guard_advisory(
+        &state,
+        crate::services::IndexPath::HealJob,
+        crate::services::ProviderNeeds::Embedding,
+        &project.slug,
+        "heal requested",
+    )
+    .await;
+    let mut message = if already_queued {
+        "A heal job is already active for this project".to_string()
+    } else {
+        "Heal job queued: vectors are rebuilt in place, no LLM calls".to_string()
+    };
+    if let Some(note) = advisory {
+        message.push_str(&format!(". Note: {}", note));
+    }
     Ok(Json(HealResponse {
         job_id: job.id,
         already_queued,
-        message: if already_queued {
-            "A heal job is already active for this project".to_string()
-        } else {
-            "Heal job queued: vectors are rebuilt in place, no LLM calls".to_string()
-        },
+        message,
     }))
 }
 
@@ -4108,6 +4171,23 @@ async fn reindex_project(
             )
         }
     };
+
+    // Issue #54: a reindex somebody asked for is never refused, whatever
+    // the providers are doing. `force` means bypass change detection; it
+    // has never meant, and must not become, an override of provider
+    // health. All the guard does here is say what it knows.
+    let mut message = message;
+    if let Some(note) = guard_advisory(
+        &state,
+        crate::services::IndexPath::PatternChange,
+        crate::services::ProviderNeeds::EmbeddingAndLlm,
+        &project.slug,
+        if force { "force reindex" } else { "reindex" },
+    )
+    .await
+    {
+        message.push_str(&format!(". Note: {}", note));
+    }
 
     Ok(Json(ReindexResponse {
         job_id,

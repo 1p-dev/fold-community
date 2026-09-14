@@ -194,6 +194,11 @@ pub struct SystemStatusResponse {
     pub maintenance: Vec<MaintenanceFlagStatus>,
     /// heal_embeddings jobs by status across every project.
     pub heal_jobs: HealJobsStatus,
+    /// The last time the index guard refused a self-initiated indexing
+    /// path (issue #54), so an operator can see that fold declined to
+    /// start work and why. Carries the guard's own wording only, never
+    /// provider response text (issue #47).
+    pub last_guard_refusal: Option<crate::services::GuardRefusalStatus>,
 }
 
 /// A completed run-once maintenance task.
@@ -463,6 +468,8 @@ async fn system_status(
         memory_usage_mb: get_memory_usage_mb(),
     };
 
+    let last_guard_refusal = state.index_guard.last_refusal().await;
+
     let maintenance = crate::db::list_maintenance_flags(&state.db)
         .await?
         .into_iter()
@@ -510,6 +517,7 @@ async fn system_status(
         metrics,
         maintenance,
         heal_jobs,
+        last_guard_refusal,
     }))
 }
 

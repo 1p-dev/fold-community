@@ -83,6 +83,10 @@ const HEALTH_CHECK_INTERVAL_SECS: u64 = 60;
 /// Number of consecutive errors before marking unavailable
 const ERROR_THRESHOLD: u32 = 3;
 
+/// The one prompt [`LlmService::probe`] sends: as short and as cheap as a
+/// completion can be, so a health check costs a single token (issue #54).
+const PROBE_PROMPT: &str = "ping";
+
 /// Runtime provider configuration (loaded from database)
 #[derive(Debug, Clone)]
 pub struct RuntimeLlmProvider {
@@ -511,23 +515,28 @@ impl LlmService {
         Ok(())
     }
 
-    /// Check if LLM service is available.
-    /// Returns false if no providers configured OR if in error state.
-    /// Rate-limits health checks to avoid costs (max once per 60s).
-    pub async fn is_available(&self) -> bool {
-        let guard = self.inner.providers.read().await;
-        if guard.is_empty() {
-            return false;
-        }
+    /// True when at least one provider is configured.
+    pub async fn has_providers(&self) -> bool {
+        !self.inner.providers.read().await.is_empty()
+    }
 
-        // When every credentialed provider is deferred by an upstream
-        // Retry-After, no call can succeed: report unavailable so the
-        // indexer and job worker defer LLM work instead of queueing
-        // requests that are doomed to 429 (issue #38).
+    /// True while recent calls have all failed (breaker open), regardless
+    /// of the optimism window. Mirrors the embedding service so the index
+    /// guard can treat both dependencies the same way (issue #54).
+    pub async fn is_in_error_state(&self) -> bool {
+        self.has_providers().await
+            && self.inner.error_count.load(Ordering::Relaxed) >= ERROR_THRESHOLD
+    }
+
+    /// True when every credentialed provider is deferred by an upstream
+    /// Retry-After, so no call can succeed (issue #38). False when no
+    /// provider carries credentials at all: that is a configuration
+    /// problem, not a deferral.
+    pub async fn all_credentialed_providers_deferred(&self) -> bool {
+        let guard = self.inner.providers.read().await;
         let deferrals = self.inner.rate_limit_deferrals.read().await;
         let now = Instant::now();
         let mut has_credentialed = false;
-        let mut all_deferred = true;
         for provider in guard.iter() {
             if !provider.has_credentials() {
                 continue;
@@ -540,15 +549,55 @@ impl LlmService {
                 None => false,
             };
             if !deferred {
-                all_deferred = false;
-                break;
+                return false;
             }
         }
-        if has_credentialed && all_deferred {
+        has_credentialed
+    }
+
+    /// Issue one tiny completion to test provider health.
+    ///
+    /// Asymmetric by design, exactly like the embedding probe (issue #54):
+    /// a SUCCESS clears the breaker through the normal success path, a
+    /// FAILURE records nothing — no `record_error`, no `last_error`, no
+    /// breaker arming, no Retry-After deferral. A health check must not
+    /// make the health it reports on any worse. One request per
+    /// credentialed, non-deferred provider, first success wins, no
+    /// retries. Never call it on a hot path.
+    pub async fn probe(&self) -> bool {
+        let providers = {
+            let guard = self.inner.providers.read().await;
+            guard.clone()
+        };
+        for provider in providers.iter().filter(|p| p.has_credentials()) {
+            if let Some(remaining) = self.deferral_remaining(provider).await {
+                if remaining.as_secs() > RETRY_AFTER_INLINE_MAX_SECS {
+                    continue;
+                }
+            }
+            if self.call_provider(provider, PROBE_PROMPT, 1).await.is_ok() {
+                self.clear_error().await;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Check if LLM service is available.
+    /// Returns false if no providers configured OR if in error state.
+    /// Rate-limits health checks to avoid costs (max once per 60s).
+    pub async fn is_available(&self) -> bool {
+        if !self.has_providers().await {
             return false;
         }
-        drop(deferrals);
-        drop(guard);
+
+        // When every credentialed provider is deferred by an upstream
+        // Retry-After, no call can succeed: report unavailable so the
+        // indexer and job worker defer LLM work instead of queueing
+        // requests that are doomed to 429 (issue #38).
+        if self.all_credentialed_providers_deferred().await {
+            return false;
+        }
 
         // Check if we're in error state
         let error_count = self.inner.error_count.load(Ordering::Relaxed);

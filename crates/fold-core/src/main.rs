@@ -90,9 +90,9 @@ async fn main() -> Result<()> {
         state.git_local.clone(),
         state.indexer.clone(),
         state.llm.clone(),
-        state.embeddings.clone(),
         state.events.clone(),
         config.storage.repos_path.clone().into(),
+        state.index_guard.clone(),
     );
     let job_worker_handle = job_worker.start().await;
     tracing::info!("Background job worker started");
@@ -156,12 +156,41 @@ async fn main() -> Result<()> {
     if heal_on_startup {
         let memory = state.memory.clone();
         let db = state.db.clone();
+        let guard = state.index_guard.clone();
         tokio::spawn(async move {
             const FLAG: &str = "heal_missing_embeddings_v1";
             match db::maintenance_flag_done(&db, FLAG).await {
                 Ok(true) => {}
                 Ok(false) => match memory.scan_missing_embeddings().await {
                     Ok(scans) => {
+                        // Issue #54: ask once, for the whole sweep, before
+                        // queuing anything. A heal against a provider that
+                        // has been failing for months is how one tenant
+                        // ended up re-embedding 9,206 files. On a refusal
+                        // the run-once flag stays UNSET (the branch below
+                        // only stamps it on success), so a later boot,
+                        // with a working provider, tries again.
+                        let rows: u64 = scans.iter().map(|s| s.missing_rows).sum();
+                        if !scans.is_empty() {
+                            let verdict = guard
+                                .check(services::GuardRequest::self_initiated(
+                                    services::IndexPath::StartupHeal,
+                                    services::ScopeEstimate::Rows { rows },
+                                    services::ProviderNeeds::Embedding,
+                                ))
+                                .await;
+                            if let Some(reason) = verdict.refusal() {
+                                tracing::warn!(
+                                    projects = scans.len(),
+                                    rows,
+                                    code = reason.code.as_str(),
+                                    "Embedding heal: queuing nothing because {}. The run-once flag stays unset, so a later startup retries",
+                                    reason.detail
+                                );
+                                return;
+                            }
+                        }
+
                         let mut queued = 0usize;
                         let mut failed = 0usize;
                         for scan in &scans {

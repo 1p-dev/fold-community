@@ -38,6 +38,7 @@ mod github;
 mod gitlab;
 pub mod graph;
 mod index;
+mod index_guard;
 mod indexer;
 mod job_worker;
 mod linker;
@@ -76,6 +77,11 @@ pub use git_local::GitLocalService;
 pub use github::{get_valid_token, refresh_github_token, GitHubService};
 pub use gitlab::GitLabService;
 pub use graph::GraphService;
+pub use index_guard::{
+    GuardRefusalStatus, GuardRequest, GuardVerdict, IndexGuard, IndexPath, ProviderNeeds,
+    RefusalCode, RefusalReason, ScopeEstimate, WorkOrigin, SELF_INITIATED_REEMBED_BOUND,
+    UNKNOWN_SCOPE,
+};
 pub use indexer::{
     format_rebuild_requested, FileIndexError, IndexJobCheckpoint, IndexResult, IndexerService,
     ProgressCallback, INDEX_FORMAT_VERSION, MAX_FILE_ERROR_DETAILS,
