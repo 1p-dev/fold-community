@@ -73,6 +73,12 @@ pub enum Error {
     #[error("Webhook error: {0}")]
     Webhook(String),
 
+    /// A webhook delivery that failed authentication or targets a project
+    /// with webhooks disabled (issue #55): the sender's problem, answered
+    /// 401 and logged with its reason, never a server error.
+    #[error("Webhook rejected: {0}")]
+    WebhookRejected(String),
+
     // File errors
     #[error("File too large: max {max_size} bytes")]
     FileTooLarge { max_size: usize },
@@ -102,9 +108,10 @@ impl Error {
     pub fn status_code(&self) -> StatusCode {
         match self {
             // 401
-            Self::Unauthenticated | Self::InvalidToken | Self::TokenExpired => {
-                StatusCode::UNAUTHORIZED
-            }
+            Self::Unauthenticated
+            | Self::InvalidToken
+            | Self::TokenExpired
+            | Self::WebhookRejected(_) => StatusCode::UNAUTHORIZED,
 
             // 403
             Self::Forbidden | Self::InvalidCredentials => StatusCode::FORBIDDEN,
@@ -165,6 +172,7 @@ impl Error {
             Self::GitHub(_) => "GITHUB_ERROR",
             Self::GitLab(_) => "GITLAB_ERROR",
             Self::Webhook(_) => "WEBHOOK_ERROR",
+            Self::WebhookRejected(_) => "WEBHOOK_REJECTED",
             Self::FileTooLarge { .. } => "FILE_TOO_LARGE",
             Self::InvalidFileType(_) => "INVALID_FILE_TYPE",
             Self::FileNotFound(_) => "FILE_NOT_FOUND",

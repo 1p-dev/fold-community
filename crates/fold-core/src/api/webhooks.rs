@@ -204,11 +204,17 @@ async fn handle_github_webhook(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("unknown");
 
+    let delivery_id = headers
+        .get("X-GitHub-Delivery")
+        .and_then(|v| v.to_str().ok());
+
     tracing::info!(
         repo_id = %repo_id,
         event_type = %event_type,
+        delivery = delivery_id.unwrap_or("-"),
         "Received GitHub webhook"
     );
+    let reject = |reason: &str| reject("github", repo_id, event_type, delivery_id, reason);
 
     // Get webhook secret from database
     let webhook_secret = get_github_webhook_secret(&state, repo_id).await?;
@@ -218,8 +224,8 @@ async fn handle_github_webhook(
     // who knows (or guesses) a project id spoof commit events, trigger
     // reindex jobs, and otherwise drive the project's pipelines.
     if webhook_secret.is_empty() {
-        return Err(Error::Webhook(
-            "Webhooks not enabled for this project (no secret configured)".into(),
+        return Err(reject(
+            "Webhooks not enabled for this project (no secret configured)",
         ));
     }
 
@@ -227,7 +233,7 @@ async fn handle_github_webhook(
     if let Some(signature) = headers.get("X-Hub-Signature-256") {
         let signature = signature
             .to_str()
-            .map_err(|_| Error::Webhook("Invalid signature header".into()))?;
+            .map_err(|_| reject("Invalid signature header"))?;
 
         // Use provider-agnostic verification
         let provider = state
@@ -236,15 +242,28 @@ async fn handle_github_webhook(
             .ok_or_else(|| Error::Webhook("GitHub provider not available".into()))?;
 
         if !provider.verify_notification(&body, signature, &webhook_secret) {
-            return Err(Error::Webhook("Signature verification failed".into()));
+            return Err(reject("Signature verification failed"));
         }
     } else {
-        return Err(Error::Webhook("Missing signature header".into()));
+        return Err(reject("Missing signature header"));
+    }
+
+    // Only a verified delivery id may be deduplicated (issue #55).
+    let delivery_key = delivery_id.map(|id| format!("github:{id}"));
+    if let Some(key) = &delivery_key {
+        if delivery_seen(key) {
+            return Ok(duplicate_response(
+                "github",
+                repo_id,
+                event_type,
+                delivery_id.unwrap_or("-"),
+            ));
+        }
     }
 
     // Parse payload
     let payload: GitHubWebhookPayload = serde_json::from_slice(&body)
-        .map_err(|e| Error::Webhook(format!("Invalid payload: {}", e)))?;
+        .map_err(|e| bad_payload("github", repo_id, event_type, delivery_id, &e))?;
 
     // Process event
     let job_id = match event_type {
@@ -259,6 +278,10 @@ async fn handle_github_webhook(
             None
         }
     };
+
+    if let Some(key) = &delivery_key {
+        remember_delivery(key);
+    }
 
     Ok((
         StatusCode::OK,
@@ -290,11 +313,17 @@ async fn handle_gitlab_webhook(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("unknown");
 
+    let delivery_id = headers
+        .get("X-Gitlab-Event-UUID")
+        .and_then(|v| v.to_str().ok());
+
     tracing::info!(
         repo_id = %repo_id,
         event_type = %event_type,
+        delivery = delivery_id.unwrap_or("-"),
         "Received GitLab webhook"
     );
+    let reject = |reason: &str| reject("gitlab", repo_id, event_type, delivery_id, reason);
 
     // Fetch repository webhook token from database
     let webhook_token = get_gitlab_webhook_token(&state, repo_id).await?;
@@ -303,8 +332,8 @@ async fn handle_gitlab_webhook(
     // webhook endpoint is not active and accepting unsigned payloads here
     // is a spoofing vector identical to the GitHub case above.
     if webhook_token.is_empty() {
-        return Err(Error::Webhook(
-            "Webhooks not enabled for this project (no token configured)".into(),
+        return Err(reject(
+            "Webhooks not enabled for this project (no token configured)",
         ));
     }
 
@@ -323,17 +352,30 @@ async fn handle_gitlab_webhook(
     if let Some(token) = headers.get("X-Gitlab-Token") {
         let token = token
             .to_str()
-            .map_err(|_| Error::Webhook("Invalid token header".into()))?;
+            .map_err(|_| reject("Invalid token header"))?;
         if !ct_eq(token, &webhook_token) {
-            return Err(Error::Webhook("Invalid webhook token".into()));
+            return Err(reject("Invalid webhook token"));
         }
     } else {
-        return Err(Error::Webhook("Missing token header".into()));
+        return Err(reject("Missing token header"));
+    }
+
+    // Only a verified delivery id may be deduplicated (issue #55).
+    let delivery_key = delivery_id.map(|id| format!("gitlab:{id}"));
+    if let Some(key) = &delivery_key {
+        if delivery_seen(key) {
+            return Ok(duplicate_response(
+                "gitlab",
+                repo_id,
+                event_type,
+                delivery_id.unwrap_or("-"),
+            ));
+        }
     }
 
     // Parse payload
     let payload: GitLabWebhookPayload = serde_json::from_slice(&body)
-        .map_err(|e| Error::Webhook(format!("Invalid payload: {}", e)))?;
+        .map_err(|e| bad_payload("gitlab", repo_id, event_type, delivery_id, &e))?;
 
     // Process event
     let job_id = match payload.object_kind.as_str() {
@@ -345,6 +387,10 @@ async fn handle_gitlab_webhook(
         }
     };
 
+    if let Some(key) = &delivery_key {
+        remember_delivery(key);
+    }
+
     Ok((
         StatusCode::OK,
         Json(WebhookResponse {
@@ -353,6 +399,143 @@ async fn handle_gitlab_webhook(
             job_id,
         }),
     ))
+}
+
+// ============================================================================
+// Rejection and duplicate handling (issue #55)
+// ============================================================================
+
+/// Reject a webhook delivery: one warn carrying the reason and the ids
+/// needed to match it against the sender's delivery log, then a 401.
+///
+/// A rejection is the sender's problem (a stale hook registration with an
+/// old secret, a wrong token, a project that never enabled webhooks), so it
+/// must never read as a server error. Before this every rejection was a
+/// silent 500: on production-host a stale second hook on one repo produced 179 ERROR
+/// lines a day with no reason anywhere in fold's own logs.
+fn reject(
+    provider: &str,
+    repo_id: Uuid,
+    event_type: &str,
+    delivery_id: Option<&str>,
+    reason: &str,
+) -> Error {
+    tracing::warn!(
+        provider,
+        repo_id = %repo_id,
+        event_type,
+        delivery = delivery_id.unwrap_or("-"),
+        reason,
+        "Rejected webhook delivery"
+    );
+    Error::WebhookRejected(reason.to_string())
+}
+
+/// A verified delivery whose payload does not parse: logged like a
+/// rejection, answered 400.
+fn bad_payload(
+    provider: &str,
+    repo_id: Uuid,
+    event_type: &str,
+    delivery_id: Option<&str>,
+    error: &serde_json::Error,
+) -> Error {
+    tracing::warn!(
+        provider,
+        repo_id = %repo_id,
+        event_type,
+        delivery = delivery_id.unwrap_or("-"),
+        error = %error,
+        "Rejected webhook delivery: payload does not parse"
+    );
+    Error::Validation(format!("Invalid webhook payload: {error}"))
+}
+
+/// How many verified delivery ids are remembered per process.
+const RECENT_DELIVERIES_CAPACITY: usize = 1024;
+
+/// Recently processed delivery ids, so a sender's redelivery of an event
+/// that already went through is acknowledged without running it twice.
+///
+/// Ids are remembered only after the event was processed successfully, so
+/// a delivery that failed part-way is still processed when the sender
+/// retries it. The set is per process and bounded, which covers a sender's
+/// retry window; two hook registrations on the same repository send
+/// different ids and are not duplicates in this sense (a stale one fails
+/// the signature check instead). Only verified deliveries reach this, so
+/// an unauthenticated caller cannot poison the set.
+struct RecentDeliveries {
+    order: std::collections::VecDeque<String>,
+    seen: std::collections::HashSet<String>,
+    capacity: usize,
+}
+
+impl RecentDeliveries {
+    fn new(capacity: usize) -> Self {
+        Self {
+            order: std::collections::VecDeque::with_capacity(capacity),
+            seen: std::collections::HashSet::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.seen.contains(key)
+    }
+
+    fn remember(&mut self, key: String) {
+        if !self.seen.insert(key.clone()) {
+            return;
+        }
+        self.order.push_back(key);
+        while self.order.len() > self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+    }
+}
+
+static RECENT_DELIVERIES: once_cell::sync::Lazy<std::sync::Mutex<RecentDeliveries>> =
+    once_cell::sync::Lazy::new(|| {
+        std::sync::Mutex::new(RecentDeliveries::new(RECENT_DELIVERIES_CAPACITY))
+    });
+
+fn delivery_seen(key: &str) -> bool {
+    RECENT_DELIVERIES
+        .lock()
+        .map(|recent| recent.contains(key))
+        .unwrap_or(false)
+}
+
+fn remember_delivery(key: &str) {
+    if let Ok(mut recent) = RECENT_DELIVERIES.lock() {
+        recent.remember(key.to_string());
+    }
+}
+
+/// The 200 answered to a redelivery of an already processed event.
+fn duplicate_response(
+    provider: &str,
+    repo_id: Uuid,
+    event_type: &str,
+    delivery_id: &str,
+) -> (StatusCode, Json<WebhookResponse>) {
+    tracing::info!(
+        provider,
+        repo_id = %repo_id,
+        event_type,
+        delivery = delivery_id,
+        "Duplicate webhook delivery acknowledged without processing"
+    );
+    (
+        StatusCode::OK,
+        Json(WebhookResponse {
+            status: "duplicate".into(),
+            message: format!("Delivery already processed ({} event)", event_type),
+            job_id: None,
+        }),
+    )
 }
 
 // ============================================================================
@@ -973,4 +1156,51 @@ async fn resolve_webhook_project_token(state: &AppState, project: &db::Project) 
         .access_token
         .clone()
         .ok_or_else(|| Error::Internal("No access token available for this project".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #55: a rejected delivery is the sender's problem and answers
+    /// 401; an unparseable payload answers 400; a genuine server-side
+    /// failure (no provider wired) stays a 500.
+    #[test]
+    fn rejections_are_client_errors_not_server_errors() {
+        let rejected = reject(
+            "github",
+            Uuid::nil(),
+            "push",
+            Some("d-1"),
+            "Signature verification failed",
+        );
+        assert_eq!(rejected.status_code(), StatusCode::UNAUTHORIZED);
+        assert_eq!(rejected.to_string(), "Webhook rejected: Signature verification failed");
+
+        let parse_error = serde_json::from_slice::<GitHubWebhookPayload>(b"{").unwrap_err();
+        let bad = bad_payload("github", Uuid::nil(), "push", None, &parse_error);
+        assert_eq!(bad.status_code(), StatusCode::BAD_REQUEST);
+
+        let internal = Error::Webhook("GitHub provider not available".into());
+        assert_eq!(internal.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// Issue #55: the delivery set is bounded and evicts the oldest id; a
+    /// key remembered twice takes one slot.
+    #[test]
+    fn recent_deliveries_remember_and_evict_in_order() {
+        let mut recent = RecentDeliveries::new(2);
+        assert!(!recent.contains("github:a"));
+        recent.remember("github:a".to_string());
+        recent.remember("github:b".to_string());
+        assert!(recent.contains("github:a") && recent.contains("github:b"));
+
+        recent.remember("github:c".to_string());
+        assert!(!recent.contains("github:a"), "oldest id is evicted");
+        assert!(recent.contains("github:b") && recent.contains("github:c"));
+
+        recent.remember("github:b".to_string());
+        assert_eq!(recent.order.len(), 2, "a repeated key takes one slot");
+        assert!(recent.contains("github:c"), "a repeat does not evict a newer id");
+    }
 }
