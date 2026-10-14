@@ -5,7 +5,7 @@ edition = "2021"
 description = "Holographic memory system for development teams"
 license = "MIT"
 authors = ["Generation One Malta Limited (Player One)"]
-repository = "https://github.com/1p-dev/fold-community"
+repository = "https://github.com/1p-dev/fold"
 
 [dependencies]
 # Web framework

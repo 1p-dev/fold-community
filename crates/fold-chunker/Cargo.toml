@@ -5,7 +5,7 @@ edition.workspace = true
 description = "Semantic code and text chunking using tree-sitter"
 license = "MIT"
 authors = ["Generation One Malta Limited (Player One)"]
-repository = "https://github.com/1p-dev/fold-community"
+repository = "https://github.com/1p-dev/fold"
 
 [dependencies]
 # AST parsing for code chunking

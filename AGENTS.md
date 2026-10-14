@@ -13,7 +13,7 @@ This codebase is indexed in Fold (backend slug `my-project`, UI slug `my-ui`). A
 
 ### Related Projects
 
-- **[Fold UI](https://github.com/1p-dev/fold-community-ui)** -- React web interface for managing Fold. Required for human operators to manage projects, users, providers, and monitor jobs. Separate repository.
+- **[Fold UI](https://github.com/1p-dev/fold-ui)** -- React web interface for managing Fold. Required for human operators to manage projects, users, providers, and monitor jobs. Separate repository.
 - **[Engram](https://github.com/1p-dev/fold-community)** -- Learning agent for AI memory. Gives agents structured, tiered memory (core/conscious/subconscious/short-term/archive) with hit tracking and automatic promotion. Sits on top of Fold as the active memory layer -- Fold handles infinite long-term semantic search, Engram handles what the agent actively remembers and forgets.
 
 ## Local development
@@ -66,7 +66,7 @@ Decide (or ask your human) the following. When in doubt, go with the recommended
 2. **Docker or bare metal?** Docker compose is recommended. Bare metal works but you manage Qdrant yourself.
 3. **Embedding provider?** Gemini is recommended (free tier, good quality). See [Embedding Providers](#embedding-providers).
 4. **LLM provider for indexing?** CLIProxyAPI is recommended (routes through a Claude subscription, near-free). See [LLM Provider](#llm-provider-for-indexing).
-5. **Do you want the UI?** Optional. See the [fold-ui repo](https://github.com/1p-dev/fold-community-ui).
+5. **Do you want the UI?** Optional. See the [fold-ui repo](https://github.com/1p-dev/fold-ui).
 6. **Local only or web-exposed?** Fold and the UI can run locally (localhost) or be exposed on the internet. If web-exposed, use a reverse proxy (Traefik recommended). The API and UI can share a single domain -- Traefik routes static assets to the UI and API calls to Fold. Everything is secured by API token, so public exposure is safe. See [Deployment skill](./skills/deploying-fold/SKILL.md) for Traefik config.
 
 ---
@@ -350,8 +350,8 @@ If your platform is not listed, follow the generic instructions above and adapt.
 
 If you encounter bugs, unclear documentation, or deployment problems, file an issue on the correct repository:
 
-- **Backend issues** (server, API, providers, indexing): https://github.com/1p-dev/fold-community/issues
-- **Frontend issues** (UI, display, browser): https://github.com/1p-dev/fold-community-ui/issues
+- **Backend issues** (server, API, providers, indexing): https://github.com/1p-dev/fold/issues
+- **Frontend issues** (UI, display, browser): https://github.com/1p-dev/fold-ui/issues
 
 Include: what you tried, what happened, relevant logs, and your environment (OS, Docker version, provider config). PRs with fixes are welcome.
 
@@ -431,6 +431,6 @@ Run periodically (nightly or on session end): Spawn Engram with "Sleep"
 ## Further Reading
 
 - [Deployment skill](./skills/deploying-fold/SKILL.md) -- detailed deployment with Traefik, TLS, and production hardening
-- [Wiki](https://github.com/1p-dev/fold-community/wiki) -- full documentation
-- [UI repo](https://github.com/1p-dev/fold-community-ui) -- React web interface
-- [Configuration reference](https://github.com/1p-dev/fold-community/wiki/Configuration) -- all environment variables
+- [Wiki](https://github.com/1p-dev/fold/wiki) -- full documentation
+- [UI repo](https://github.com/1p-dev/fold-ui) -- React web interface
+- [Configuration reference](https://github.com/1p-dev/fold/wiki/Configuration) -- all environment variables

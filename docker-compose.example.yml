@@ -1,4 +1,4 @@
-# Example docker-compose for deploying Fold from Docker Hub
+# Example docker-compose for deploying Fold from the GitHub Container Registry
 # Copy this file and rename to docker-compose.yml, then configure your environment variables.
 #
 # Usage:
@@ -7,15 +7,11 @@
 #   3. Run: docker compose up -d
 #
 # Pull the image:
-#   docker pull 1p-dev/fold-community:latest
-#   # Or from GitHub Container Registry:
 #   docker pull ghcr.io/1p-dev/fold-community:latest
 
 services:
   fold:
-    image: 1p-dev/fold-community:latest
-    # Or use GitHub Container Registry:
-    # image: ghcr.io/1p-dev/fold-community:latest
+    image: ghcr.io/1p-dev/fold-community:latest
     ports:
       - "8765:8765"
     environment:

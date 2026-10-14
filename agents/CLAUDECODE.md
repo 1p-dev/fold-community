@@ -141,7 +141,7 @@ Check each one:
 - Verify health and provider status via API
 - Draft shell commands for the human to run
 - Help choose between providers and explain trade-offs
-- Help configure the UI (see https://github.com/1p-dev/fold-community-ui/blob/main/AGENTS.md)
+- Help configure the UI (see https://github.com/1p-dev/fold-ui/blob/main/AGENTS.md)
 
 ## What You Cannot Do
 
@@ -186,8 +186,8 @@ If the issue requires restarting containers or installing software, then ask the
 
 If you hit a bug or something does not work as documented, file an issue:
 
-- **Backend problems** (server, API, providers, indexing): https://github.com/1p-dev/fold-community/issues
-- **UI problems** (display, browser, frontend): https://github.com/1p-dev/fold-community-ui/issues
+- **Backend problems** (server, API, providers, indexing): https://github.com/1p-dev/fold/issues
+- **UI problems** (display, browser, frontend): https://github.com/1p-dev/fold-ui/issues
 
 Include what you tried, what happened, relevant logs, and environment details. You can draft the issue and have the human submit it, or use `gh issue create` if the GitHub CLI is available.
 
@@ -196,5 +196,5 @@ Include what you tried, what happened, relevant logs, and environment details. Y
 ## After Deployment
 
 - Help add projects via the Fold API or UI
-- Help configure the UI: https://github.com/1p-dev/fold-community-ui/blob/main/AGENTS.md
-- Refer to the wiki for ongoing operations: https://github.com/1p-dev/fold-community/wiki
+- Help configure the UI: https://github.com/1p-dev/fold-ui/blob/main/AGENTS.md
+- Refer to the wiki for ongoing operations: https://github.com/1p-dev/fold/wiki

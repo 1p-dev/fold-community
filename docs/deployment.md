@@ -2,7 +2,7 @@
 
 Deploy, configure and operate Fold instances for teams and AI agents.
 
-**Latest Documentation**: Always check [github.com/1p-dev/fold-community/wiki](https://github.com/1p-dev/fold-community/wiki) for current deployment guides and configuration options.
+**Latest Documentation**: Always check [github.com/1p-dev/fold/wiki](https://github.com/1p-dev/fold/wiki) for current deployment guides and configuration options.
 
 # Quick Deployment
 
