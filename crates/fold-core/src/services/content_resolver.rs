@@ -10,10 +10,8 @@ use crate::db::DbPool;
 use crate::models::Memory;
 use crate::services::MetaStorageService;
 use crate::Result;
-use std::path::Path;
 use std::sync::Arc;
-use tokio::fs;
-use tracing::{debug, warn};
+use tracing::debug;
 
 /// Service for resolving memory content from external storage.
 pub struct ContentResolverService {
@@ -67,53 +65,6 @@ impl ContentResolverService {
                 self.resolve_filesystem_content(memory, project_slug).await
             }
         }
-    }
-
-    /// Resolve content from the original source file (for reading raw file content).
-    ///
-    /// This is different from the LLM summary - it reads the actual file content.
-    /// Useful when you need the original source, not the indexed summary.
-    pub async fn resolve_source_file_content(
-        &self,
-        memory: &Memory,
-        project_root_path: Option<&str>,
-    ) -> Result<Option<String>> {
-        let file_path = match &memory.file_path {
-            Some(path) => path,
-            None => {
-                warn!(
-                    memory_id = %memory.id,
-                    "Memory has no file_path for source file resolution"
-                );
-                return Ok(None);
-            }
-        };
-
-        // Use project root_path (which is now the canonical location)
-        if let Some(root_path) = project_root_path {
-            let full_path = Path::new(root_path).join(file_path);
-            if full_path.exists() {
-                match fs::read_to_string(&full_path).await {
-                    Ok(content) => return Ok(Some(content)),
-                    Err(e) => {
-                        warn!(
-                            memory_id = %memory.id,
-                            path = %full_path.display(),
-                            error = %e,
-                            "Failed to read source file from project root_path"
-                        );
-                    }
-                }
-            }
-        }
-
-        // Content not available (file deleted or paths not configured)
-        debug!(
-            memory_id = %memory.id,
-            file_path = %file_path,
-            "Source file not found"
-        );
-        Ok(None)
     }
 
     /// Resolve content from filesystem (fold/ directory).

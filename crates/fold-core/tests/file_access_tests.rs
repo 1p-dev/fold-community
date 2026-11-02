@@ -1,15 +1,19 @@
 //! File Access Integration Tests
 //!
-//! Tests the file_read REST endpoint and MCP tool, including
-//! line slicing, path traversal protection, and binary detection.
+//! Tests the file_read REST endpoint, the MCP tool and the memory source
+//! download, including line slicing and binary detection, and the rule all
+//! three enforce: a file is served only if the project's index holds it.
+//! Every refusal must look exactly like a missing file.
 
 mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use axum::response::Response;
 use axum::Router;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -17,6 +21,7 @@ use tower::ServiceExt;
 use fold_core::api;
 use fold_core::config::{AuthConfig, EmbeddingConfig, LlmConfig};
 use fold_core::db::{self, DbPool};
+use fold_core::models::SKIP_MARKER_CONTENT;
 use fold_core::services::{
     AuthService, ContentResolverService, EmbeddingService, EventBroadcaster, FoldStorageService,
     GitHubService, GitLabService, GitLocalService, GitService, GraphService, IndexerService,
@@ -24,6 +29,16 @@ use fold_core::services::{
     QdrantService,
 };
 use fold_core::AppState;
+
+const PROJECT_ID: &str = "file-test-project";
+const SLUG: &str = "file-test";
+
+/// Content of the files that must never be served. No refused response
+/// may contain it.
+const SECRET: &str = "SECRET_KEY=hunter2";
+
+/// The one error message every refusal carries.
+const REFUSAL: &str = "File not found: no indexed file at this path";
 
 // ============================================================================
 // Test Setup
@@ -73,13 +88,13 @@ async fn create_test_token(pool: &DbPool, user_id: &str) -> String {
     raw_token
 }
 
-async fn create_project_with_root(pool: &DbPool, root_path: &str) -> String {
+async fn create_project_with_root(pool: &DbPool, id: &str, slug: &str, root_path: &str) {
     let project = db::create_project(
         pool,
         db::CreateProject {
-            id: "file-test-project".to_string(),
-            slug: "file-test".to_string(),
-            name: "File Test Project".to_string(),
+            id: id.to_string(),
+            slug: slug.to_string(),
+            name: format!("Project {}", slug),
             description: Some("Test project for file access".to_string()),
             provider: "local".to_string(),
             root_path: root_path.to_string(),
@@ -105,8 +120,6 @@ async fn create_project_with_root(pool: &DbPool, root_path: &str) -> String {
     .execute(pool)
     .await
     .expect("Failed to add project member");
-
-    project.id
 }
 
 /// Create a temp directory with test files.
@@ -132,6 +145,73 @@ fn create_test_files(dir: &TempDir) {
     // Nested file
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("src").join("lib.rs"), "pub fn hello() {}\n").unwrap();
+
+    // Files on disk the index does not hold
+    std::fs::write(root.join(".env"), SECRET).unwrap();
+    std::fs::write(root.join("tiny.txt"), "x").unwrap();
+    std::fs::write(root.join("export.csv"), SECRET).unwrap();
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Insert a memories row with the columns the file routes look at.
+async fn insert_row(
+    pool: &DbPool,
+    id: &str,
+    project_id: &str,
+    source: &str,
+    content: &str,
+    file_path: &str,
+    metadata: Value,
+) {
+    sqlx::query(
+        "INSERT OR REPLACE INTO memories \
+             (id, project_id, type, source, content, file_path, metadata, created_at, updated_at) \
+         VALUES (?, ?, 'codebase', ?, ?, ?, ?, datetime('now'), datetime('now'))",
+    )
+    .bind(id)
+    .bind(project_id)
+    .bind(source)
+    .bind(content)
+    .bind(file_path)
+    .bind(metadata.to_string())
+    .execute(pool)
+    .await
+    .expect("Failed to insert memory row");
+}
+
+/// Record `rel_path` the way the indexer does once it has indexed a
+/// single-chunk file: one source = 'file' row under the file-level id,
+/// whose metadata carries the SHA-256 of the bytes it read.
+async fn index_file(pool: &DbPool, project_id: &str, slug: &str, root: &Path, rel_path: &str) {
+    let bytes = std::fs::read(root.join(rel_path)).expect("indexed file must exist");
+    insert_row(
+        pool,
+        &IndexerService::path_hash(slug, rel_path),
+        project_id,
+        "file",
+        &format!("Summary of {}", rel_path),
+        rel_path,
+        json!({ "content_hash": sha256_hex(&bytes), "index_version": 1 }),
+    )
+    .await;
+}
+
+/// Record a skip marker the way the indexer does for a file it walked and
+/// left out: placeholder content and the reason as a boolean key.
+async fn write_skip_marker(pool: &DbPool, rel_path: &str, reason: &str) {
+    insert_row(
+        pool,
+        &IndexerService::path_hash(SLUG, rel_path),
+        PROJECT_ID,
+        "file",
+        SKIP_MARKER_CONTENT,
+        rel_path,
+        json!({ reason: true }),
+    )
+    .await;
 }
 
 async fn build_test_state(pool: DbPool) -> AppState {
@@ -233,6 +313,11 @@ async fn build_test_state(pool: DbPool) -> AppState {
 }
 
 /// Build test app and return (router, pool, token, temp_dir).
+///
+/// The fixture is indexed the way the indexer leaves it: test.txt, main.rs
+/// and src/lib.rs hold real rows, image.png (binary) and tiny.txt carry
+/// skip markers, and .env and export.csv are on disk with no row at all,
+/// as for any file the walker excludes.
 async fn setup() -> (Router, DbPool, String, TempDir) {
     let pool = setup_test_db().await;
     let user_id = create_test_user(&pool).await;
@@ -242,7 +327,12 @@ async fn setup() -> (Router, DbPool, String, TempDir) {
     create_test_files(&dir);
 
     let root_path = dir.path().to_str().unwrap();
-    create_project_with_root(&pool, root_path).await;
+    create_project_with_root(&pool, PROJECT_ID, SLUG, root_path).await;
+    for rel_path in ["test.txt", "main.rs", "src/lib.rs"] {
+        index_file(&pool, PROJECT_ID, SLUG, dir.path(), rel_path).await;
+    }
+    write_skip_marker(&pool, "image.png", "binary_file").await;
+    write_skip_marker(&pool, "tiny.txt", "tiny_file").await;
 
     let state = build_test_state(pool.clone()).await;
     let app = Router::new()
@@ -270,16 +360,108 @@ fn mcp_request(token: &str, body: Value) -> Request<Body> {
         .unwrap()
 }
 
-async fn body_string(response: axum::response::Response) -> String {
+async fn body_string(response: Response) -> String {
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("Failed to read body");
     String::from_utf8(bytes.to_vec()).expect("Response is not valid UTF-8")
 }
 
-async fn body_json(response: axum::response::Response) -> Value {
+async fn body_json(response: Response) -> Value {
     let text = body_string(response).await;
     serde_json::from_str(&text).unwrap_or(Value::Null)
+}
+
+/// Percent-encode a path for a request URI, keeping `/` as the separator.
+fn encode_path(path: &str) -> String {
+    path.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{:02X}", b),
+        })
+        .collect()
+}
+
+async fn get(app: &Router, uri: &str, token: &str) -> Response {
+    app.clone().oneshot(get_request(uri, token)).await.unwrap()
+}
+
+/// GET a file through the REST route; `raw_path` is placed in the URI as
+/// given, so callers control the encoding.
+async fn get_file(app: &Router, token: &str, raw_path: &str) -> Response {
+    get(
+        app,
+        &format!("/projects/{}/files/{}", SLUG, raw_path),
+        token,
+    )
+    .await
+}
+
+/// Assert a response is the one refusal: 404 with the same JSON body as a
+/// file that exists nowhere, and nothing of the file's content.
+async fn assert_refused(response: Response, what: &str) {
+    assert_eq!(response.status(), StatusCode::NOT_FOUND, "{what}: status");
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json"),
+        "{what}: content type"
+    );
+    let body = body_string(response).await;
+    assert!(!body.contains(SECRET), "{what}: leaked the secret");
+    let json: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(
+        json,
+        json!({ "error": { "code": "FILE_NOT_FOUND", "message": REFUSAL } }),
+        "{what}: body"
+    );
+}
+
+fn build_tools_call(tool_name: &str, arguments: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": tool_name,
+            "arguments": arguments
+        }
+    })
+}
+
+/// Call the MCP file_read tool and return its result object.
+async fn mcp_file_read(app: &Router, token: &str, project: &str, path: &str) -> Value {
+    let body = build_tools_call("file_read", json!({ "project": project, "path": path }));
+    let resp = app.clone().oneshot(mcp_request(token, body)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    body_json(resp).await["result"].clone()
+}
+
+/// Assert the MCP tool refuses `path` with the one refusal message.
+///
+/// The tool result carries the error flag as `is_error`, the field name
+/// the server serialises today.
+async fn assert_mcp_refused(app: &Router, token: &str, project: &str, path: &str, what: &str) {
+    let result = mcp_file_read(app, token, project, path).await;
+    assert_eq!(result["is_error"], json!(true), "{what}: is_error");
+    assert_eq!(
+        result["content"][0]["text"],
+        json!(format!("Error: {}", REFUSAL)),
+        "{what}: text"
+    );
+}
+
+/// Assert the MCP tool serves `path` and return the file content it sent.
+async fn mcp_served(app: &Router, token: &str, project: &str, path: &str) -> String {
+    let result = mcp_file_read(app, token, project, path).await;
+    assert!(result["is_error"].is_null(), "{path}: refused: {result}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    parsed["content"].as_str().unwrap().to_string()
 }
 
 // ============================================================================
@@ -407,51 +589,31 @@ async fn test_read_nested_file() {
 async fn test_read_file_path_traversal_blocked() {
     let (app, _pool, token, _dir) = setup().await;
 
-    let resp = app
-        .oneshot(get_request(
-            "/projects/file-test/files/../../etc/passwd",
-            &token,
-        ))
-        .await
-        .unwrap();
-
-    // Should be rejected (either 400 or 404, depending on canonicalization)
-    assert!(
-        resp.status() == StatusCode::BAD_REQUEST || resp.status() == StatusCode::NOT_FOUND,
-        "Path traversal should be blocked, got {}",
-        resp.status()
-    );
+    let resp = get_file(&app, &token, "../../etc/passwd").await;
+    assert_refused(resp, "../../etc/passwd").await;
 }
 
 #[tokio::test]
 async fn test_read_file_not_found() {
     let (app, _pool, token, _dir) = setup().await;
 
-    let resp = app
-        .oneshot(get_request(
-            "/projects/file-test/files/nonexistent.txt",
-            &token,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = get_file(&app, &token, "nonexistent.txt").await;
+    assert_refused(resp, "nonexistent.txt").await;
 }
 
 #[tokio::test]
-async fn test_read_binary_file() {
-    let (app, _pool, token, _dir) = setup().await;
+async fn indexed_file_with_nul_bytes_is_reported_as_binary() {
+    // Valid UTF-8 with NUL bytes passes the indexer's text check, so it can
+    // be indexed; the route then reports it as binary instead of sending it.
+    let (app, pool, token, dir) = setup().await;
+    std::fs::write(dir.path().join("data.txt"), "abc\0def\n").unwrap();
+    index_file(&pool, PROJECT_ID, SLUG, dir.path(), "data.txt").await;
 
-    let resp = app
-        .oneshot(get_request("/projects/file-test/files/image.png", &token))
-        .await
-        .unwrap();
-
+    let resp = get_file(&app, &token, "data.txt").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp).await;
     assert_eq!(json["binary"], true);
-    assert!(json["file_size"].as_u64().unwrap() > 0);
-    assert!(json["content_type"].as_str().unwrap().contains("png"));
+    assert_eq!(json["file_size"], 8);
 }
 
 #[tokio::test]
@@ -487,20 +649,563 @@ async fn test_read_file_no_auth() {
 }
 
 // ============================================================================
-// MCP Tool Tests
+// Only indexed files are served
 // ============================================================================
 
-fn build_tools_call(tool_name: &str, arguments: Value) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": tool_name,
-            "arguments": arguments
-        }
-    })
+#[tokio::test]
+async fn env_file_on_disk_is_refused_like_a_missing_file() {
+    let (app, pool, token, _dir) = setup().await;
+
+    assert_refused(get_file(&app, &token, ".env").await, ".env").await;
+    assert_mcp_refused(&app, &token, SLUG, ".env", "MCP .env").await;
+
+    // An agent memory may carry any file_path; it does not make the file
+    // indexed.
+    insert_row(
+        &pool,
+        "00000000-0000-4000-8000-0000000000e1",
+        PROJECT_ID,
+        "agent",
+        "a note about .env",
+        ".env",
+        json!({}),
+    )
+    .await;
+    assert_refused(get_file(&app, &token, ".env").await, ".env, agent row").await;
+    assert_mcp_refused(&app, &token, SLUG, ".env", "MCP .env, agent row").await;
 }
+
+#[tokio::test]
+async fn files_with_a_skip_marker_are_refused() {
+    let (app, _pool, token, _dir) = setup().await;
+
+    for path in ["image.png", "tiny.txt"] {
+        assert_refused(get_file(&app, &token, path).await, path).await;
+        assert_mcp_refused(&app, &token, SLUG, path, path).await;
+    }
+}
+
+#[tokio::test]
+async fn reported_skipped_file_is_refused() {
+    let (app, _pool, token, _dir) = setup().await;
+
+    let report = Request::builder()
+        .method("POST")
+        .uri("/projects/file-test/files/skipped")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {}", token))
+        .body(Body::from(
+            json!({ "files": [
+                { "path": "export.csv", "size": 18, "reason": "file_too_large" }
+            ] })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(report).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "report accepted");
+
+    assert_refused(get_file(&app, &token, "export.csv").await, "export.csv").await;
+    assert_mcp_refused(&app, &token, SLUG, "export.csv", "MCP export.csv").await;
+}
+
+#[tokio::test]
+async fn a_skip_on_record_refuses_a_file_even_beside_indexed_rows() {
+    let (app, pool, token, dir) = setup().await;
+
+    // A client that reports an indexed file as skipped is believed.
+    db::upsert_reported_skips(
+        &pool,
+        PROJECT_ID,
+        &[db::ReportedSkip {
+            path: "main.rs".into(),
+            size_bytes: None,
+            reason: "excluded_by_pattern".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    assert_refused(get_file(&app, &token, "main.rs").await, "reported main.rs").await;
+    assert_mcp_refused(&app, &token, SLUG, "main.rs", "MCP reported main.rs").await;
+
+    // An interrupted re-attempt can leave chunk rows beside an
+    // index_failed marker at the file-level id; the marker wins.
+    let lib = std::fs::read(dir.path().join("src/lib.rs")).unwrap();
+    insert_row(
+        &pool,
+        &IndexerService::path_hash(SLUG, "src/lib.rs#chunk-0"),
+        PROJECT_ID,
+        "file",
+        "Summary of a chunk",
+        "src/lib.rs",
+        json!({ "content_hash": sha256_hex(&lib), "chunk_index": 0 }),
+    )
+    .await;
+    write_skip_marker(&pool, "src/lib.rs", "index_failed").await;
+    assert_refused(
+        get_file(&app, &token, "src/lib.rs").await,
+        "marker beside rows",
+    )
+    .await;
+
+    // Without the marker the chunk row alone serves it.
+    sqlx::query("DELETE FROM memories WHERE id = ?")
+        .bind(IndexerService::path_hash(SLUG, "src/lib.rs"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        mcp_served(&app, &token, SLUG, "src/lib.rs").await,
+        "pub fn hello() {}"
+    );
+}
+
+#[tokio::test]
+async fn files_the_project_now_excludes_are_refused() {
+    let (app, pool, token, _dir) = setup().await;
+
+    sqlx::query("UPDATE projects SET ignore_patterns = ? WHERE id = ?")
+        .bind(r#"["src/**"]"#)
+        .bind(PROJECT_ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_refused(
+        get_file(&app, &token, "src/lib.rs").await,
+        "excluded src/lib.rs",
+    )
+    .await;
+    assert_eq!(
+        get_file(&app, &token, "test.txt").await.status(),
+        StatusCode::OK
+    );
+
+    sqlx::query("UPDATE projects SET ignore_patterns = NULL, index_patterns = ? WHERE id = ?")
+        .bind(r#"["**/*.rs"]"#)
+        .bind(PROJECT_ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_refused(
+        get_file(&app, &token, "test.txt").await,
+        "no longer included",
+    )
+    .await;
+    assert_mcp_refused(&app, &token, SLUG, "test.txt", "MCP no longer included").await;
+    assert_eq!(
+        get_file(&app, &token, "main.rs").await.status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn dot_dot_and_absolute_paths_are_refused() {
+    let (app, _pool, token, dir) = setup().await;
+    let root = dir
+        .path()
+        .to_str()
+        .unwrap()
+        .trim_start_matches('/')
+        .to_string();
+    let root_name = dir.path().file_name().unwrap().to_str().unwrap();
+
+    for raw in [
+        "../../etc/passwd".to_string(),
+        "src/../.env".to_string(),
+        "src/../test.txt".to_string(),
+        format!("../{}/test.txt", root_name),
+        "/etc/passwd".to_string(),
+        format!("/{}/test.txt", root),
+    ] {
+        assert_refused(get_file(&app, &token, &raw).await, &raw).await;
+    }
+
+    let absolute_indexed = dir.path().join("test.txt");
+    for path in [
+        "../../etc/passwd".to_string(),
+        "src/../.env".to_string(),
+        "src/../test.txt".to_string(),
+        format!("../{}/test.txt", root_name),
+        "/etc/passwd".to_string(),
+        absolute_indexed.to_str().unwrap().to_string(),
+        "./test.txt".to_string(),
+    ] {
+        assert_mcp_refused(&app, &token, SLUG, &path, &path).await;
+    }
+}
+
+#[tokio::test]
+async fn percent_encoded_traversal_is_refused() {
+    let (app, _pool, token, _dir) = setup().await;
+
+    for raw in [
+        "%2e%2e/%2e%2e/etc/passwd",
+        "..%2f..%2fetc%2fpasswd",
+        "%2e%2e%2f.env",
+        "src%2f..%2f.env",
+        "src%2F%2E%2E%2Ftest.txt",
+        "%2fetc%2fpasswd",
+        "%2e%2e%5c.env",
+        "%2eenv",
+        // Double encoding decodes once, to a literal name nobody indexed.
+        "%252e%252e%252f.env",
+        "%252e%252e/.env",
+        "src%252flib.rs",
+        // NUL bytes.
+        "test.txt%00",
+        "test.txt%00.png",
+    ] {
+        assert_refused(get_file(&app, &token, raw).await, raw).await;
+    }
+
+    // Bytes that are not UTF-8 fail path extraction in the project
+    // middleware, before any lookup: a 400 that depends only on the
+    // request, whatever is on disk.
+    for raw in ["%ff%fe", "src%2f%c0%ae%c0%ae%2f.env"] {
+        let resp = get_file(&app, &token, raw).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{raw}");
+        assert!(!body_string(resp).await.contains(SECRET), "{raw}");
+    }
+
+    // Encoding is decoded exactly once: an encoded indexed path is served.
+    for raw in ["src%2Flib.rs", "test%2Etxt"] {
+        assert_eq!(
+            get_file(&app, &token, raw).await.status(),
+            StatusCode::OK,
+            "{raw}"
+        );
+    }
+
+    // MCP takes the path literally, so encoded forms are names, not paths.
+    for path in ["%2e%2e/%2e%2e/etc/passwd", "%2e%2e%2f.env", "src%2flib.rs"] {
+        assert_mcp_refused(&app, &token, SLUG, path, path).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_inside_root_pointing_outside_is_refused() {
+    let (app, pool, token, dir) = setup().await;
+    let outside = TempDir::new().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), SECRET).unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.txt"),
+        dir.path().join("escape.txt"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("outdir")).unwrap();
+
+    for path in ["escape.txt", "outdir/secret.txt"] {
+        assert_refused(get_file(&app, &token, path).await, path).await;
+        assert_mcp_refused(&app, &token, SLUG, path, path).await;
+    }
+
+    // Even a forged or stale index row for the link's name, carrying the
+    // outside file's own hash, does not get it served: canonicalisation
+    // refuses whatever resolves outside the root.
+    for path in ["escape.txt", "outdir/secret.txt"] {
+        index_file(&pool, PROJECT_ID, SLUG, dir.path(), path).await;
+        assert_refused(get_file(&app, &token, path).await, path).await;
+        assert_mcp_refused(&app, &token, SLUG, path, path).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_to_a_file_inside_root_is_refused_under_its_own_name() {
+    let (app, pool, token, dir) = setup().await;
+    std::os::unix::fs::symlink(".env", dir.path().join("notes.txt")).unwrap();
+    std::os::unix::fs::symlink("main.rs", dir.path().join("alias.rs")).unwrap();
+
+    // The index stores canonical paths, never a link's own name.
+    for path in ["notes.txt", "alias.rs"] {
+        assert_refused(get_file(&app, &token, path).await, path).await;
+        assert_mcp_refused(&app, &token, SLUG, path, path).await;
+    }
+
+    // A row forged for the link, with the .env bytes' hash, still fails:
+    // the link resolves to .env, which is not the path asked for.
+    index_file(&pool, PROJECT_ID, SLUG, dir.path(), "notes.txt").await;
+    assert_refused(
+        get_file(&app, &token, "notes.txt").await,
+        "forged notes.txt",
+    )
+    .await;
+    assert_mcp_refused(&app, &token, SLUG, "notes.txt", "MCP forged notes.txt").await;
+
+    // The file the alias points at is still served under its own name.
+    assert!(mcp_served(&app, &token, SLUG, "main.rs")
+        .await
+        .contains("fn main()"));
+}
+
+#[tokio::test]
+async fn case_and_unicode_variants_of_an_indexed_name_are_refused() {
+    let (app, pool, token, dir) = setup().await;
+    let nfc = "caf\u{e9}.md";
+    let nfd = "cafe\u{301}.md";
+    std::fs::write(dir.path().join("Readme.md"), "the readme\n").unwrap();
+    std::fs::write(dir.path().join(nfc), "the cafe\n").unwrap();
+    index_file(&pool, PROJECT_ID, SLUG, dir.path(), "Readme.md").await;
+    index_file(&pool, PROJECT_ID, SLUG, dir.path(), nfc).await;
+
+    for alias in [
+        "README.md",
+        "readme.md",
+        "README.MD",
+        "TEST.TXT",
+        ".ENV",
+        nfd,
+    ] {
+        // Where the filesystem keeps a variant apart (Linux), plant a secret
+        // under it; where it folds the variant onto the indexed file, the
+        // request still names a path the index does not hold.
+        let planted = dir.path().join(alias);
+        if !planted.exists() {
+            std::fs::write(&planted, SECRET).unwrap();
+        }
+        assert_refused(get_file(&app, &token, &encode_path(alias)).await, alias).await;
+        assert_mcp_refused(&app, &token, SLUG, alias, alias).await;
+    }
+
+    assert_eq!(
+        mcp_served(&app, &token, SLUG, "Readme.md").await,
+        "the readme"
+    );
+    assert_eq!(mcp_served(&app, &token, SLUG, nfc).await, "the cafe");
+    let resp = get_file(&app, &token, &encode_path(nfc)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_string(resp).await, "the cafe");
+}
+
+#[tokio::test]
+async fn trailing_slash_or_dot_on_an_indexed_name_is_refused() {
+    let (app, _pool, token, dir) = setup().await;
+
+    // Plant secrets under the names that differ from an indexed one only
+    // by a trailing dot or space, where the filesystem allows it.
+    for planted in ["test.txt.", "test.txt "] {
+        let path = dir.path().join(planted);
+        if !path.exists() {
+            std::fs::write(&path, SECRET).unwrap();
+        }
+    }
+
+    for path in [
+        "test.txt/",
+        "test.txt.",
+        "test.txt ",
+        "test.txt/.",
+        "src/",
+        "src",
+        "src/./lib.rs",
+        "src//lib.rs",
+    ] {
+        assert_refused(get_file(&app, &token, &encode_path(path)).await, path).await;
+        assert_mcp_refused(&app, &token, SLUG, path, path).await;
+    }
+}
+
+#[tokio::test]
+async fn another_projects_indexed_file_is_refused() {
+    let (app, pool, token, dir) = setup().await;
+    let other = TempDir::new().unwrap();
+    std::fs::write(other.path().join("other.txt"), SECRET).unwrap();
+    std::fs::write(other.path().join("shared.txt"), SECRET).unwrap();
+    // The same name in this project, on disk but never indexed here.
+    std::fs::write(dir.path().join("shared.txt"), SECRET).unwrap();
+    create_project_with_root(
+        &pool,
+        "other-project",
+        "other",
+        other.path().to_str().unwrap(),
+    )
+    .await;
+    index_file(&pool, "other-project", "other", other.path(), "other.txt").await;
+    index_file(&pool, "other-project", "other", other.path(), "shared.txt").await;
+
+    let other_name = other.path().file_name().unwrap().to_str().unwrap();
+    let absolute = other.path().join("other.txt");
+    for path in [
+        "other.txt".to_string(),
+        "shared.txt".to_string(),
+        format!("../{}/other.txt", other_name),
+        absolute.to_str().unwrap().to_string(),
+    ] {
+        assert_refused(get_file(&app, &token, &encode_path(&path)).await, &path).await;
+        assert_mcp_refused(&app, &token, SLUG, &path, &path).await;
+    }
+
+    // Through its own project the file is served.
+    assert_eq!(mcp_served(&app, &token, "other", "other.txt").await, SECRET);
+}
+
+#[tokio::test]
+async fn oversized_input_is_refused_like_a_missing_file() {
+    let (app, _pool, token, _dir) = setup().await;
+
+    let long_path = "a/".repeat(2100) + "x";
+    assert!(long_path.len() > 4096);
+    assert_refused(get_file(&app, &token, &long_path).await, "long path").await;
+    assert_mcp_refused(&app, &token, SLUG, &long_path, "MCP long path").await;
+
+    let huge_path = "x".repeat(1 << 20);
+    assert_mcp_refused(&app, &token, SLUG, &huge_path, "MCP 1 MiB path").await;
+
+    let long_name = "n".repeat(300);
+    assert_refused(get_file(&app, &token, &long_name).await, "300-byte name").await;
+
+    // Huge slicing numbers on an indexed file are clamped, not trusted.
+    let max = usize::MAX;
+    for query in [
+        format!("offset={max}&limit={max}"),
+        format!("head={max}"),
+        format!("tail={max}"),
+    ] {
+        let resp = get_file(&app, &token, &format!("test.txt?{query}")).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn indexed_file_deleted_from_disk_is_refused_like_a_missing_file() {
+    let (app, _pool, token, dir) = setup().await;
+    std::fs::remove_file(dir.path().join("test.txt")).unwrap();
+
+    assert_refused(get_file(&app, &token, "test.txt").await, "deleted").await;
+    assert_mcp_refused(&app, &token, SLUG, "test.txt", "MCP deleted").await;
+}
+
+#[tokio::test]
+async fn indexed_file_replaced_on_disk_is_refused_until_reindexed() {
+    let (app, pool, token, dir) = setup().await;
+    let main_rs = dir.path().join("main.rs");
+    let original = std::fs::read(&main_rs).unwrap();
+
+    // New bytes at an indexed path are not the bytes the index holds.
+    std::fs::write(&main_rs, SECRET).unwrap();
+    assert_refused(get_file(&app, &token, "main.rs").await, "rewritten").await;
+    assert_mcp_refused(&app, &token, SLUG, "main.rs", "MCP rewritten").await;
+
+    // Putting the indexed bytes back serves the file again.
+    std::fs::write(&main_rs, &original).unwrap();
+    assert!(mcp_served(&app, &token, SLUG, "main.rs")
+        .await
+        .contains("fn main()"));
+
+    // Replaced by a directory.
+    std::fs::remove_file(dir.path().join("src/lib.rs")).unwrap();
+    std::fs::create_dir(dir.path().join("src/lib.rs")).unwrap();
+    assert_refused(
+        get_file(&app, &token, "src/lib.rs").await,
+        "now a directory",
+    )
+    .await;
+    assert_mcp_refused(&app, &token, SLUG, "src/lib.rs", "MCP now a directory").await;
+
+    #[cfg(unix)]
+    {
+        // Replaced by a symlink to a file the index does not hold.
+        std::fs::remove_file(&main_rs).unwrap();
+        std::os::unix::fs::symlink(".env", &main_rs).unwrap();
+        assert_refused(get_file(&app, &token, "main.rs").await, "now a symlink").await;
+        assert_mcp_refused(&app, &token, SLUG, "main.rs", "MCP now a symlink").await;
+
+        // Replaced by a hard link to .env: the path and its canonical form
+        // are unchanged, so only the content hash catches it.
+        let test_txt = dir.path().join("test.txt");
+        std::fs::remove_file(&test_txt).unwrap();
+        std::fs::hard_link(dir.path().join(".env"), &test_txt).unwrap();
+        assert_refused(get_file(&app, &token, "test.txt").await, "now a hard link").await;
+        assert_mcp_refused(&app, &token, SLUG, "test.txt", "MCP now a hard link").await;
+    }
+
+    // Once the indexer records the new bytes, they are served.
+    std::fs::remove_file(&main_rs).unwrap();
+    std::fs::write(&main_rs, "fn main() { reindexed() }\n").unwrap();
+    index_file(&pool, PROJECT_ID, SLUG, dir.path(), "main.rs").await;
+    assert_eq!(
+        mcp_served(&app, &token, SLUG, "main.rs").await,
+        "fn main() { reindexed() }"
+    );
+}
+
+// ============================================================================
+// Memory source download
+// ============================================================================
+
+async fn get_source(app: &Router, token: &str, memory_id: &str) -> Response {
+    get(
+        app,
+        &format!("/projects/{}/memories/{}/source", SLUG, memory_id),
+        token,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn memory_source_serves_an_indexed_file() {
+    let (app, _pool, token, dir) = setup().await;
+
+    let resp = get_source(&app, &token, &IndexerService::path_hash(SLUG, "main.rs")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_string(resp).await.into_bytes(),
+        std::fs::read(dir.path().join("main.rs")).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn memory_source_refuses_paths_the_index_does_not_hold() {
+    let (app, pool, token, dir) = setup().await;
+
+    // Agent memories carry whatever file_path their author chose.
+    let absolute_env = dir.path().join(".env");
+    let claims = [
+        ("00000000-0000-4000-8000-000000000001", ".env".to_string()),
+        (
+            "00000000-0000-4000-8000-000000000002",
+            "../../etc/passwd".to_string(),
+        ),
+        (
+            "00000000-0000-4000-8000-000000000003",
+            "/etc/passwd".to_string(),
+        ),
+        (
+            "00000000-0000-4000-8000-000000000004",
+            absolute_env.to_str().unwrap().to_string(),
+        ),
+        (
+            "00000000-0000-4000-8000-000000000005",
+            "export.csv".to_string(),
+        ),
+    ];
+    for (id, file_path) in &claims {
+        insert_row(
+            &pool,
+            id,
+            PROJECT_ID,
+            "agent",
+            "a note",
+            file_path,
+            json!({}),
+        )
+        .await;
+        assert_refused(get_source(&app, &token, id).await, file_path).await;
+    }
+
+    // A skip marker's row names a file the index skipped.
+    let marker = IndexerService::path_hash(SLUG, "image.png");
+    assert_refused(get_source(&app, &token, &marker).await, "marker").await;
+
+    // An indexed file whose bytes changed on disk.
+    std::fs::write(dir.path().join("main.rs"), SECRET).unwrap();
+    let main = IndexerService::path_hash(SLUG, "main.rs");
+    assert_refused(get_source(&app, &token, &main).await, "changed main.rs").await;
+}
+
+// ============================================================================
+// MCP Tool Tests
+// ============================================================================
 
 #[tokio::test]
 async fn test_mcp_file_read_success() {
@@ -559,27 +1264,28 @@ async fn test_mcp_file_read_with_line_range() {
 async fn test_mcp_file_read_path_traversal() {
     let (app, _pool, token, _dir) = setup().await;
 
-    let body = build_tools_call(
-        "file_read",
-        json!({
-            "project": "file-test",
-            "path": "../../etc/passwd"
-        }),
-    );
+    assert_mcp_refused(&app, &token, SLUG, "../../etc/passwd", "../../etc/passwd").await;
+}
 
-    let resp = app.oneshot(mcp_request(&token, body)).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+#[tokio::test]
+async fn mcp_hostile_path_shapes_are_refused_like_a_missing_file() {
+    let (app, _pool, token, _dir) = setup().await;
 
-    let json = body_json(resp).await;
-    let result = &json["result"];
-    // MCP wraps errors in is_error: true
-    let is_error = result["isError"].as_bool().unwrap_or(false);
-    let content_text = result["content"][0]["text"].as_str().unwrap_or("");
-    // Either is_error is true OR the content contains an error message
-    assert!(
-        is_error || content_text.contains("Error"),
-        "Path traversal should be blocked via MCP"
-    );
+    for path in [
+        "",
+        "/",
+        ".",
+        "..",
+        "test.txt\0",
+        "test.txt\0.png",
+        "src\\lib.rs",
+        "..\\.env",
+        "C:/Windows/win.ini",
+        "file.txt::$DATA",
+        "nonexistent.txt",
+    ] {
+        assert_mcp_refused(&app, &token, SLUG, path, &format!("{path:?}")).await;
+    }
 }
 
 #[tokio::test]

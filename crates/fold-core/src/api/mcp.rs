@@ -607,7 +607,7 @@ async fn handle_tools_list(
         },
         ToolDefinition {
             name: "file_read".into(),
-            description: "Read a source file from a project by path. Returns text content with optional line range selection (offset/limit, head, or tail). For binary files, returns metadata only. Maximum file size: 10 MB. Maximum lines per request: 5000.".into(),
+            description: "Read a source file from a project by path. Returns text content with optional line range selection (offset/limit, head, or tail). For binary files, returns metadata only. Maximum file size: 10 MB. Maximum lines per request: 5000. Only files the project's index holds are served: a file the index skipped or does not know, or one changed on disk since it was indexed, reads as not found.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
