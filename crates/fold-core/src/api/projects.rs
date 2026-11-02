@@ -153,9 +153,15 @@ fn resolve_through_links(path: &std::path::Path) -> std::path::PathBuf {
     resolved
 }
 
-/// True when one path is, is inside, or contains the other.
+/// True when one path is, is inside, or contains the other, compared
+/// without regard to case: on a case-insensitive filesystem `REPO` is the
+/// directory `Repo`, and on a case-sensitive one this refuses only a little
+/// more than it must.
 fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
-    a == b || a.starts_with(b) || b.starts_with(a)
+    let fold =
+        |path: &std::path::Path| std::path::PathBuf::from(path.to_string_lossy().to_lowercase());
+    let (a, b) = (fold(a), fold(b));
+    a == b || a.starts_with(&b) || b.starts_with(&a)
 }
 
 /// Check a project root before a project is created at it or moved to it.

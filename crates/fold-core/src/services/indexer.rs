@@ -470,36 +470,106 @@ pub struct FileIndexError {
 
 /// The rules a stored file row must still meet to be returned.
 ///
-/// They are the ones the indexer applies before it reads a file: a plain
-/// relative path, the project's include and exclude patterns, and no
-/// `.foldignore` marker on the way. A row they refuse (stored before a
-/// fix, through a link, or before its path was excluded) is filtered out
-/// of every read that returns memory content, and pruned: once at
-/// startup, and by the orphan cleanup of every full pass, which never
-/// walks the path. Only index rows (`source = 'file'`) are judged; agent
-/// and git rows hold no file's content.
+/// They are the ones the indexer applies before it reads a file: a project
+/// root outside the system directories, a plain relative path, the
+/// project's include and exclude patterns, and no `.foldignore` marker on
+/// the way. Every read that returns memory content leaves out a row they
+/// do not admit; the startup prune and the orphan cleanup of every full
+/// pass delete the ones refused for safety (see [`StoredPathVerdict`]).
+/// Only index rows (`source = 'file'`) are judged; agent and git rows hold
+/// no file's content.
 #[derive(Debug, Clone)]
 pub struct StoredFileRules {
     root: PathBuf,
     include: Vec<String>,
     exclude: Vec<String>,
+    /// The root, as stored or resolved through links, is in, at or above a
+    /// system directory: every row of the project is refused.
+    root_in_system_dir: bool,
+}
+
+/// What [`StoredFileRules`] say of one stored path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredPathVerdict {
+    /// The index may hold a file at this path.
+    Admitted,
+    /// Only the path's form is wrong (`./a.rs`, `src\a.rs`, `a//b.rs`, or
+    /// one with no plain form at all): the file it names is not one the
+    /// rules refuse. The row is left out of reads but never deleted; the
+    /// next full pass indexes the file under its plain path and removes
+    /// this row as an orphan.
+    MisshapenOnly,
+    /// Refused for safety: the project is rooted in a system directory, or
+    /// the file the path names is excluded by the patterns or sits under a
+    /// `.foldignore`. Left out of reads and deleted by the prune.
+    Refused,
 }
 
 impl StoredFileRules {
     /// The rules of one project, from its stored settings.
     pub fn for_project(project: &crate::db::Project) -> Self {
+        let root = PathBuf::from(&project.root_path);
+        let root_in_system_dir = IndexerService::overlaps_system_dir(&root)
+            || std::fs::canonicalize(&root)
+                .is_ok_and(|canonical| IndexerService::overlaps_system_dir(&canonical));
         Self {
-            root: PathBuf::from(&project.root_path),
+            root,
             include: project.index_patterns_vec(),
             exclude: project.effective_ignore_patterns(),
+            root_in_system_dir,
         }
+    }
+
+    /// Judge one stored path. A misshapen path is judged by the plain path
+    /// it names (backslashes as separators, `.` and empty segments dropped,
+    /// `..` applied), so `./.env` is refused like `.env`.
+    pub async fn verdict(&self, file_path: &str) -> StoredPathVerdict {
+        if self.root_in_system_dir {
+            return StoredPathVerdict::Refused;
+        }
+        let plain = IndexerService::is_plain_relative_path(file_path);
+        let named = if plain {
+            Some(file_path.to_string())
+        } else {
+            Self::plain_form(file_path)
+        };
+        if let Some(named) = named {
+            if IndexerService::is_path_excluded(&named, &self.include, &self.exclude)
+                || IndexerService::is_under_foldignore(&self.root, &named).await
+            {
+                return StoredPathVerdict::Refused;
+            }
+        }
+        if plain {
+            StoredPathVerdict::Admitted
+        } else {
+            StoredPathVerdict::MisshapenOnly
+        }
+    }
+
+    /// The plain relative form of a misshapen stored path, or None for an
+    /// absolute path or one that climbs above the root.
+    fn plain_form(file_path: &str) -> Option<String> {
+        let path = file_path.replace('\\', "/");
+        if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
+            return None;
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        for segment in path.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                name => parts.push(name),
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("/"))
     }
 
     /// True when the index may hold a file at `file_path`.
     pub async fn admits_path(&self, file_path: &str) -> bool {
-        IndexerService::is_plain_relative_path(file_path)
-            && !IndexerService::is_path_excluded(file_path, &self.include, &self.exclude)
-            && !IndexerService::is_under_foldignore(&self.root, file_path).await
+        self.verdict(file_path).await == StoredPathVerdict::Admitted
     }
 
     /// True when a row with this source and path may be returned.
@@ -845,25 +915,25 @@ impl IndexerService {
 
     /// Check if a path matches any of the glob patterns.
     ///
-    /// The built-in secret patterns (`fold_models::SECRET_IGNORE_PATTERNS`)
-    /// match regardless of case, so `server.PEM` and `ID_RSA` are caught
-    /// like their lower-case forms, and never match an environment-file
-    /// template. Every other pattern, user patterns included, matches as
-    /// written.
+    /// User patterns match with glob's defaults, as they always have. The
+    /// built-in safety patterns (`fold_models::is_safety_pattern`) never let
+    /// a `*` cross a `/`, so a name pattern stays inside one path segment.
+    /// The built-in secret patterns among them also match regardless of
+    /// case, so `server.PEM` is caught like `server.pem`, and the
+    /// environment-file ones never match a template such as `sample.env`.
     fn matches_patterns(path: &str, patterns: &[String]) -> bool {
         patterns.iter().any(|pattern| {
             let Ok(compiled) = glob::Pattern::new(pattern) else {
                 return false;
             };
-            if fold_models::is_secret_pattern(pattern) {
-                let options = glob::MatchOptions {
-                    case_sensitive: false,
-                    ..glob::MatchOptions::new()
-                };
-                compiled.matches_with(path, options) && !fold_models::is_env_template(path)
-            } else {
-                compiled.matches(path)
-            }
+            let options = glob::MatchOptions {
+                case_sensitive: !fold_models::is_secret_pattern(pattern),
+                require_literal_separator: fold_models::is_safety_pattern(pattern),
+                require_literal_leading_dot: false,
+            };
+            compiled.matches_with(path, options)
+                && !(fold_models::is_env_file_pattern(pattern)
+                    && fold_models::is_env_template(path))
         })
     }
 

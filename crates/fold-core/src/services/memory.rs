@@ -2429,12 +2429,15 @@ Return JSON:
         Ok(crate::services::StoredFileRules::for_project(&project))
     }
 
-    /// Delete every file row the current rules refuse (see
-    /// StoredFileRules), across all projects. Run once at startup after an
-    /// upgrade: rows stored before a rule existed (a `.env` read through a
-    /// link, a file under a `.foldignore`) are otherwise only pruned by
-    /// the next full pass of their project. Returns the number of paths
-    /// pruned.
+    /// Delete every file row the current rules refuse for safety (see
+    /// StoredFileRules and StoredPathVerdict::Refused), across all
+    /// projects. Run once at startup after an upgrade: rows stored before a
+    /// rule existed (a `.env` read through a link, a file under a
+    /// `.foldignore`, every row of a project rooted in `/proc`) are
+    /// otherwise only pruned by the next full pass of their project, and a
+    /// system-rooted project never completes one. Rows whose only fault is
+    /// their path's form are left alone; reads leave them out. Returns the
+    /// number of paths pruned.
     pub async fn prune_refused_file_rows(&self) -> Result<u64> {
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT DISTINCT project_id, file_path FROM memories \
@@ -2459,7 +2462,7 @@ Return JSON:
             };
             let rules = crate::services::StoredFileRules::for_project(&project);
             for path in paths {
-                if rules.admits_path(&path).await {
+                if rules.verdict(&path).await != crate::services::StoredPathVerdict::Refused {
                     continue;
                 }
                 self.delete_by_file_path(&project.id, &project.slug, &path)

@@ -1810,26 +1810,96 @@ async fn rows_the_rules_refuse_are_not_returned_by_memory_routes() {
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
+/// Real-looking ordinary files whose names resemble secret patterns. The
+/// built-in patterns must leave them indexable, and the prune must keep
+/// their rows.
+const ORDINARY_LOOKALIKES: &[&str] = &[
+    "charts/service-accounts/values.json",
+    "docs/gcp-service-account-setup.json",
+    "docs/guide.ASC",
+    "docs/release-signature.asc",
+    "tools/sign_rsa",
+    "crypto/test_ed25519",
+    "test/fixtures/sample.env",
+    "examples/example.env",
+    "src/id_mapping.rs",
+    "src/identity.rs",
+    "src/Keys.cs",
+    "src/keyboard.rs",
+    "src/pem_parser.rs",
+    "src/environment.ts",
+    "src/env.rs",
+    "docs/environment.md",
+    "docs/aws/credentials.md",
+    "src/credentials_form.tsx",
+    "src/secrets_manager.rs",
+    "docs/secrets.md",
+    "config/settings.json",
+    "k8s/deployment.yaml",
+    "infra/main.tf",
+    "infra/variables.tf",
+    "README.md",
+];
+
 #[tokio::test]
 async fn rows_the_rules_refuse_are_pruned_once() {
-    let (_app, pool, _token, dir) = setup().await;
+    let (app, pool, token, dir) = setup().await;
     insert_refused_rows(&pool, dir.path()).await;
+    // Rows the rules admit, and rows whose only fault is their path's
+    // form; plus one misshapen path naming a refused file.
+    let misshapen = ["./legacy.rs", "src\\win.rs", "src//twice.rs"];
+    for path in ORDINARY_LOOKALIKES
+        .iter()
+        .chain(&misshapen)
+        .chain(&["./.env.local"])
+    {
+        insert_row(
+            &pool,
+            &IndexerService::path_hash(SLUG, path),
+            PROJECT_ID,
+            "file",
+            &format!("Summary of {path}"),
+            path,
+            json!({ "content_hash": "00" }),
+        )
+        .await;
+    }
 
     let state = build_test_state(pool.clone()).await;
     let pruned = state.memory.prune_refused_file_rows().await.unwrap();
-    // .env, private/notes.txt, and the binary marker for image.png, which
-    // the safety patterns exclude and no walk would visit again.
-    assert_eq!(pruned, 3);
+    // .env, private/notes.txt, ./.env.local (which names .env.local), and
+    // the binary marker for image.png, which the safety patterns exclude
+    // and no walk would visit again.
+    assert_eq!(pruned, 4);
 
-    let left: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT file_path FROM memories WHERE project_id = ? ORDER BY file_path",
-    )
-    .bind(PROJECT_ID)
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    assert_eq!(left, vec!["main.rs", "src/lib.rs", "test.txt", "tiny.txt"]);
+    let mut left: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT file_path FROM memories WHERE project_id = ?")
+            .bind(PROJECT_ID)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    left.sort();
+    let mut expected: Vec<String> = ["main.rs", "src/lib.rs", "test.txt", "tiny.txt"]
+        .iter()
+        .chain(ORDINARY_LOOKALIKES)
+        .chain(&misshapen)
+        .map(|path| path.to_string())
+        .collect();
+    expected.sort();
+    assert_eq!(left, expected);
     assert_eq!(state.memory.prune_refused_file_rows().await.unwrap(), 0);
+
+    // Kept ordinary rows are returned; kept misshapen rows are not.
+    for path in ORDINARY_LOOKALIKES {
+        let id = IndexerService::path_hash(SLUG, path);
+        let resp = get(&app, &format!("/projects/{SLUG}/memories/{id}"), &token).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+    }
+    for path in misshapen {
+        let id = IndexerService::path_hash(SLUG, path);
+        let resp = get(&app, &format!("/projects/{SLUG}/memories/{id}"), &token).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+    }
 }
 
 #[test]
@@ -1848,22 +1918,27 @@ fn default_patterns_refuse_secret_names_in_any_case() {
         "PROD.ENV",
         "server.pem",
         "server.PEM",
+        "keys/Server.Pem",
         "certs/Prod.KEY",
+        "docs/Release.KEY",
         "ID_RSA",
         "home/.ssh/id_ed25519",
-        "keys/deploy_rsa",
+        "home/.ssh/deploy_rsa",
         "keys/id_ecdsa_sk",
+        "keys/private.asc",
+        "keys/Secret-Key.ASC",
         "credentials.json",
         "gcp/Credentials.JSON",
         "service-account.json",
-        "my-service-account-key.json",
+        "keys/service-account-prod.json",
         "terraform.tfstate",
         "terraform.tfstate.backup",
         "prod.tfvars",
-        "prod.tfvars.json",
+        "infra/terraform.tfvars.json",
         "k8s/secrets.yaml",
-        "k8s/Secrets.yml",
+        "config/Secrets.yml",
         "aws/credentials",
+        "deploy/AWS/Credentials",
         "keystore.JKS",
     ]
     .into_iter()
@@ -1871,29 +1946,144 @@ fn default_patterns_refuse_secret_names_in_any_case() {
     .collect();
     assert!(admitted.is_empty(), "secret names admitted: {admitted:?}");
 
-    // Ordinary files that only resemble those names stay indexable.
-    let refused: Vec<&str> = [
-        "README.md",
-        "src/identity.rs",
-        "src/id_mapping.rs",
-        "docs/environment.md",
-        "src/env.rs",
-        "config/settings.json",
-        "src/credentials_form.tsx",
-        "k8s/deployment.yaml",
-    ]
-    .into_iter()
-    .filter(|path| IndexerService::is_path_excluded(path, &include, &exclude))
-    .collect();
-    assert!(refused.is_empty(), "ordinary files refused: {refused:?}");
-
-    // Environment templates stay admissible when a project includes them.
-    let with_templates = vec!["**/*".to_string(), "**/.env.example".to_string()];
-    assert!(!IndexerService::is_path_excluded(
+    // Environment templates stay admissible when a project includes
+    // dotfiles; a `.local` override of one is not a template.
+    let with_dotfiles = vec!["**/*".to_string(), "**/.*".to_string()];
+    for template in [
         ".env.example",
-        &with_templates,
-        &exclude
-    ));
+        ".ENV.Example",
+        "app/.env.sample",
+        ".env.production.example",
+        ".env.template",
+    ] {
+        assert!(
+            !IndexerService::is_path_excluded(template, &with_dotfiles, &exclude),
+            "template refused: {template}"
+        );
+    }
+    for secret in [".env.example.local", ".env", ".Env.Local", ".envrc"] {
+        assert!(
+            IndexerService::is_path_excluded(secret, &with_dotfiles, &exclude),
+            "secret admitted with dotfiles included: {secret}"
+        );
+    }
+}
+
+#[test]
+fn ordinary_files_resembling_secret_names_are_indexed() {
+    let project = linked_project(Path::new("/nonexistent"));
+    let include = project.index_patterns_vec();
+    let exclude = project.effective_ignore_patterns();
+    let refused: Vec<&str> = ORDINARY_LOOKALIKES
+        .iter()
+        .copied()
+        .filter(|path| IndexerService::is_path_excluded(path, &include, &exclude))
+        .collect();
+    assert!(refused.is_empty(), "ordinary files refused: {refused:?}");
+}
+
+#[tokio::test]
+async fn rows_of_a_system_rooted_project_are_hidden_and_pruned() {
+    let (app, pool, token, _fixture) = setup().await;
+    // A project rooted in /proc before root checks existed, and the row an
+    // index of its `environ` would have left.
+    create_project_with_root(&pool, "proc-project", "proc-rooted", "/proc/self").await;
+    let id = IndexerService::path_hash("proc-rooted", "environ");
+    insert_row(
+        &pool,
+        &id,
+        "proc-project",
+        "file",
+        "GOOGLE_API_KEY=leakedvalue",
+        "environ",
+        json!({ "content_hash": "00", "raw_content": true, "index_version": 1 }),
+    )
+    .await;
+
+    for (what, body) in [
+        (
+            "MCP memory_list",
+            mcp_text(
+                &app,
+                &token,
+                "memory_list",
+                json!({ "project": "proc-rooted" }),
+            )
+            .await,
+        ),
+        (
+            "GET project memories",
+            body_string(get(&app, "/projects/proc-rooted/memories", &token).await).await,
+        ),
+        (
+            "GET all memories",
+            body_string(get(&app, "/memories", &token).await).await,
+        ),
+        (
+            "MCP memory_context",
+            mcp_text(
+                &app,
+                &token,
+                "memory_context",
+                json!({ "project": "proc-rooted", "memory_id": id }),
+            )
+            .await,
+        ),
+    ] {
+        assert!(!body.contains("leakedvalue"), "{what} returned the row");
+    }
+    let resp = get(
+        &app,
+        &format!("/projects/proc-rooted/memories/{id}"),
+        &token,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let state = build_test_state(pool.clone()).await;
+    state.memory.prune_refused_file_rows().await.unwrap();
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE project_id = 'proc-project'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left, 0, "the prune leaves no row of a /proc-rooted project");
+}
+
+#[tokio::test]
+async fn project_root_overlap_is_judged_without_regard_to_case() {
+    let (app, pool, _admin, _fixture) = setup().await;
+    let member = member_token(&pool).await;
+    let base = TempDir::new().unwrap();
+    std::fs::create_dir(base.path().join("Repo")).unwrap();
+    create_project_with_root(
+        &pool,
+        "case-project",
+        "case-project",
+        base.path().join("Repo").to_str().unwrap(),
+    )
+    .await;
+
+    // On a case-insensitive filesystem each of these is, or is inside, the
+    // other project's root; on a case-sensitive one they are refused too.
+    for (slug, variant) in [
+        ("case-1", "REPO"),
+        ("case-2", "repo/sub"),
+        ("case-3", "rEpO"),
+        ("case-4", "REPO/sub"),
+    ] {
+        let root = base.path().join(variant);
+        let status = create_local(&app, &member, slug, root.to_str().unwrap()).await;
+        assert!(status.is_client_error(), "{variant} was accepted: {status}");
+    }
+
+    let other = base.path().join("Other");
+    std::fs::create_dir(&other).unwrap();
+    let status = create_local(&app, &member, "case-other", other.to_str().unwrap()).await;
+    assert!(
+        status.is_success(),
+        "an unrelated root was refused: {status}"
+    );
 }
 
 /// A user with the member role and a token of their own.

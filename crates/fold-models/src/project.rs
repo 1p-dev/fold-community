@@ -199,9 +199,10 @@ fn default_ignore_patterns() -> Vec<String> {
 /// They are part of the safety ignores, so no project setting can admit
 /// them, and unlike every other pattern they match regardless of case
 /// (`server.PEM`, `ID_RSA`, `.ENV`): the matcher in fold-core checks
-/// [`is_secret_pattern`]. They name files narrowly, by extension or exact
-/// name, rather than by words such as "secret" that ordinary source files
-/// also contain.
+/// [`is_secret_pattern`]. Like every safety pattern, a `*` in them never
+/// crosses a `/` (see [`is_safety_pattern`]). They name files narrowly, by
+/// extension or exact name, rather than by words such as "secret" or
+/// endings such as `_rsa` that ordinary files also have.
 pub const SECRET_IGNORE_PATTERNS: &[&str] = &[
     // Certificates, private keys, and credential stores
     "**/*.key",
@@ -224,8 +225,15 @@ pub const SECRET_IGNORE_PATTERNS: &[&str] = &[
     "**/*.kdbx",
     "**/*.gpg",
     "**/*.pgp",
-    "**/*.asc",
-    // SSH private keys under their default and common custom names
+    // ASCII-armoured exports: only private keys. A bare `.asc` is as often a
+    // public key, a signature or an AsciiDoc page.
+    "**/*private*.asc",
+    "**/*secret*.asc",
+    "**/*privkey*.asc",
+    "**/*.key.asc",
+    // SSH private keys under their default names. A custom name such as
+    // `deploy_rsa` cannot be told from a script called `sign_rsa`; those
+    // keys are covered when they sit in `.ssh` or another dot directory.
     "**/id_rsa",
     "**/id_dsa",
     "**/id_ecdsa",
@@ -233,19 +241,15 @@ pub const SECRET_IGNORE_PATTERNS: &[&str] = &[
     "**/id_ecdsa_sk",
     "**/id_ed25519_sk",
     "**/id_xmss",
-    "**/*_rsa",
-    "**/*_dsa",
-    "**/*_ecdsa",
-    "**/*_ed25519",
     // Environment files: `.env` and every `.env.*` or `.envrc` variant,
-    // and `name.env`. The templates in ENV_TEMPLATE_NAMES are excepted.
+    // and `name.env`. Templates are excepted (see is_env_template).
     "**/.env",
     "**/.env*",
     "**/*.env",
     // Cloud and infrastructure credentials
     "**/credentials.json",
-    "**/*service-account*.json",
-    "**/*service_account*.json",
+    "**/service-account*.json",
+    "**/service_account*.json",
     "**/aws/credentials",
     "**/*.tfstate",
     "**/*.tfstate.*",
@@ -265,12 +269,14 @@ pub const SECRET_IGNORE_PATTERNS: &[&str] = &[
     "**/.htpasswd",
 ];
 
-/// Environment-file templates that no secret pattern matches: they list
-/// variable names for a developer to fill in, not values, so a project
-/// that includes them explicitly keeps them (the default dotfile layer
-/// still leaves them out otherwise). Compared without regard to case.
-pub const ENV_TEMPLATE_NAMES: &[&str] =
-    &[".env.example", ".env.sample", ".env.template", ".env.dist"];
+/// The environment-file patterns among [`SECRET_IGNORE_PATTERNS`]: the
+/// only ones the template exception ([`is_env_template`]) applies to.
+pub const ENV_FILE_PATTERNS: &[&str] = &["**/.env", "**/.env*", "**/*.env"];
+
+/// Words that mark an environment file as a template a developer fills in
+/// (`.env.example`, `sample.env`, `.env.production.example`): it lists
+/// variable names, not values.
+pub const ENV_TEMPLATE_WORDS: &[&str] = &["example", "sample", "template", "dist"];
 
 /// True for a pattern from [`SECRET_IGNORE_PATTERNS`], which matches
 /// regardless of case.
@@ -278,13 +284,40 @@ pub fn is_secret_pattern(pattern: &str) -> bool {
     SECRET_IGNORE_PATTERNS.contains(&pattern)
 }
 
-/// True when `rel_path` names an environment-file template (see
-/// [`ENV_TEMPLATE_NAMES`]).
+/// True for a pattern from [`ENV_FILE_PATTERNS`].
+pub fn is_env_file_pattern(pattern: &str) -> bool {
+    ENV_FILE_PATTERNS.contains(&pattern)
+}
+
+/// True for a built-in safety pattern ([`safety_ignore_patterns`]). The
+/// matcher in fold-core never lets a `*` in one cross a `/`, so
+/// `**/service-account*.json` cannot reach into
+/// `charts/service-accounts/values.json`. User patterns keep glob's
+/// default, where it can.
+pub fn is_safety_pattern(pattern: &str) -> bool {
+    static PATTERNS: std::sync::OnceLock<std::collections::HashSet<String>> =
+        std::sync::OnceLock::new();
+    PATTERNS
+        .get_or_init(|| safety_ignore_patterns().into_iter().collect())
+        .contains(pattern)
+}
+
+/// True when `rel_path` names an environment-file template: its file name,
+/// split at `.`, `-` and `_`, holds one of [`ENV_TEMPLATE_WORDS`], compared
+/// without regard to case. A name ending in `.local` is a local override
+/// holding real values, never a template (`.env.example.local`). A project
+/// that includes templates explicitly keeps them; the default dotfile
+/// layer still leaves dot-named ones out otherwise.
 pub fn is_env_template(rel_path: &str) -> bool {
-    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    ENV_TEMPLATE_NAMES
-        .iter()
-        .any(|template| template.eq_ignore_ascii_case(name))
+    let name = rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(rel_path)
+        .to_ascii_lowercase();
+    !name.ends_with(".local")
+        && name
+            .split(['.', '-', '_'])
+            .any(|part| ENV_TEMPLATE_WORDS.contains(&part))
 }
 
 /// Safety ignore patterns that ALWAYS apply, even when the user provides custom excludes.
@@ -875,7 +908,7 @@ mod tests {
             "**/*.kdbx",
             "**/*.gpg",
             "**/*.pgp",
-            "**/*.asc",
+            "**/*private*.asc",
             "**/id_rsa",
             "**/id_dsa",
             "**/id_ecdsa",
@@ -897,7 +930,7 @@ mod tests {
 
         // `**/.env*` covers every `.env.<name>` variant (.env.local,
         // .env.production, .env.staging.local, .envrc); the matcher in
-        // fold-core excepts the templates in ENV_TEMPLATE_NAMES.
+        // fold-core excepts templates (is_env_template).
         for expected in [
             "**/.env",
             "**/.env*",

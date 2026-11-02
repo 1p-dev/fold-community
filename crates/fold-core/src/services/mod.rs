@@ -84,7 +84,8 @@ pub use index_guard::{
 };
 pub use indexer::{
     format_rebuild_requested, FileIndexError, IndexJobCheckpoint, IndexResult, IndexerService,
-    ProgressCallback, StoredFileRules, INDEX_FORMAT_VERSION, MAX_FILE_ERROR_DETAILS,
+    ProgressCallback, StoredFileRules, StoredPathVerdict, INDEX_FORMAT_VERSION,
+    MAX_FILE_ERROR_DETAILS,
 };
 pub use job_worker::{JobWorker, JobWorkerHandle};
 pub use linker::LinkerService;
