@@ -215,35 +215,25 @@ pub(crate) async fn read_indexed_file(
 
 // ── Helpers ─────────────────────────────────────────────────────────
 
-/// True for a path in the form the indexer stores: relative to the root,
-/// forward slashes, every segment a real name.
+/// True for a path in the form the indexer stores (see
+/// `IndexerService::is_plain_relative_path`), no longer than
+/// `MAX_PATH_BYTES`.
 fn is_index_shaped(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= MAX_PATH_BYTES
-        && !path.contains(['\0', '\\'])
-        && path
-            .split('/')
-            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+    path.len() <= MAX_PATH_BYTES && IndexerService::is_plain_relative_path(path)
 }
 
 /// True when the project's current patterns would keep the indexer away
-/// from `rel_path`, decided the way its walker decides: each directory on
-/// the way down against the excludes, then the file against the excludes,
-/// the `.fold/` rule, the includes and the default dotfile layer (#52).
+/// from `rel_path`; the indexer applies the same test before it reads a
+/// file.
 ///
 /// Rows indexed before an exclude was added stay in the index until the
 /// next pass prunes them; this keeps them from being served meanwhile.
 fn excluded_by_patterns(project: &db::Project, rel_path: &str) -> bool {
-    let exclude = project.effective_ignore_patterns();
-    let include = project.index_patterns_vec();
-    let mut walked = rel_path
-        .match_indices('/')
-        .map(|(end, _)| &rel_path[..end])
-        .chain(std::iter::once(rel_path));
-    walked.any(|path| IndexerService::matches_patterns_pub(path, &exclude))
-        || rel_path.split('/').next() == Some(".fold")
-        || !IndexerService::matches_patterns_pub(rel_path, &include)
-        || IndexerService::is_default_dotfile_excluded(rel_path, &include)
+    IndexerService::is_path_excluded(
+        rel_path,
+        &project.index_patterns_vec(),
+        &project.effective_ignore_patterns(),
+    )
 }
 
 /// Relative, forward-slashed path of `file` inside `root`, as the indexer

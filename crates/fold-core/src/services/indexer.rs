@@ -839,6 +839,36 @@ impl IndexerService {
         })
     }
 
+    /// True for a path in the form the indexer stores: relative to the
+    /// root, forward slashes, every segment a real name (no empty, `.` or
+    /// `..` segment), and no NUL or backslash.
+    pub fn is_plain_relative_path(path: &str) -> bool {
+        !path.is_empty()
+            && !path.contains(['\0', '\\'])
+            && path
+                .split('/')
+                .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+    }
+
+    /// True when the patterns keep `rel_path` out of the index, decided the
+    /// way the walker decides: each directory on the way down against the
+    /// excludes, then the file against the excludes, the `.fold/` rule, the
+    /// includes and the default dotfile layer (#52).
+    ///
+    /// `include` is the project's include list and `exclude` its full
+    /// exclude list (safety ignores included). The indexer applies this
+    /// before reading a file, and the file routes before serving one.
+    pub fn is_path_excluded(rel_path: &str, include: &[String], exclude: &[String]) -> bool {
+        let mut walked = rel_path
+            .match_indices('/')
+            .map(|(end, _)| &rel_path[..end])
+            .chain(std::iter::once(rel_path));
+        walked.any(|path| Self::matches_patterns(path, exclude))
+            || rel_path.split('/').next() == Some(".fold")
+            || !Self::matches_patterns(rel_path, include)
+            || Self::is_default_dotfile_excluded(rel_path, include)
+    }
+
     /// Generate a full SHA256 hash of file content for change detection.
     /// Returns the full 64-char hex hash.
     fn content_hash(content: &str) -> String {
@@ -1401,9 +1431,28 @@ impl IndexerService {
                 continue;
             }
 
-            if path.is_dir() {
+            // Never follow a symlink, to a file or to a directory. Patterns
+            // are checked against the name walked, so a followed link would
+            // carry its target in under the link's own name: `config.txt`
+            // pointing at `.env`, or `docs` pointing at a dot directory or
+            // outside the root. A target inside the root is indexed under
+            // its own path when the walk reaches it, or not at all. The
+            // entry's own type is read without following the link.
+            let file_type = match entry.file_type().await {
+                Ok(file_type) => file_type,
+                Err(e) => {
+                    debug!(path = %rel_path, error = %e, "Skipping entry with unreadable type");
+                    continue;
+                }
+            };
+            if file_type.is_symlink() {
+                debug!(path = %rel_path, "Skipping symlink: links are never followed");
+                continue;
+            }
+
+            if file_type.is_dir() {
                 Box::pin(self.walk_dir(root, &path, include, exclude, files)).await?;
-            } else if path.is_file()
+            } else if file_type.is_file()
                 && Self::matches_patterns(&rel_path, include)
                 // Default dotfile layer (#52): merged at read time; an
                 // explicit dotfile include re-admits, safety ignores were
@@ -1460,9 +1509,34 @@ impl IndexerService {
         cancel: Option<&CancellationFlag>,
         git_dates: Option<&HashMap<String, fold_git::GitFileDates>>,
     ) -> Result<bool> {
-        // Resolve symlinks and traversal before reading. Every indexed file
-        // must remain inside the canonical project root, even if an upstream
-        // queue payload was forged or bypassed HTTP validation.
+        // Index only a regular file reached without following a symlink.
+        // Every path to the indexer passes through here (the walk, the
+        // watcher, webhook and notify-changes payloads), so this decides
+        // for all of them: the path as given, relative to the root, must be
+        // the path it resolves to. A link to `.env` or to any other file
+        // the patterns would exclude, a link to a directory, a chain of
+        // links and a link out of the root all fail, whatever the link
+        // itself is called. A given path that is not a plain relative path
+        // under the root (`..`, an absolute path) can only come from a
+        // forged or unvalidated queue payload, and stays a loud error.
+        let given_rel = file_path
+            .strip_prefix(root)
+            .ok()
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .filter(|rel| Self::is_plain_relative_path(rel))
+            .ok_or_else(|| {
+                Error::Validation(format!(
+                    "File is outside the project root: {}",
+                    file_path.display()
+                ))
+            })?;
+        if fs::symlink_metadata(file_path)
+            .await
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            self.forget_unindexable_path(project, &given_rel).await;
+            return Ok(false);
+        }
         let canonical_root = fs::canonicalize(root).await.map_err(|e| {
             Error::Internal(format!(
                 "Failed to resolve project root {}: {}",
@@ -1473,27 +1547,60 @@ impl IndexerService {
         let canonical_file = fs::canonicalize(file_path).await.map_err(|e| {
             Error::Internal(format!("Failed to resolve {}: {}", file_path.display(), e))
         })?;
-        if !canonical_file.starts_with(&canonical_root) {
-            return Err(Error::Validation(format!(
-                "File is outside the project root: {}",
-                file_path.display()
-            )));
+        if !canonical_file.starts_with(&canonical_root)
+            || Self::relative_path(&canonical_root, &canonical_file) != given_rel
+        {
+            // A directory on the way is a link, or the filesystem resolves
+            // the name elsewhere.
+            self.forget_unindexable_path(project, &given_rel).await;
+            return Ok(false);
+        }
+        let rel_path = given_rel;
+
+        // The patterns again, on the path that will be stored. The walker
+        // checked them already; payload paths were checked by their caller
+        // without the directories on the way, and this is the last point
+        // before any byte is read.
+        if Self::is_path_excluded(
+            &rel_path,
+            &project.index_patterns_vec(),
+            &project.effective_ignore_patterns(),
+        ) {
+            debug!(file = %rel_path, "Excluded by the project's patterns, not indexing");
+            return Ok(false);
         }
 
-        // Check the size from metadata before reading. Reading first and
-        // checking afterwards pulls the whole file into memory, so a single
-        // oversized artifact (a log dump, a bundled asset) can OOM-kill the
-        // container before the limit is ever applied.
-        let metadata = fs::metadata(&canonical_file).await.map_err(|e| {
+        // Open, then make sure the handle holds the file just checked: a
+        // path swapped for a link between the checks above and the open
+        // must not hand the indexer another file's bytes. Size, type and
+        // identity all come from the open handle.
+        let mut handle = fs::File::open(&canonical_file).await.map_err(|e| {
+            Error::Internal(format!(
+                "Failed to open {}: {}",
+                canonical_file.display(),
+                e
+            ))
+        })?;
+        let metadata = handle.metadata().await.map_err(|e| {
             Error::Internal(format!(
                 "Failed to stat {}: {}",
                 canonical_file.display(),
                 e
             ))
         })?;
+        if !metadata.is_file()
+            || !Self::path_still_leads_to(file_path, &canonical_root, &rel_path, &metadata).await
+        {
+            warn!(file = %rel_path, "File changed while being opened, not indexing it this pass");
+            return Ok(false);
+        }
+
+        // Check the size before reading. Reading first and checking
+        // afterwards pulls the whole file into memory, so a single
+        // oversized artifact (a log dump, a bundled asset) can OOM-kill the
+        // container before the limit is ever applied.
         let file_size = metadata.len();
         let mtime_secs = file_mtime_secs(&metadata);
-        let rel_path = Self::relative_path(&canonical_root, &canonical_file);
 
         // Over the cap: record it as skipped rather than walking away in a
         // debug line. See mark_file_too_large — an unrecorded skip is why a
@@ -1512,13 +1619,23 @@ impl IndexerService {
             return Ok(false);
         }
 
-        let raw = fs::read(&canonical_file).await.map_err(|e| {
+        // Read from the checked handle, never the path again, and at most
+        // one byte past the cap so a file growing under the reader cannot
+        // pull more than that into memory.
+        let mut raw = Vec::with_capacity(file_size as usize);
+        tokio::io::AsyncReadExt::read_to_end(
+            &mut tokio::io::AsyncReadExt::take(&mut handle, max_file_bytes + 1),
+            &mut raw,
+        )
+        .await
+        .map_err(|e| {
             Error::Internal(format!(
                 "Failed to read {}: {}",
                 canonical_file.display(),
                 e
             ))
         })?;
+        drop(handle);
 
         // Re-check after reading in case the file grew between stat and read
         if raw.len() as u64 > max_file_bytes {
@@ -1835,6 +1952,71 @@ impl IndexerService {
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/")
+    }
+
+    /// True when `file_path` still resolves, through no symlink, to
+    /// `rel_path` under `canonical_root`, and (on Unix) to the very file
+    /// `opened` describes, the metadata of the handle the indexer holds.
+    ///
+    /// Run after the open, this closes the gap between checking a path and
+    /// opening it: if the path was swapped for a link in between, either it
+    /// no longer resolves to itself or the file it names is not the one
+    /// that was opened. Without device and inode numbers (not Unix) only
+    /// the path is re-checked.
+    async fn path_still_leads_to(
+        file_path: &Path,
+        canonical_root: &Path,
+        rel_path: &str,
+        opened: &std::fs::Metadata,
+    ) -> bool {
+        let Ok(resolved) = fs::canonicalize(file_path).await else {
+            return false;
+        };
+        if !resolved.starts_with(canonical_root)
+            || Self::relative_path(canonical_root, &resolved) != rel_path
+        {
+            return false;
+        }
+        #[cfg(unix)]
+        let same_file = {
+            use std::os::unix::fs::MetadataExt;
+            match fs::metadata(&resolved).await {
+                Ok(on_disk) => on_disk.dev() == opened.dev() && on_disk.ino() == opened.ino(),
+                Err(_) => false,
+            }
+        };
+        #[cfg(not(unix))]
+        let same_file = {
+            let _ = opened;
+            true
+        };
+        same_file
+    }
+
+    /// Drop what the index holds for a path that now resolves through a
+    /// symlink, and say so in the log. Its rows describe a regular file
+    /// that is no longer there; the next full pass would prune them as
+    /// orphans, and this does it at once for watcher and webhook passes.
+    /// The cached hash goes too, so the path is indexed afresh if it
+    /// becomes a regular file again.
+    async fn forget_unindexable_path(&self, project: &Project, rel_path: &str) {
+        debug!(file = %rel_path, "Path resolves through a symlink, not indexing it");
+        if let Some(hashes) = self.file_hashes.write().await.get_mut(&project.slug) {
+            hashes.remove(rel_path);
+        }
+        match self
+            .memory_service
+            .delete_by_file_path(&project.id, &project.slug, rel_path)
+            .await
+        {
+            Ok(0) => {}
+            Ok(deleted) => {
+                info!(file = %rel_path, deleted, "Removed memories for a path that is now a symlink")
+            }
+            Err(e) => {
+                warn!(file = %rel_path, error = %e, "Failed to remove memories for a path that is now a symlink")
+            }
+        }
     }
 
     /// Record a file the indexer refused to read because it is over the

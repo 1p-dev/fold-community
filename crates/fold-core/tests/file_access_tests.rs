@@ -3,7 +3,9 @@
 //! Tests the file_read REST endpoint, the MCP tool and the memory source
 //! download, including line slicing and binary detection, and the rule all
 //! three enforce: a file is served only if the project's index holds it.
-//! Every refusal must look exactly like a missing file.
+//! Every refusal must look exactly like a missing file. The last section
+//! runs the indexer itself over trees holding symlinks: it never follows
+//! one, so a link cannot carry `.env` into the index under its own name.
 
 mod common;
 
@@ -19,7 +21,7 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 use fold_core::api;
-use fold_core::config::{AuthConfig, EmbeddingConfig, LlmConfig};
+use fold_core::config::{AuthConfig, EmbeddingConfig, EmbeddingProvider, LlmConfig, LlmProvider};
 use fold_core::db::{self, DbPool};
 use fold_core::models::SKIP_MARKER_CONTENT;
 use fold_core::services::{
@@ -1314,4 +1316,364 @@ async fn test_mcp_file_read_numbered() {
         content.contains("\t"),
         "Should contain tab-separated line numbers"
     );
+}
+
+// ============================================================================
+// The indexer never follows a symlink
+// ============================================================================
+
+const LINKED_ID: &str = "linked-project";
+const LINKED: &str = "linked";
+
+/// An indexer on `pool` whose providers are configured but unreachable.
+///
+/// The trees below hold only tiny files, which the indexer records with a
+/// skip marker before any provider is called, so a whole pass runs
+/// offline and everything it writes lands in SQLite where the tests can
+/// see it. Qdrant is a dead endpoint; deleting a vector there is
+/// non-fatal.
+fn offline_indexer(pool: &DbPool) -> IndexerService {
+    let embeddings = Arc::new(
+        EmbeddingService::from_config(&EmbeddingConfig {
+            providers: vec![EmbeddingProvider {
+                name: "openai".to_string(),
+                base_url: "http://127.0.0.1:9".to_string(),
+                model: "text-embedding-3-small".to_string(),
+                api_key: "unused".to_string(),
+                priority: 1,
+                search_priority: None,
+            }],
+            dimension: 768,
+        })
+        .unwrap(),
+    );
+    let llm = Arc::new(LlmService::from_config(&LlmConfig {
+        providers: vec![LlmProvider {
+            name: "test".to_string(),
+            provider_type: Some("openai_compat".to_string()),
+            base_url: "http://127.0.0.1:9".to_string(),
+            model: "test".to_string(),
+            api_key: "unused".to_string(),
+            priority: 1,
+            extra_headers: None,
+        }],
+    }));
+    let qdrant = Arc::new(
+        QdrantService::new_unchecked(&fold_qdrant::QdrantConfig::new(
+            "http://127.0.0.1:1",
+            "links_",
+        ))
+        .unwrap(),
+    );
+    let memory = MemoryService::new(
+        pool.clone(),
+        qdrant,
+        embeddings,
+        llm.clone(),
+        Arc::new(FoldStorageService::new()),
+    );
+    IndexerService::new(memory, llm)
+}
+
+/// The project the indexer is handed, as the job worker builds it.
+fn linked_project(root: &Path) -> fold_core::models::Project {
+    let mut project = fold_core::models::Project::new("Linked".to_string());
+    project.id = LINKED_ID.to_string();
+    project.slug = LINKED.to_string();
+    project.root_path = Some(root.to_str().unwrap().to_string());
+    project
+}
+
+/// A second project, `linked`, whose tree holds two tiny regular files
+/// (`a.txt` and `docs/b.txt`, so a pass has something to walk) and a
+/// `.env` the walker always excludes. Each test adds its links.
+async fn setup_linked() -> (Router, DbPool, String, TempDir) {
+    let (app, pool, token, _fixture) = setup().await;
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+    std::fs::create_dir(dir.path().join("docs")).unwrap();
+    std::fs::write(dir.path().join("docs/b.txt"), "y").unwrap();
+    std::fs::write(dir.path().join(".env"), SECRET).unwrap();
+    create_project_with_root(&pool, LINKED_ID, LINKED, dir.path().to_str().unwrap()).await;
+    (app, pool, token, dir)
+}
+
+/// Run a full index pass over the linked project, as a reindex job does.
+async fn full_pass(pool: &DbPool, root: &Path) -> fold_core::services::IndexResult {
+    offline_indexer(pool)
+        .index_project(
+            &linked_project(root),
+            None,
+            None,
+            None,
+            false,
+            "job-links",
+            None,
+        )
+        .await
+        .expect("an index pass over links and tiny files must complete")
+}
+
+/// Index one path the way watcher, webhook and notify-changes jobs do.
+async fn payload_pass(pool: &DbPool, root: &Path, rel_path: &str) -> fold_core::Result<bool> {
+    offline_indexer(pool)
+        .index_file(
+            &root.join(rel_path),
+            &linked_project(root),
+            root,
+            Some("system"),
+            false,
+            "job-links",
+            None,
+        )
+        .await
+}
+
+/// Every path the linked project's index holds any row for, sorted.
+async fn indexed_paths(pool: &DbPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT file_path FROM memories \
+         WHERE project_id = ? AND file_path IS NOT NULL ORDER BY file_path",
+    )
+    .bind(LINKED_ID)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// The index after a pass holds the two regular files and nothing else:
+/// no row under a link's name, under `.env` or under any link's target.
+async fn assert_only_regular_files_indexed(pool: &DbPool, what: &str) {
+    assert_eq!(
+        indexed_paths(pool).await,
+        vec!["a.txt".to_string(), "docs/b.txt".to_string()],
+        "{what}: indexed paths"
+    );
+    let leaked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memories WHERE project_id = ? \
+         AND (content LIKE '%hunter2%' OR metadata LIKE '%hunter2%')",
+    )
+    .bind(LINKED_ID)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(leaked, 0, "{what}: a row holds the secret");
+}
+
+async fn get_linked_file(app: &Router, token: &str, path: &str) -> Response {
+    get(
+        app,
+        &format!("/projects/{}/files/{}", LINKED, encode_path(path)),
+        token,
+    )
+    .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn indexer_never_follows_a_link_to_env() {
+    let (app, pool, token, dir) = setup_linked().await;
+    std::os::unix::fs::symlink(".env", dir.path().join("config.txt")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join(".env"), dir.path().join("env.txt")).unwrap();
+
+    let result = full_pass(&pool, dir.path()).await;
+    assert_eq!(result.total_files, 2, "the walk yields no link");
+    assert_eq!(result.errors, 0);
+    assert_only_regular_files_indexed(&pool, "full pass").await;
+
+    for link in ["config.txt", "env.txt"] {
+        assert!(
+            !payload_pass(&pool, dir.path(), link).await.unwrap(),
+            "{link}"
+        );
+    }
+    assert_only_regular_files_indexed(&pool, "payload pass").await;
+
+    for path in ["config.txt", "env.txt", ".env"] {
+        assert_refused(get_linked_file(&app, &token, path).await, path).await;
+        assert_mcp_refused(&app, &token, LINKED, path, path).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn indexer_never_follows_a_link_outside_the_root() {
+    let (app, pool, token, dir) = setup_linked().await;
+    let outside = TempDir::new().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), SECRET).unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.txt"),
+        dir.path().join("escape.txt"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("outdir")).unwrap();
+
+    let result = full_pass(&pool, dir.path()).await;
+    assert_eq!(result.total_files, 2, "the walk yields no link");
+    assert_eq!(result.errors, 0, "links are skipped, not failed");
+    assert_only_regular_files_indexed(&pool, "full pass").await;
+
+    for link in ["escape.txt", "outdir/secret.txt"] {
+        assert!(
+            !payload_pass(&pool, dir.path(), link).await.unwrap(),
+            "{link}"
+        );
+    }
+    // A payload path that is not a plain path under the root can only be
+    // forged, and stays a loud error.
+    let forged = format!(
+        "../{}/secret.txt",
+        outside.path().file_name().unwrap().to_str().unwrap()
+    );
+    assert!(payload_pass(&pool, dir.path(), &forged).await.is_err());
+    assert_only_regular_files_indexed(&pool, "payload pass").await;
+
+    for path in ["escape.txt", "outdir/secret.txt"] {
+        assert_refused(get_linked_file(&app, &token, path).await, path).await;
+        assert_mcp_refused(&app, &token, LINKED, path, path).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn indexer_never_descends_a_link_to_a_directory_holding_env() {
+    let (app, pool, token, dir) = setup_linked().await;
+    // A dot directory, which the safety patterns exclude, holding a .env
+    // and an ordinary-looking file. Walked through the link, both would
+    // pass the patterns under the link's name.
+    let hidden = dir.path().join(".config");
+    std::fs::create_dir(&hidden).unwrap();
+    std::fs::write(hidden.join(".env"), SECRET).unwrap();
+    std::fs::write(hidden.join("settings.txt"), SECRET).unwrap();
+    std::os::unix::fs::symlink(".config", dir.path().join("conf")).unwrap();
+    // And a link to the root itself, which would walk the tree again.
+    std::os::unix::fs::symlink(".", dir.path().join("again")).unwrap();
+
+    let result = full_pass(&pool, dir.path()).await;
+    assert_eq!(result.total_files, 2, "no linked directory is walked");
+    assert_eq!(result.errors, 0);
+    assert_only_regular_files_indexed(&pool, "full pass").await;
+
+    for path in [
+        "conf/settings.txt",
+        "conf/.env",
+        "again/a.txt",
+        "again/.env",
+    ] {
+        assert!(
+            !payload_pass(&pool, dir.path(), path).await.unwrap(),
+            "{path}"
+        );
+    }
+    assert_only_regular_files_indexed(&pool, "payload pass").await;
+
+    for path in [
+        "conf/settings.txt",
+        "conf/.env",
+        ".config/settings.txt",
+        ".config/.env",
+        "again/a.txt",
+    ] {
+        assert_refused(get_linked_file(&app, &token, path).await, path).await;
+        assert_mcp_refused(&app, &token, LINKED, path, path).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn indexer_never_follows_a_chain_of_links() {
+    let (app, pool, token, dir) = setup_linked().await;
+    std::os::unix::fs::symlink("hop2.txt", dir.path().join("hop1.txt")).unwrap();
+    std::os::unix::fs::symlink("hop3.txt", dir.path().join("hop2.txt")).unwrap();
+    std::os::unix::fs::symlink(".env", dir.path().join("hop3.txt")).unwrap();
+    // A chain through directories: docs/up -> .. -> the root's .env.
+    std::os::unix::fs::symlink("..", dir.path().join("docs/up")).unwrap();
+
+    let result = full_pass(&pool, dir.path()).await;
+    assert_eq!(result.total_files, 2);
+    assert_eq!(result.errors, 0);
+    assert_only_regular_files_indexed(&pool, "full pass").await;
+
+    for path in [
+        "hop1.txt",
+        "hop2.txt",
+        "hop3.txt",
+        "docs/up/.env",
+        "docs/up/a.txt",
+    ] {
+        assert!(
+            !payload_pass(&pool, dir.path(), path).await.unwrap(),
+            "{path}"
+        );
+    }
+    assert_only_regular_files_indexed(&pool, "payload pass").await;
+
+    for path in ["hop1.txt", "hop2.txt", "hop3.txt", "docs/up/.env"] {
+        assert_refused(get_linked_file(&app, &token, path).await, path).await;
+        assert_mcp_refused(&app, &token, LINKED, path, path).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn indexer_drops_a_file_swapped_for_a_link_after_it_was_indexed() {
+    let (app, pool, token, dir) = setup_linked().await;
+    let notes = dir.path().join("notes.md");
+    std::fs::write(&notes, "Release notes for the linked project.\n").unwrap();
+
+    // An earlier pass indexed notes.md as a regular file.
+    index_file(&pool, LINKED_ID, LINKED, dir.path(), "notes.md").await;
+    assert_eq!(
+        mcp_served(&app, &token, LINKED, "notes.md").await,
+        "Release notes for the linked project."
+    );
+
+    // Then the file is swapped for a link to .env.
+    std::fs::remove_file(&notes).unwrap();
+    std::os::unix::fs::symlink(".env", &notes).unwrap();
+
+    // A watcher or webhook pass for the changed path drops its rows and
+    // indexes nothing in their place.
+    assert!(!payload_pass(&pool, dir.path(), "notes.md").await.unwrap());
+    assert!(!indexed_paths(&pool).await.contains(&"notes.md".to_string()));
+    assert!(!indexed_paths(&pool).await.contains(&".env".to_string()));
+    assert_refused(get_linked_file(&app, &token, "notes.md").await, "swapped").await;
+    assert_mcp_refused(&app, &token, LINKED, "notes.md", "MCP swapped").await;
+
+    // A full pass prunes the stale rows too: the link is not walked, so
+    // the old path is an orphan.
+    index_file(&pool, LINKED_ID, LINKED, dir.path(), "notes.md").await;
+    let result = full_pass(&pool, dir.path()).await;
+    assert_eq!(result.total_files, 2);
+    assert!(
+        result.orphans_removed >= 1,
+        "the stale notes.md rows are pruned"
+    );
+    assert_only_regular_files_indexed(&pool, "full pass after swap").await;
+    assert_refused(
+        get_linked_file(&app, &token, "notes.md").await,
+        "after full pass",
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn config_txt_linked_to_env_is_neither_indexed_nor_served() {
+    let (app, pool, token, dir) = setup_linked().await;
+    std::os::unix::fs::symlink(".env", dir.path().join("config.txt")).unwrap();
+
+    // Indexed by neither a full pass nor a single-file pass.
+    full_pass(&pool, dir.path()).await;
+    assert!(!payload_pass(&pool, dir.path(), "config.txt").await.unwrap());
+    let paths = indexed_paths(&pool).await;
+    assert!(!paths.contains(&"config.txt".to_string()), "{paths:?}");
+    assert!(!paths.contains(&".env".to_string()), "{paths:?}");
+    assert_only_regular_files_indexed(&pool, "config.txt").await;
+
+    // Served by none of the read paths, under either name.
+    for path in ["config.txt", ".env"] {
+        assert_refused(get_linked_file(&app, &token, path).await, path).await;
+        assert_mcp_refused(&app, &token, LINKED, path, path).await;
+    }
 }
