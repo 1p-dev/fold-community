@@ -95,6 +95,8 @@ Search returns summaries. To get the actual content, use `file_read` (MCP) or re
 
 Modes: `offset+limit`, `head: N`, `tail: N`. Max 5000 lines. Max 10 MB.
 
+Only indexed files are served. A file the index skipped (such as `.env`), one it does not know, or one changed on disk since it was last indexed reads as not found until the next index pass.
+
 This is the right pattern: **search for relevant files, then read them**. Don't try to extract the answer from summaries alone.
 
 ## memory_content (full original content)
