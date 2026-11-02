@@ -193,8 +193,103 @@ fn default_ignore_patterns() -> Vec<String> {
     vec![]
 }
 
+/// Built-in patterns for secrets and key material: certificates, private
+/// keys, credential stores and environment files.
+///
+/// They are part of the safety ignores, so no project setting can admit
+/// them, and unlike every other pattern they match regardless of case
+/// (`server.PEM`, `ID_RSA`, `.ENV`): the matcher in fold-core checks
+/// [`is_secret_pattern`]. They name files narrowly, by extension or exact
+/// name, rather than by words such as "secret" that ordinary source files
+/// also contain.
+pub const SECRET_IGNORE_PATTERNS: &[&str] = &[
+    // Certificates, private keys, and credential stores
+    "**/*.key",
+    "**/*.pem",
+    "**/*.crt",
+    "**/*.cer",
+    "**/*.der",
+    "**/*.csr",
+    "**/*.p7b",
+    "**/*.p7c",
+    "**/*.p8",
+    "**/*.p12",
+    "**/*.pfx",
+    "**/*.ppk",
+    "**/*.pvk",
+    "**/*.snk",
+    "**/*.jks",
+    "**/*.keystore",
+    "**/*.kdb",
+    "**/*.kdbx",
+    "**/*.gpg",
+    "**/*.pgp",
+    "**/*.asc",
+    // SSH private keys under their default and common custom names
+    "**/id_rsa",
+    "**/id_dsa",
+    "**/id_ecdsa",
+    "**/id_ed25519",
+    "**/id_ecdsa_sk",
+    "**/id_ed25519_sk",
+    "**/id_xmss",
+    "**/*_rsa",
+    "**/*_dsa",
+    "**/*_ecdsa",
+    "**/*_ed25519",
+    // Environment files: `.env` and every `.env.*` or `.envrc` variant,
+    // and `name.env`. The templates in ENV_TEMPLATE_NAMES are excepted.
+    "**/.env",
+    "**/.env*",
+    "**/*.env",
+    // Cloud and infrastructure credentials
+    "**/credentials.json",
+    "**/*service-account*.json",
+    "**/*service_account*.json",
+    "**/aws/credentials",
+    "**/*.tfstate",
+    "**/*.tfstate.*",
+    "**/*.tfvars",
+    "**/*.tfvars.json",
+    "**/secrets.yaml",
+    "**/secrets.yml",
+    // Credential dotfiles (#52). Listed explicitly even though the
+    // default dotfile exclude layer would normally catch them: safety
+    // ignores cannot be overridden, while the dotfile layer can be.
+    "**/.npmrc",
+    "**/.netrc",
+    "**/.pgpass",
+    "**/.git-credentials",
+    "**/.pypirc",
+    "**/.dockercfg",
+    "**/.htpasswd",
+];
+
+/// Environment-file templates that no secret pattern matches: they list
+/// variable names for a developer to fill in, not values, so a project
+/// that includes them explicitly keeps them (the default dotfile layer
+/// still leaves them out otherwise). Compared without regard to case.
+pub const ENV_TEMPLATE_NAMES: &[&str] =
+    &[".env.example", ".env.sample", ".env.template", ".env.dist"];
+
+/// True for a pattern from [`SECRET_IGNORE_PATTERNS`], which matches
+/// regardless of case.
+pub fn is_secret_pattern(pattern: &str) -> bool {
+    SECRET_IGNORE_PATTERNS.contains(&pattern)
+}
+
+/// True when `rel_path` names an environment-file template (see
+/// [`ENV_TEMPLATE_NAMES`]).
+pub fn is_env_template(rel_path: &str) -> bool {
+    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    ENV_TEMPLATE_NAMES
+        .iter()
+        .any(|template| template.eq_ignore_ascii_case(name))
+}
+
 /// Safety ignore patterns that ALWAYS apply, even when the user provides custom excludes.
-/// These prevent indexing of generated content, dependencies, and sensitive key material.
+/// These prevent indexing of generated content, dependencies, and sensitive key material
+/// (the last in [`SECRET_IGNORE_PATTERNS`]).
 pub fn safety_ignore_patterns() -> Vec<String> {
     vec![
         // Hidden directories (dot-prefixed)
@@ -300,51 +395,6 @@ pub fn safety_ignore_patterns() -> Vec<String> {
         "**/*.pyc",
         "**/*.pyo",
         "**/*.pdb",
-        // Certificates, private keys, and credential stores
-        "**/*.key",
-        "**/*.pem",
-        "**/*.crt",
-        "**/*.cer",
-        "**/*.der",
-        "**/*.csr",
-        "**/*.p7b",
-        "**/*.p7c",
-        "**/*.p8",
-        "**/*.p12",
-        "**/*.pfx",
-        "**/*.ppk",
-        "**/*.pvk",
-        "**/*.snk",
-        "**/*.jks",
-        "**/*.keystore",
-        "**/*.kdb",
-        "**/*.kdbx",
-        "**/*.gpg",
-        "**/*.pgp",
-        "**/*.asc",
-        "**/id_rsa",
-        "**/id_dsa",
-        "**/id_ecdsa",
-        "**/id_ed25519",
-        // Credential dotfiles (#52). Listed explicitly even though the
-        // default dotfile exclude layer would normally catch them: safety
-        // ignores cannot be overridden, while the dotfile layer can be.
-        // Deliberately absent: .env.example and .env.sample, which are safe
-        // templates (a literal "**/.env" component only matches the exact
-        // name ".env", never ".env.example").
-        "**/.env",
-        "**/.env.local",
-        "**/.env.*.local",
-        "**/.env.development",
-        "**/.env.production",
-        "**/.env.test",
-        "**/.npmrc",
-        "**/.netrc",
-        "**/.pgpass",
-        "**/.git-credentials",
-        "**/.pypirc",
-        "**/.dockercfg",
-        "**/.htpasswd",
         // Archives and packages
         "**/*.zip",
         "**/*.tar",
@@ -431,6 +481,7 @@ pub fn safety_ignore_patterns() -> Vec<String> {
         "**/poetry.lock",
     ]
     .into_iter()
+    .chain(SECRET_IGNORE_PATTERNS.iter().copied())
     .map(String::from)
     .collect()
 }
@@ -844,13 +895,13 @@ mod tests {
         let project = Project::new("Test Project".to_string());
         let patterns = project.effective_ignore_patterns();
 
+        // `**/.env*` covers every `.env.<name>` variant (.env.local,
+        // .env.production, .env.staging.local, .envrc); the matcher in
+        // fold-core excepts the templates in ENV_TEMPLATE_NAMES.
         for expected in [
             "**/.env",
-            "**/.env.local",
-            "**/.env.*.local",
-            "**/.env.development",
-            "**/.env.production",
-            "**/.env.test",
+            "**/.env*",
+            "**/*.env",
             "**/.npmrc",
             "**/.netrc",
             "**/.pgpass",

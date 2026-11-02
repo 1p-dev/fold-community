@@ -494,6 +494,13 @@ async fn list_memories(
     // Fetch memories
     let mut memories = db::list_memories(&state.db, filter).await?;
 
+    // File rows the current indexing rules refuse are not returned.
+    crate::services::StoredFileRules::for_project(&project)
+        .retain(&mut memories, |m| {
+            (m.source.as_deref(), m.file_path.as_deref())
+        })
+        .await;
+
     // Resolve content from external storage (fold/)
     let project_root = std::path::PathBuf::from(&project.root_path);
 
@@ -1069,7 +1076,7 @@ async fn list_all_memories(
     };
 
     // Fetch memories
-    let memories = db::list_memories(&state.db, filter).await?;
+    let mut memories = db::list_memories(&state.db, filter).await?;
 
     // Count total across all accessible projects
     let mut total = 0u32;
@@ -1082,6 +1089,27 @@ async fn list_all_memories(
         .into_iter()
         .map(|p| (p.id.clone(), p))
         .collect();
+
+    // File rows the current indexing rules of their project refuse are
+    // not returned.
+    let mut rules_by_project: std::collections::HashMap<String, crate::services::StoredFileRules> =
+        std::collections::HashMap::new();
+    let mut keep = Vec::with_capacity(memories.len());
+    for memory in &memories {
+        let admitted = match project_map.get(&memory.project_id) {
+            Some(project) if memory.source.as_deref() == Some("file") => {
+                rules_by_project
+                    .entry(project.id.clone())
+                    .or_insert_with(|| crate::services::StoredFileRules::for_project(project))
+                    .admits_row(memory.source.as_deref(), memory.file_path.as_deref())
+                    .await
+            }
+            _ => true,
+        };
+        keep.push(admitted);
+    }
+    let mut keep = keep.into_iter();
+    memories.retain(|_| keep.next().unwrap_or(false));
 
     // Convert to response with project info
     let memory_responses: Vec<MemoryWithProject> = memories

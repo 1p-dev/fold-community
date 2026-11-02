@@ -1480,16 +1480,28 @@ async fn execute_github_project_create(
     // For GitHub projects, we need a local path where the repo will be cloned.
     // Always resolve to an absolute path so it doesn't break when the server's
     // working directory changes (see #12).
-    let root_path = params.local_path.unwrap_or_else(|| {
-        let config = crate::config();
-        let base = std::path::Path::new(&config.storage.repos_path);
-        let abs_base = if base.is_absolute() {
-            super::normalize_path(base.to_path_buf())
-        } else {
-            super::normalize_path(std::env::current_dir().unwrap_or_default().join(base))
-        };
-        format!("{}/{}/{}-{}", abs_base.display(), slug, owner, repo_name)
-    });
+    // A caller-chosen local_path passes the same root check as REST
+    // creation and relocation; the generated clone path is left as the
+    // server chooses it, as before.
+    let root_path = match params.local_path {
+        Some(local_path) => {
+            let root = super::projects::resolve_absolute_root_path(&local_path)
+                .to_string_lossy()
+                .to_string();
+            super::projects::validate_project_root(&state.db, auth.is_admin, &root, None).await?;
+            root
+        }
+        None => {
+            let config = crate::config();
+            let base = std::path::Path::new(&config.storage.repos_path);
+            let abs_base = if base.is_absolute() {
+                super::normalize_path(base.to_path_buf())
+            } else {
+                super::normalize_path(std::env::current_dir().unwrap_or_default().join(base))
+            };
+            format!("{}/{}/{}-{}", abs_base.display(), slug, owner, repo_name)
+        }
+    };
 
     // Serialise include/exclude patterns to JSON for storage
     let index_patterns = params
@@ -1835,6 +1847,13 @@ async fn execute_memory_list(state: &AppState, args: Value) -> Result<String> {
 
     // List memories via db
     let mut memories = db::list_memories(&state.db, filter).await?;
+
+    // File rows the current indexing rules refuse are not returned.
+    crate::services::StoredFileRules::for_project(&project)
+        .retain(&mut memories, |m| {
+            (m.source.as_deref(), m.file_path.as_deref())
+        })
+        .await;
 
     // Resolve content from fold/ storage
     let project_root = std::path::PathBuf::from(&project.root_path);

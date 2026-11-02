@@ -14,7 +14,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use glob::Pattern;
 use notify::{
     event::{ModifyKind, RenameMode},
     Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
@@ -234,21 +233,12 @@ impl FileWatcher {
             return;
         }
 
-        // Compile ignore patterns for filtering. Uses the effective set
-        // (safety ignores + user excludes) so watcher events match what the
-        // indexer would accept (#52).
-        let ignore_patterns: Vec<Pattern> = project
-            .effective_ignore_patterns()
-            .iter()
-            .filter_map(|p| Pattern::new(p).ok())
-            .collect();
-
-        // Compile index patterns for filtering (only watch files we'd actually index)
+        // The effective patterns (safety ignores + user excludes, and the
+        // includes), applied with the indexer's own test so watcher events
+        // match what the indexer would accept (#52), built-in secret
+        // patterns matching regardless of case included.
+        let ignore_pattern_strings = project.effective_ignore_patterns();
         let index_pattern_strings = project.index_patterns_vec();
-        let index_patterns: Vec<Pattern> = index_pattern_strings
-            .iter()
-            .filter_map(|p| Pattern::new(p).ok())
-            .collect();
 
         let project_id = project.id.clone();
         let root_for_callback = root.clone();
@@ -272,19 +262,14 @@ impl FileWatcher {
                             if Self::has_foldignore_ancestor(path, &root_for_callback) {
                                 return;
                             }
-                            if ignore_patterns.iter().any(|p| p.matches(&rel_str)) {
-                                return;
-                            }
-                            if !index_patterns.is_empty()
-                                && !index_patterns.iter().any(|p| p.matches(&rel_str))
-                            {
-                                return;
-                            }
-                            // Default dotfile layer (#52): same read-time
-                            // filter as the walker and job worker.
-                            if crate::services::IndexerService::is_default_dotfile_excluded(
+                            // Excludes (with every directory on the way),
+                            // includes and the default dotfile layer (#52):
+                            // the same test the walker and the indexer's
+                            // gate apply.
+                            if crate::services::IndexerService::is_path_excluded(
                                 &rel_str,
                                 &index_pattern_strings,
+                                &ignore_pattern_strings,
                             ) {
                                 return;
                             }

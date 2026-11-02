@@ -1677,3 +1677,361 @@ async fn config_txt_linked_to_env_is_neither_indexed_nor_served() {
         assert_mcp_refused(&app, &token, LINKED, path, path).await;
     }
 }
+
+// ============================================================================
+// Adversarial review: .foldignore, stale rows, secret names, project roots
+// ============================================================================
+
+/// Call an MCP tool and return the whole response body.
+async fn mcp_text(app: &Router, token: &str, tool: &str, arguments: Value) -> String {
+    let resp = app
+        .clone()
+        .oneshot(mcp_request(token, build_tools_call(tool, arguments)))
+        .await
+        .unwrap();
+    body_string(resp).await
+}
+
+#[tokio::test]
+async fn foldignore_directories_are_neither_indexed_nor_served() {
+    let (app, pool, token, dir) = setup_linked().await;
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("private/deeper")).unwrap();
+    std::fs::write(root.join("private/.foldignore"), "").unwrap();
+    std::fs::write(root.join("private/token.txt"), "tok=hunter2").unwrap();
+    std::fs::write(root.join("private/deeper/key.txt"), "k=hunter2").unwrap();
+
+    full_pass(&pool, root).await;
+    assert_only_regular_files_indexed(&pool, "full pass").await;
+
+    // A notify-changes or webhook job names the files directly; the gate
+    // honours the marker as the walker and the watcher do.
+    for path in ["private/token.txt", "private/deeper/key.txt"] {
+        assert!(!payload_pass(&pool, root, path).await.unwrap(), "{path}");
+    }
+    assert_only_regular_files_indexed(&pool, "payload pass").await;
+
+    // A row that got in anyway is not served.
+    for path in ["private/token.txt", "private/deeper/key.txt"] {
+        index_file(&pool, LINKED_ID, LINKED, root, path).await;
+        assert_refused(get_linked_file(&app, &token, path).await, path).await;
+        assert_mcp_refused(&app, &token, LINKED, path, path).await;
+    }
+}
+
+/// Rows the current rules refuse: a `.env` stored through a link before
+/// the gate existed, and a file under a `.foldignore`.
+async fn insert_refused_rows(pool: &DbPool, root: &Path) -> Vec<String> {
+    std::fs::create_dir(root.join("private")).unwrap();
+    std::fs::write(root.join("private/.foldignore"), "").unwrap();
+    std::fs::write(root.join("private/notes.txt"), SECRET).unwrap();
+    let mut ids = Vec::new();
+    for path in [".env", "private/notes.txt"] {
+        let id = IndexerService::path_hash(SLUG, path);
+        insert_row(
+            pool,
+            &id,
+            PROJECT_ID,
+            "file",
+            SECRET,
+            path,
+            json!({
+                "content_hash": sha256_hex(SECRET.as_bytes()),
+                "raw_content": true,
+                "index_version": 1
+            }),
+        )
+        .await;
+        ids.push(id);
+    }
+    ids
+}
+
+#[tokio::test]
+async fn rows_the_rules_refuse_are_not_returned_by_memory_routes() {
+    let (app, pool, token, dir) = setup().await;
+    let refused = insert_refused_rows(&pool, dir.path()).await;
+    let indexed = IndexerService::path_hash(SLUG, "main.rs");
+
+    // Lists leave them out, and still list what the index holds.
+    for (what, body) in [
+        (
+            "MCP memory_list",
+            mcp_text(&app, &token, "memory_list", json!({ "project": SLUG })).await,
+        ),
+        (
+            "GET project memories",
+            body_string(get(&app, &format!("/projects/{SLUG}/memories"), &token).await).await,
+        ),
+        (
+            "GET all memories",
+            body_string(get(&app, "/memories", &token).await).await,
+        ),
+    ] {
+        assert!(!body.contains("hunter2"), "{what} returned a refused row");
+        assert!(
+            body.contains("Summary of main.rs"),
+            "{what} lost an indexed row"
+        );
+    }
+
+    // One by id, or as the centre of a context, they read as missing.
+    for id in &refused {
+        let resp = get(&app, &format!("/projects/{SLUG}/memories/{id}"), &token).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "GET memory {id}");
+        assert!(!body_string(resp).await.contains("hunter2"));
+
+        let resp = get(
+            &app,
+            &format!("/projects/{SLUG}/memories/context/{id}"),
+            &token,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "GET context {id}");
+        assert!(!body_string(resp).await.contains("hunter2"));
+
+        let ctx = mcp_text(
+            &app,
+            &token,
+            "memory_context",
+            json!({ "project": SLUG, "memory_id": id }),
+        )
+        .await;
+        assert!(!ctx.contains("hunter2"), "MCP memory_context {id}");
+    }
+
+    // An indexed row is still returned by id.
+    let resp = get(
+        &app,
+        &format!("/projects/{SLUG}/memories/{indexed}"),
+        &token,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn rows_the_rules_refuse_are_pruned_once() {
+    let (_app, pool, _token, dir) = setup().await;
+    insert_refused_rows(&pool, dir.path()).await;
+
+    let state = build_test_state(pool.clone()).await;
+    let pruned = state.memory.prune_refused_file_rows().await.unwrap();
+    // .env, private/notes.txt, and the binary marker for image.png, which
+    // the safety patterns exclude and no walk would visit again.
+    assert_eq!(pruned, 3);
+
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT file_path FROM memories WHERE project_id = ? ORDER BY file_path",
+    )
+    .bind(PROJECT_ID)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, vec!["main.rs", "src/lib.rs", "test.txt", "tiny.txt"]);
+    assert_eq!(state.memory.prune_refused_file_rows().await.unwrap(), 0);
+}
+
+#[test]
+fn default_patterns_refuse_secret_names_in_any_case() {
+    let project = linked_project(Path::new("/nonexistent"));
+    let include = project.index_patterns_vec();
+    let exclude = project.effective_ignore_patterns();
+    let admitted: Vec<&str> = [
+        ".env",
+        ".ENV",
+        ".envrc",
+        "deploy/.env.staging",
+        "deploy/.ENV.Production",
+        "config/app.env",
+        "prod.env",
+        "PROD.ENV",
+        "server.pem",
+        "server.PEM",
+        "certs/Prod.KEY",
+        "ID_RSA",
+        "home/.ssh/id_ed25519",
+        "keys/deploy_rsa",
+        "keys/id_ecdsa_sk",
+        "credentials.json",
+        "gcp/Credentials.JSON",
+        "service-account.json",
+        "my-service-account-key.json",
+        "terraform.tfstate",
+        "terraform.tfstate.backup",
+        "prod.tfvars",
+        "prod.tfvars.json",
+        "k8s/secrets.yaml",
+        "k8s/Secrets.yml",
+        "aws/credentials",
+        "keystore.JKS",
+    ]
+    .into_iter()
+    .filter(|path| !IndexerService::is_path_excluded(path, &include, &exclude))
+    .collect();
+    assert!(admitted.is_empty(), "secret names admitted: {admitted:?}");
+
+    // Ordinary files that only resemble those names stay indexable.
+    let refused: Vec<&str> = [
+        "README.md",
+        "src/identity.rs",
+        "src/id_mapping.rs",
+        "docs/environment.md",
+        "src/env.rs",
+        "config/settings.json",
+        "src/credentials_form.tsx",
+        "k8s/deployment.yaml",
+    ]
+    .into_iter()
+    .filter(|path| IndexerService::is_path_excluded(path, &include, &exclude))
+    .collect();
+    assert!(refused.is_empty(), "ordinary files refused: {refused:?}");
+
+    // Environment templates stay admissible when a project includes them.
+    let with_templates = vec!["**/*".to_string(), "**/.env.example".to_string()];
+    assert!(!IndexerService::is_path_excluded(
+        ".env.example",
+        &with_templates,
+        &exclude
+    ));
+}
+
+/// A user with the member role and a token of their own.
+async fn member_token(pool: &DbPool) -> String {
+    sqlx::query(
+        "INSERT INTO users (id, provider, subject, email, display_name, role, created_at) \
+         VALUES ('member-user', 'test', 'member-subject', 'm@test.com', 'M', 'member', datetime('now'))",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let raw = "fold_membrpfx_secretpart654321".to_string();
+    sqlx::query(
+        "INSERT INTO api_tokens (id, user_id, name, token_prefix, token_hash, project_ids, created_at) \
+         VALUES ('member-token', 'member-user', 'M', 'membrpfx', ?, '[]', datetime('now'))",
+    )
+    .bind(sha256_hex(raw.as_bytes()))
+    .execute(pool)
+    .await
+    .unwrap();
+    raw
+}
+
+async fn post_json(app: &Router, token: &str, uri: &str, body: Value) -> StatusCode {
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {}", token))
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    app.clone().oneshot(req).await.unwrap().status()
+}
+
+async fn create_local(app: &Router, token: &str, slug: &str, root: &str) -> StatusCode {
+    post_json(
+        app,
+        token,
+        "/projects",
+        json!({ "slug": slug, "name": slug, "provider": "local", "root_path": root }),
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn project_roots_cannot_reach_system_dirs_server_state_or_other_projects() {
+    let (app, pool, admin, fixture) = setup().await;
+    let member = member_token(&pool).await;
+    let repos = std::env::current_dir()
+        .unwrap()
+        .join(&fold_core::config().storage.repos_path);
+    let repos = repos.to_str().unwrap().to_string();
+    let fixture_root = fixture.path().to_str().unwrap().to_string();
+
+    // A link to the server's repos directory, which need not exist yet.
+    let links = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(&repos, links.path().join("to-repos")).unwrap();
+    std::os::unix::fs::symlink(fixture.path(), links.path().join("to-fixture")).unwrap();
+
+    for (slug, root) in [
+        ("r-repos", format!("{repos}/x")),
+        ("r-repos-via-proc", format!("/proc/self/root{repos}/x")),
+        (
+            "r-repos-via-link",
+            format!("{}/to-repos/x", links.path().display()),
+        ),
+        ("r-other", fixture_root.clone()),
+        ("r-inside-other", format!("{fixture_root}/src")),
+        (
+            "r-containing-other",
+            fixture.path().parent().unwrap().display().to_string(),
+        ),
+        (
+            "r-other-via-link",
+            format!("{}/to-fixture", links.path().display()),
+        ),
+        ("r-proc", "/proc/self".to_string()),
+        ("r-sys", "/sys/kernel".to_string()),
+        ("r-dev", "/dev".to_string()),
+        ("r-slash", "/".to_string()),
+    ] {
+        let status = create_local(&app, &member, slug, &root).await;
+        assert!(
+            status.is_client_error(),
+            "{slug} ({root}) was accepted: {status}"
+        );
+    }
+
+    // A root of the member's own, apart from everything else, is fine.
+    let own = TempDir::new().unwrap();
+    let status = create_local(&app, &member, "r-own", own.path().to_str().unwrap()).await;
+    assert!(status.is_success(), "own root refused: {status}");
+
+    // Relocation goes through the same check.
+    for target in [fixture_root.as_str(), "/proc/self"] {
+        let status = post_json(
+            &app,
+            &member,
+            "/projects/r-own/relocate",
+            json!({ "new_root_path": target }),
+        )
+        .await;
+        assert!(status.is_client_error(), "relocate to {target}: {status}");
+    }
+    let elsewhere = TempDir::new().unwrap();
+    let status = post_json(
+        &app,
+        &member,
+        "/projects/r-own/relocate",
+        json!({ "new_root_path": elsewhere.path().to_str().unwrap() }),
+    )
+    .await;
+    assert!(
+        status.is_success(),
+        "relocate to a fresh directory: {status}"
+    );
+
+    // System directories are refused to admins too.
+    let status = create_local(&app, &admin, "r-admin-proc", "/proc/self").await;
+    assert!(status.is_client_error(), "admin /proc/self: {status}");
+
+    // A project rooted in /proc before this check is neither indexed nor
+    // served: the indexer and the file route refuse the canonical root.
+    create_project_with_root(&pool, LINKED_ID, LINKED, "/proc/self").await;
+    assert!(payload_pass(&pool, Path::new("/proc/self"), "comm")
+        .await
+        .is_err());
+    let comm = std::fs::read("/proc/self/comm").unwrap();
+    insert_row(
+        &pool,
+        &IndexerService::path_hash(LINKED, "comm"),
+        LINKED_ID,
+        "file",
+        "Summary of comm",
+        "comm",
+        json!({ "content_hash": sha256_hex(&comm), "index_version": 1 }),
+    )
+    .await;
+    assert_refused(get_linked_file(&app, &admin, "comm").await, "/proc comm").await;
+}

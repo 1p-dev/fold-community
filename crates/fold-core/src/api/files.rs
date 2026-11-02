@@ -139,12 +139,16 @@ pub(crate) fn not_indexed() -> Error {
 /// 3. The path resolves, through any symlinks, to a regular file inside the
 ///    canonical project root, and its canonical relative path is the
 ///    requested path itself. The indexer stores canonical paths, so an
-///    indexed file passes and a symlink or any other alias fails.
+///    indexed file passes and a symlink or any other alias fails. No
+///    directory from the root down to the file holds a `.foldignore`
+///    marker, the test the walker, the watcher and the indexer's gate make.
 /// 4. The bytes read hash to a content hash the index recorded for this
 ///    path. This is the check that still holds when the ones above are
 ///    fooled: a file replaced, hard-linked or swapped after it was indexed,
 ///    or between the checks above and the read, is refused unless its
-///    bytes are the ones the indexer read.
+///    bytes are the ones the indexer read. It cannot refuse what the
+///    indexer itself read: a hard link that was already in place when the
+///    file was indexed is a regular file to every layer, and is served.
 pub(crate) async fn read_indexed_file(
     db: &db::DbPool,
     project: &db::Project,
@@ -164,11 +168,15 @@ pub(crate) async fn read_indexed_file(
     let canonical_root = tokio::fs::canonicalize(&project_root)
         .await
         .map_err(|e| Error::Internal(format!("Failed to resolve project root: {}", e)))?;
+    if IndexerService::overlaps_system_dir(&canonical_root) {
+        return Err(not_indexed());
+    }
     let canonical_path = tokio::fs::canonicalize(project_root.join(file_path))
         .await
         .map_err(|_| not_indexed())?;
     if !canonical_path.starts_with(&canonical_root)
         || relative_path(&canonical_root, &canonical_path).as_deref() != Some(file_path)
+        || IndexerService::is_under_foldignore(&canonical_root, file_path).await
     {
         return Err(not_indexed());
     }

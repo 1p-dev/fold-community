@@ -468,6 +468,65 @@ pub struct FileIndexError {
     pub error: String,
 }
 
+/// The rules a stored file row must still meet to be returned.
+///
+/// They are the ones the indexer applies before it reads a file: a plain
+/// relative path, the project's include and exclude patterns, and no
+/// `.foldignore` marker on the way. A row they refuse (stored before a
+/// fix, through a link, or before its path was excluded) is filtered out
+/// of every read that returns memory content, and pruned: once at
+/// startup, and by the orphan cleanup of every full pass, which never
+/// walks the path. Only index rows (`source = 'file'`) are judged; agent
+/// and git rows hold no file's content.
+#[derive(Debug, Clone)]
+pub struct StoredFileRules {
+    root: PathBuf,
+    include: Vec<String>,
+    exclude: Vec<String>,
+}
+
+impl StoredFileRules {
+    /// The rules of one project, from its stored settings.
+    pub fn for_project(project: &crate::db::Project) -> Self {
+        Self {
+            root: PathBuf::from(&project.root_path),
+            include: project.index_patterns_vec(),
+            exclude: project.effective_ignore_patterns(),
+        }
+    }
+
+    /// True when the index may hold a file at `file_path`.
+    pub async fn admits_path(&self, file_path: &str) -> bool {
+        IndexerService::is_plain_relative_path(file_path)
+            && !IndexerService::is_path_excluded(file_path, &self.include, &self.exclude)
+            && !IndexerService::is_under_foldignore(&self.root, file_path).await
+    }
+
+    /// True when a row with this source and path may be returned.
+    pub async fn admits_row(&self, source: Option<&str>, file_path: Option<&str>) -> bool {
+        match (source, file_path) {
+            (Some("file"), Some(path)) => self.admits_path(path).await,
+            _ => true,
+        }
+    }
+
+    /// Keep only the items whose row the rules admit; `row` names an
+    /// item's source and file path.
+    pub async fn retain<T>(
+        &self,
+        items: &mut Vec<T>,
+        row: impl Fn(&T) -> (Option<&str>, Option<&str>),
+    ) {
+        let mut keep = Vec::with_capacity(items.len());
+        for item in items.iter() {
+            let (source, file_path) = row(item);
+            keep.push(self.admits_row(source, file_path).await);
+        }
+        let mut keep = keep.into_iter();
+        items.retain(|_| keep.next().unwrap_or(false));
+    }
+}
+
 /// Result of indexing operation
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct IndexResult {
@@ -785,16 +844,27 @@ impl IndexerService {
     }
 
     /// Check if a path matches any of the glob patterns.
+    ///
+    /// The built-in secret patterns (`fold_models::SECRET_IGNORE_PATTERNS`)
+    /// match regardless of case, so `server.PEM` and `ID_RSA` are caught
+    /// like their lower-case forms, and never match an environment-file
+    /// template. Every other pattern, user patterns included, matches as
+    /// written.
     fn matches_patterns(path: &str, patterns: &[String]) -> bool {
-        for pattern in patterns {
-            if glob::Pattern::new(pattern)
-                .map(|p| p.matches(path))
-                .unwrap_or(false)
-            {
-                return true;
+        patterns.iter().any(|pattern| {
+            let Ok(compiled) = glob::Pattern::new(pattern) else {
+                return false;
+            };
+            if fold_models::is_secret_pattern(pattern) {
+                let options = glob::MatchOptions {
+                    case_sensitive: false,
+                    ..glob::MatchOptions::new()
+                };
+                compiled.matches_with(path, options) && !fold_models::is_env_template(path)
+            } else {
+                compiled.matches(path)
             }
-        }
-        false
+        })
     }
 
     /// Public version of matches_patterns for use by other services (e.g. job_worker).
@@ -869,6 +939,49 @@ impl IndexerService {
             || Self::is_default_dotfile_excluded(rel_path, include)
     }
 
+    /// True when `path` is, is inside, or contains one of the kernel's
+    /// views of processes, devices and system state (`/proc`, `/sys`,
+    /// `/dev`). No project may be rooted there: a root of `/proc/self` would
+    /// index and serve the server's own environment. `path` should have its
+    /// symlinks resolved first; project creation and relocation refuse
+    /// such roots, and the indexer and the file routes refuse them again
+    /// on the canonical root, for projects made before that check or whose
+    /// root was swapped for a link since.
+    pub fn overlaps_system_dir(path: &Path) -> bool {
+        ["/proc", "/sys", "/dev"].iter().any(|dir| {
+            let dir = Path::new(dir);
+            path.starts_with(dir) || dir.starts_with(path)
+        })
+    }
+
+    /// True when `root`, or any directory between it and the file at
+    /// `rel_path`, holds a `.foldignore` marker. The walker never enters
+    /// such a directory and the watcher drops changes under one; the gate
+    /// before every read and the file routes ask the same question here.
+    /// A marker counts when it exists, as the walker and watcher test it.
+    /// `rel_path` is a plain relative path under `root`.
+    pub async fn is_under_foldignore(root: &Path, rel_path: &str) -> bool {
+        let mut dir = root.to_path_buf();
+        let mut segments: Vec<&str> = rel_path.split('/').collect();
+        segments.pop(); // the file itself
+        if Self::holds_foldignore(&dir).await {
+            return true;
+        }
+        for segment in segments {
+            dir.push(segment);
+            if Self::holds_foldignore(&dir).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn holds_foldignore(dir: &Path) -> bool {
+        fs::try_exists(dir.join(".foldignore"))
+            .await
+            .unwrap_or(false)
+    }
+
     /// Generate a full SHA256 hash of file content for change detection.
     /// Returns the full 64-char hex hash.
     fn content_hash(content: &str) -> String {
@@ -923,6 +1036,15 @@ impl IndexerService {
         if !root.exists() {
             return Err(Error::NotFound(format!(
                 "Project root path does not exist: {}",
+                root_path
+            )));
+        }
+        if fs::canonicalize(&root)
+            .await
+            .is_ok_and(|canonical| Self::overlaps_system_dir(&canonical))
+        {
+            return Err(Error::Validation(format!(
+                "Project root resolves into a system directory: {}",
                 root_path
             )));
         }
@@ -1544,6 +1666,12 @@ impl IndexerService {
                 e
             ))
         })?;
+        if Self::overlaps_system_dir(&canonical_root) {
+            return Err(Error::Validation(format!(
+                "Project root resolves into a system directory: {}",
+                canonical_root.display()
+            )));
+        }
         let canonical_file = fs::canonicalize(file_path).await.map_err(|e| {
             Error::Internal(format!("Failed to resolve {}: {}", file_path.display(), e))
         })?;
@@ -1567,6 +1695,10 @@ impl IndexerService {
             &project.effective_ignore_patterns(),
         ) {
             debug!(file = %rel_path, "Excluded by the project's patterns, not indexing");
+            return Ok(false);
+        }
+        if Self::is_under_foldignore(&canonical_root, &rel_path).await {
+            debug!(file = %rel_path, "Under a .foldignore marker, not indexing");
             return Ok(false);
         }
 

@@ -1265,6 +1265,18 @@ Return JSON:
             None => return Ok(None),
         };
 
+        // A file row the current rules would refuse to index is not
+        // returned: it reads as missing (see StoredFileRules).
+        if memory.source.as_deref() == Some("file") {
+            let rules = self.stored_file_rules(project_id).await?;
+            if !rules
+                .admits_row(memory.source.as_deref(), memory.file_path.as_deref())
+                .await
+            {
+                return Ok(None);
+            }
+        }
+
         // Update access tracking
         let _ = sqlx::query(
             r#"
@@ -2384,6 +2396,20 @@ Return JSON:
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
+        // Drop file rows the current rules would refuse to index (see
+        // StoredFileRules) before the limit, so they cannot take a slot.
+        if results
+            .iter()
+            .any(|r| r.memory.source.as_deref() == Some("file"))
+        {
+            let rules = self.stored_file_rules(project_id).await?;
+            rules
+                .retain(&mut results, |r| {
+                    (r.memory.source.as_deref(), r.memory.file_path.as_deref())
+                })
+                .await;
+        }
+
         // Truncate to requested limit
         results.truncate(limit);
 
@@ -2391,6 +2417,58 @@ Return JSON:
         self.track_search_access(&results).await;
 
         Ok(results)
+    }
+
+    /// The rules a stored file row of `project_id` must still meet to be
+    /// returned by a read.
+    async fn stored_file_rules(
+        &self,
+        project_id: &str,
+    ) -> Result<crate::services::StoredFileRules> {
+        let project = crate::db::get_project(&self.db, project_id).await?;
+        Ok(crate::services::StoredFileRules::for_project(&project))
+    }
+
+    /// Delete every file row the current rules refuse (see
+    /// StoredFileRules), across all projects. Run once at startup after an
+    /// upgrade: rows stored before a rule existed (a `.env` read through a
+    /// link, a file under a `.foldignore`) are otherwise only pruned by
+    /// the next full pass of their project. Returns the number of paths
+    /// pruned.
+    pub async fn prune_refused_file_rows(&self) -> Result<u64> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT DISTINCT project_id, file_path FROM memories \
+             WHERE source = 'file' AND file_path IS NOT NULL ORDER BY project_id",
+        )
+        .fetch_all(&self.db)
+        .await?;
+
+        let mut by_project: HashMap<String, Vec<String>> = HashMap::new();
+        for (project_id, file_path) in rows {
+            by_project.entry(project_id).or_default().push(file_path);
+        }
+
+        let mut pruned = 0u64;
+        for (project_id, paths) in by_project {
+            let project = match crate::db::get_project(&self.db, &project_id).await {
+                Ok(project) => project,
+                Err(e) => {
+                    warn!(project_id = %project_id, error = %e, "Prune skipped a project it could not load");
+                    continue;
+                }
+            };
+            let rules = crate::services::StoredFileRules::for_project(&project);
+            for path in paths {
+                if rules.admits_path(&path).await {
+                    continue;
+                }
+                self.delete_by_file_path(&project.id, &project.slug, &path)
+                    .await?;
+                info!(project = %project.slug, file = %path, "Pruned rows the indexing rules now refuse");
+                pruned += 1;
+            }
+        }
+        Ok(pruned)
     }
 
     /// Agentic search with link traversal - follows relationships for holographic retrieval.

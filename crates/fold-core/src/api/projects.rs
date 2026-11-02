@@ -75,24 +75,12 @@ fn validate_changed_file_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Reject root_paths that point at the server's own state (database directory
-/// or cloned-repos directory) for non-admin users.
-///
-/// Without this a non-admin could point a project at server-managed files and
-/// exfiltrate them via the file-read endpoint. Admins are trusted to point
-/// projects wherever they want. `root_path` should already be absolute.
-///
-/// Shared by project creation and relocation so the rule can't drift between
-/// the two entry points.
-fn reject_server_state_root_path(is_admin: bool, root_path: &str) -> Result<()> {
-    if is_admin {
-        return Ok(());
-    }
-
+/// The server's own state: the database directory and the cloned-repos
+/// directory, as absolute, normalised paths.
+fn server_state_dirs() -> Vec<std::path::PathBuf> {
     let config = crate::config();
-    let abs_root = normalize_path(std::path::PathBuf::from(root_path));
-    let mut forbidden: Vec<std::path::PathBuf> = Vec::new();
-
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let mut dirs = Vec::new();
     let db_path = std::path::PathBuf::from(&config.database.path);
     if let Some(parent) = db_path.parent() {
         let p = if parent.as_os_str().is_empty() {
@@ -100,19 +88,137 @@ fn reject_server_state_root_path(is_admin: bool, root_path: &str) -> Result<()> 
         } else {
             parent.to_path_buf()
         };
-        forbidden.push(normalize_path(
-            std::env::current_dir().unwrap_or_default().join(&p),
+        dirs.push(normalize_path(cwd.join(&p)));
+    }
+    dirs.push(normalize_path(
+        cwd.join(std::path::PathBuf::from(&config.storage.repos_path)),
+    ));
+    dirs
+}
+
+/// Resolve an absolute path through every symlink on it, component by
+/// component, the way the kernel would, without requiring the path or a
+/// link's target to exist: `/proc/self/root/data/repos/x` resolves to
+/// `/data/repos/x`, and a link to a directory not yet created resolves to
+/// where it points. Gives up following after 40 links, as the kernel does.
+fn resolve_through_links(path: &std::path::Path) -> std::path::PathBuf {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::{Component, PathBuf};
+
+    fn split(path: &std::path::Path, resolved: &mut PathBuf) -> Vec<OsString> {
+        let mut parts = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::Prefix(_) | Component::RootDir => {
+                    resolved.push(component.as_os_str());
+                }
+                other => parts.push(other.as_os_str().to_os_string()),
+            }
+        }
+        parts
+    }
+
+    let mut resolved = PathBuf::new();
+    let mut pending: VecDeque<OsString> = split(path, &mut resolved).into();
+    let mut hops = 0;
+    while let Some(part) = pending.pop_front() {
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        let candidate = resolved.join(&part);
+        match std::fs::read_link(&candidate) {
+            Ok(target) if hops < 40 => {
+                hops += 1;
+                let parts = if target.is_absolute() {
+                    resolved = PathBuf::new();
+                    split(&target, &mut resolved)
+                } else {
+                    target
+                        .components()
+                        .map(|c| c.as_os_str().to_os_string())
+                        .collect()
+                };
+                for part in parts.into_iter().rev() {
+                    pending.push_front(part);
+                }
+            }
+            _ => resolved = candidate,
+        }
+    }
+    resolved
+}
+
+/// True when one path is, is inside, or contains the other.
+fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+/// Check a project root before a project is created at it or moved to it.
+///
+/// The one gate for every way a root is set (REST creation, the MCP
+/// `github_project_create` tool's `local_path`, REST and MCP relocation),
+/// so the rules cannot drift between them. `root_path` is absolute and
+/// normalised (`resolve_absolute_root_path`). Each rule judges both that
+/// path and the path it resolves to through symlinks, so
+/// `/proc/self/root/<dir>` is judged as `<dir>`.
+///
+/// - For everyone: no root in, at or above `/proc`, `/sys` or `/dev`,
+///   which hold the server's own processes and devices.
+/// - For non-admins: no root in, at or above the server's own state (the
+///   database directory, the cloned repos), and none at, inside or
+///   containing another project's root, which would read that project's
+///   files past its access rules. Admins are trusted to point projects
+///   wherever they want, as before. `moving` is the project being
+///   relocated, whose own root does not count.
+///
+/// Not decided here, and left to the operator: whether only admins may
+/// create local projects, and whether roots must sit under an
+/// allow-listed base directory. Either is one more check in this function.
+pub(crate) async fn validate_project_root(
+    db: &crate::db::DbPool,
+    is_admin: bool,
+    root_path: &str,
+    moving: Option<&str>,
+) -> Result<()> {
+    let lexical = normalize_path(std::path::PathBuf::from(root_path));
+    let resolved = resolve_through_links(&lexical);
+    let forms = [lexical.as_path(), resolved.as_path()];
+
+    if forms
+        .iter()
+        .any(|form| crate::services::IndexerService::overlaps_system_dir(form))
+    {
+        return Err(Error::Validation(
+            "root_path may not be in, at or above /proc, /sys or /dev".into(),
         ));
     }
-    let repos_path = std::path::PathBuf::from(&config.storage.repos_path);
-    forbidden.push(normalize_path(
-        std::env::current_dir()
-            .unwrap_or_default()
-            .join(&repos_path),
-    ));
+    if is_admin {
+        return Ok(());
+    }
 
-    for f in &forbidden {
-        if abs_root == *f || abs_root.starts_with(f) || f.starts_with(&abs_root) {
+    let overlaps_any = |other: &std::path::Path| {
+        let other_resolved = resolve_through_links(other);
+        forms
+            .iter()
+            .any(|form| paths_overlap(form, other) || paths_overlap(form, &other_resolved))
+    };
+    if server_state_dirs().iter().any(|dir| overlaps_any(dir)) {
+        return Err(Error::Forbidden);
+    }
+    for other in crate::db::list_projects(db).await? {
+        if Some(other.id.as_str()) == moving {
+            continue;
+        }
+        let other_root = std::path::PathBuf::from(&other.root_path);
+        if !other_root.is_absolute() {
+            continue;
+        }
+        if overlaps_any(&normalize_path(other_root)) {
             return Err(Error::Forbidden);
         }
     }
@@ -122,7 +228,7 @@ fn reject_server_state_root_path(is_admin: bool, root_path: &str) -> Result<()> 
 /// Resolve a user-supplied path to an absolute, normalised string, mirroring
 /// the resolution used at project creation (relative paths are joined onto the
 /// server's cwd; `.`/`..` are collapsed). Does not require the path to exist.
-fn resolve_absolute_root_path(input: &str) -> std::path::PathBuf {
+pub(crate) fn resolve_absolute_root_path(input: &str) -> std::path::PathBuf {
     let p = std::path::Path::new(input);
     if p.is_absolute() {
         normalize_path(p.to_path_buf())
@@ -2161,10 +2267,9 @@ async fn create_project(
         }
     };
 
-    // Reject root_paths that point at the server's own state (db dir / cloned
-    // repos dir) for non-admin users — otherwise they could read server-managed
-    // files via the file-read endpoint.
-    reject_server_state_root_path(auth.is_admin(), &root_path)?;
+    // The one root check (system directories, the server's own state,
+    // other projects' roots); see validate_project_root.
+    validate_project_root(&state.db, auth.is_admin(), &root_path, None).await?;
 
     // Resolve access token: manual PAT > connected account (with refresh) > auto-resolve from user's connections > none
     let (resolved_token, resolved_account_id) = if request.access_token.is_some() {
@@ -3179,15 +3284,7 @@ fn count_indexable_files(
     exclude_patterns: &[String],
 ) -> Option<u64> {
     fn matches_glob(path: &str, patterns: &[String]) -> bool {
-        for pattern in patterns {
-            if glob::Pattern::new(pattern)
-                .map(|p| p.matches(path))
-                .unwrap_or(false)
-            {
-                return true;
-            }
-        }
-        false
+        crate::services::IndexerService::matches_patterns_pub(path, patterns)
     }
 
     fn visit_dir(
@@ -4715,8 +4812,9 @@ pub(crate) async fn relocate_project_core(
         });
     }
 
-    // Non-admins cannot relocate onto the server's own state dirs.
-    reject_server_state_root_path(is_admin, &new_root_path)?;
+    // The same root check as creation; the project's own current root
+    // does not count as another project's.
+    validate_project_root(&state.db, is_admin, &new_root_path, Some(&project.id)).await?;
 
     // Validate the new path exists and is a readable directory. Do NOT mutate
     // on a bad path.
