@@ -175,21 +175,22 @@ fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
 ///
 /// - For everyone: no root in, at or above `/proc`, `/sys` or `/dev`,
 ///   which hold the server's own processes and devices.
+/// - For non-admins, when `local` (a local project, as opposed to a GitHub
+///   or GitLab one): the root must be at or under a folder listed in
+///   `FOLD_LOCAL_ROOTS`, and with that setting empty or unset they cannot
+///   create or relocate local projects at all (see `local_roots_admit`).
 /// - For non-admins: no root in, at or above the server's own state (the
 ///   database directory, the cloned repos), and none at, inside or
 ///   containing another project's root, which would read that project's
 ///   files past its access rules. Admins are trusted to point projects
 ///   wherever they want, as before. `moving` is the project being
 ///   relocated, whose own root does not count.
-///
-/// Not decided here, and left to the operator: whether only admins may
-/// create local projects, and whether roots must sit under an
-/// allow-listed base directory. Either is one more check in this function.
 pub(crate) async fn validate_project_root(
     db: &crate::db::DbPool,
     is_admin: bool,
     root_path: &str,
     moving: Option<&str>,
+    local: bool,
 ) -> Result<()> {
     let lexical = normalize_path(std::path::PathBuf::from(root_path));
     let resolved = resolve_through_links(&lexical);
@@ -205,6 +206,9 @@ pub(crate) async fn validate_project_root(
     }
     if is_admin {
         return Ok(());
+    }
+    if local {
+        local_roots_admit(&lexical, &resolved)?;
     }
 
     let overlaps_any = |other: &std::path::Path| {
@@ -229,6 +233,87 @@ pub(crate) async fn validate_project_root(
         }
     }
     Ok(())
+}
+
+/// The setting that lists where non-admins may root local projects.
+pub(crate) const LOCAL_ROOTS_SETTING: &str = "FOLD_LOCAL_ROOTS";
+
+/// The base folders `FOLD_LOCAL_ROOTS` lists, split the way `PATH` is
+/// (`:`, or `;` on Windows), each made absolute and normalised. Read at
+/// each check, so a change takes effect without a restart.
+fn local_root_bases() -> Vec<std::path::PathBuf> {
+    std::env::var_os(LOCAL_ROOTS_SETTING)
+        .map(|value| {
+            std::env::split_paths(&value)
+                .filter(|base| !base.as_os_str().is_empty())
+                .map(|base| resolve_absolute_root_path(&base.to_string_lossy()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Refuse a non-admin's local root that is not at or under a folder listed
+/// in `FOLD_LOCAL_ROOTS`, or every one when the setting is empty or unset.
+///
+/// Both the root as given and the root resolved through symlinks must be
+/// inside a listed folder (as given or resolved), so a link inside an
+/// allowed folder that points out of it is refused. Folders are compared
+/// as the overlap check compares them, without regard to case, but only
+/// where the filesystem agrees: a case variant counts as the listed folder
+/// when it is the same directory on disk (a case-insensitive filesystem),
+/// never when it is a different one, so on Linux `ALLOWED` is not `allowed`.
+fn local_roots_admit(lexical: &std::path::Path, resolved: &std::path::Path) -> Result<()> {
+    let bases = local_root_bases();
+    if bases.is_empty() {
+        return Err(Error::PermissionDenied(format!(
+            "only admins can create or relocate local projects while {LOCAL_ROOTS_SETTING} \
+             is unset; an operator can set it to the folders non-admins may use"
+        )));
+    }
+    let base_forms: Vec<std::path::PathBuf> = bases
+        .iter()
+        .flat_map(|base| [base.clone(), resolve_through_links(base)])
+        .collect();
+    let inside_a_base =
+        |form: &std::path::Path| base_forms.iter().any(|base| path_within(form, base));
+    if inside_a_base(lexical) && inside_a_base(resolved) {
+        Ok(())
+    } else {
+        Err(Error::PermissionDenied(format!(
+            "root_path must be at or under a folder listed in {LOCAL_ROOTS_SETTING}"
+        )))
+    }
+}
+
+/// True when `path` is `base` or inside it. Case is ignored only where the
+/// filesystem says the folder at `base`'s depth in `path` is `base` itself.
+fn path_within(path: &std::path::Path, base: &std::path::Path) -> bool {
+    if path.starts_with(base) {
+        return true;
+    }
+    let depth = base.components().count();
+    let prefix: std::path::PathBuf = path.components().take(depth).collect();
+    let fold = |p: &std::path::Path| p.to_string_lossy().to_lowercase();
+    prefix.components().count() == depth && fold(&prefix) == fold(base) && same_dir(&prefix, base)
+}
+
+/// True when both paths exist and are the same directory on disk.
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(a), Ok(b)) => a.is_dir() && a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 /// Resolve a user-supplied path to an absolute, normalised string, mirroring
@@ -2275,7 +2360,14 @@ async fn create_project(
 
     // The one root check (system directories, the server's own state,
     // other projects' roots); see validate_project_root.
-    validate_project_root(&state.db, auth.is_admin(), &root_path, None).await?;
+    validate_project_root(
+        &state.db,
+        auth.is_admin(),
+        &root_path,
+        None,
+        request.provider == "local",
+    )
+    .await?;
 
     // Resolve access token: manual PAT > connected account (with refresh) > auto-resolve from user's connections > none
     let (resolved_token, resolved_account_id) = if request.access_token.is_some() {
@@ -4820,7 +4912,7 @@ pub(crate) async fn relocate_project_core(
 
     // The same root check as creation; the project's own current root
     // does not count as another project's.
-    validate_project_root(&state.db, is_admin, &new_root_path, Some(&project.id)).await?;
+    validate_project_root(&state.db, is_admin, &new_root_path, Some(&project.id), true).await?;
 
     // Validate the new path exists and is a readable directory. Do NOT mutate
     // on a bad path.

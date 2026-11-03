@@ -1488,7 +1488,9 @@ async fn execute_github_project_create(
             let root = super::projects::resolve_absolute_root_path(&local_path)
                 .to_string_lossy()
                 .to_string();
-            super::projects::validate_project_root(&state.db, auth.is_admin, &root, None).await?;
+            // A GitHub project: the local-roots allow-list does not apply.
+            super::projects::validate_project_root(&state.db, auth.is_admin, &root, None, false)
+                .await?;
             root
         }
         None => {

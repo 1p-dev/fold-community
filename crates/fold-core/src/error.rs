@@ -19,6 +19,11 @@ pub enum Error {
     #[error("Insufficient permissions")]
     Forbidden,
 
+    /// A refusal whose reason the caller needs, such as the setting an
+    /// operator must change.
+    #[error("Insufficient permissions: {0}")]
+    PermissionDenied(String),
+
     #[error("Invalid token")]
     InvalidToken,
 
@@ -114,7 +119,9 @@ impl Error {
             | Self::WebhookRejected(_) => StatusCode::UNAUTHORIZED,
 
             // 403
-            Self::Forbidden | Self::InvalidCredentials => StatusCode::FORBIDDEN,
+            Self::Forbidden | Self::PermissionDenied(_) | Self::InvalidCredentials => {
+                StatusCode::FORBIDDEN
+            }
 
             // 404
             Self::NotFound(_) | Self::FileNotFound(_) => StatusCode::NOT_FOUND,
@@ -155,7 +162,7 @@ impl Error {
     pub fn error_code(&self) -> &'static str {
         match self {
             Self::Unauthenticated => "UNAUTHENTICATED",
-            Self::Forbidden => "FORBIDDEN",
+            Self::Forbidden | Self::PermissionDenied(_) => "FORBIDDEN",
             Self::InvalidToken => "INVALID_TOKEN",
             Self::TokenExpired => "TOKEN_EXPIRED",
             Self::InvalidCredentials => "INVALID_CREDENTIALS",

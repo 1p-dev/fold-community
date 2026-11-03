@@ -108,6 +108,10 @@ async fn test_list_projects_with_valid_token() {
 
 #[tokio::test]
 async fn test_create_project_success() {
+    // The test user is a member, and members may create local projects
+    // only under a folder listed in FOLD_LOCAL_ROOTS. No test here needs
+    // it unset, so setting it only widens what they may do.
+    std::env::set_var("FOLD_LOCAL_ROOTS", "/tmp");
     let (server, pool) = build_test_app().await;
 
     let token = create_test_token(&pool, "test-user", None).await;

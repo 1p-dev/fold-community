@@ -36,6 +36,10 @@ services:
       # Optional: Admin bootstrap token for first-time setup
       - ADMIN_BOOTSTRAP_TOKEN=${ADMIN_BOOTSTRAP_TOKEN:-}
 
+      # Optional: folders non-admin users may root local projects in, split
+      # like PATH. Unset: only admins can create or relocate local projects.
+      - FOLD_LOCAL_ROOTS=${FOLD_LOCAL_ROOTS:-}
+
       # Optional: OAuth providers
       # GitHub example:
       # - AUTH_PROVIDER_GITHUB_TYPE=github

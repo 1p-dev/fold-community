@@ -2052,6 +2052,7 @@ async fn rows_of_a_system_rooted_project_are_hidden_and_pruned() {
 
 #[tokio::test]
 async fn project_root_overlap_is_judged_without_regard_to_case() {
+    let _roots = local_roots(Some(std::env::temp_dir().to_str().unwrap()));
     let (app, pool, _admin, _fixture) = setup().await;
     let member = member_token(&pool).await;
     let base = TempDir::new().unwrap();
@@ -2131,6 +2132,7 @@ async fn create_local(app: &Router, token: &str, slug: &str, root: &str) -> Stat
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn project_roots_cannot_reach_system_dirs_server_state_or_other_projects() {
+    let _roots = local_roots(Some(std::env::temp_dir().to_str().unwrap()));
     let (app, pool, admin, fixture) = setup().await;
     let member = member_token(&pool).await;
     let repos = std::env::current_dir()
@@ -2224,4 +2226,233 @@ async fn project_roots_cannot_reach_system_dirs_server_state_or_other_projects()
     )
     .await;
     assert_refused(get_linked_file(&app, &admin, "comm").await, "/proc comm").await;
+}
+
+// ============================================================================
+// FOLD_LOCAL_ROOTS: where non-admins may root local projects
+// ============================================================================
+
+/// FOLD_LOCAL_ROOTS is read from the environment at each check, and every
+/// test thread shares the environment. Each test that creates or relocates
+/// a local project as a non-admin holds this lock while it sets the value.
+static LOCAL_ROOTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn local_roots(value: Option<&str>) -> std::sync::MutexGuard<'static, ()> {
+    let guard = LOCAL_ROOTS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match value {
+        Some(value) => std::env::set_var("FOLD_LOCAL_ROOTS", value),
+        None => std::env::remove_var("FOLD_LOCAL_ROOTS"),
+    }
+    guard
+}
+
+/// Join folders the way FOLD_LOCAL_ROOTS (like PATH) lists them.
+fn path_list(folders: &[&Path]) -> String {
+    std::env::join_paths(folders)
+        .unwrap()
+        .to_string_lossy()
+        .to_string()
+}
+
+/// POST JSON and return the status and the body.
+async fn post_json_full(app: &Router, token: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {}", token))
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    (status, body_json(resp).await)
+}
+
+/// Create a local project and return the status and the error message.
+async fn create_local_full(
+    app: &Router,
+    token: &str,
+    slug: &str,
+    root: &Path,
+) -> (StatusCode, String) {
+    let (status, body) = post_json_full(
+        app,
+        token,
+        "/projects",
+        json!({ "slug": slug, "name": slug, "provider": "local", "root_path": root.to_str().unwrap() }),
+    )
+    .await;
+    (
+        status,
+        body["error"]["message"].as_str().unwrap_or("").to_string(),
+    )
+}
+
+#[tokio::test]
+async fn local_roots_refuse_a_non_admin_outside_them() {
+    let allowed = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let _roots = local_roots(Some(&path_list(&[allowed.path()])));
+    let (app, pool, _admin, _fixture) = setup().await;
+    let member = member_token(&pool).await;
+
+    let (status, message) =
+        create_local_full(&app, &member, "outside", &outside.path().join("p")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(message.contains("FOLD_LOCAL_ROOTS"), "{message}");
+
+    // Relocation is held to the same list.
+    let (status, _) = create_local_full(&app, &member, "inside", &allowed.path().join("p")).await;
+    assert!(status.is_success(), "{status}");
+    let (status, body) = post_json_full(
+        &app,
+        &member,
+        "/projects/inside/relocate",
+        json!({ "new_root_path": outside.path().to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("FOLD_LOCAL_ROOTS"));
+}
+
+#[tokio::test]
+async fn local_roots_admit_a_non_admin_at_or_inside_them() {
+    let first = TempDir::new().unwrap();
+    let second = TempDir::new().unwrap();
+    let _roots = local_roots(Some(&path_list(&[first.path(), second.path()])));
+    let (app, pool, _admin, _fixture) = setup().await;
+    let member = member_token(&pool).await;
+
+    // Inside the first listed folder, and at the second one itself.
+    let (status, message) =
+        create_local_full(&app, &member, "under-first", &first.path().join("notes")).await;
+    assert!(status.is_success(), "{status} {message}");
+    let (status, message) = create_local_full(&app, &member, "at-second", second.path()).await;
+    assert!(status.is_success(), "{status} {message}");
+
+    // Relocating within a listed folder is allowed.
+    let elsewhere = first.path().join("moved");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let (status, body) = post_json_full(
+        &app,
+        &member,
+        "/projects/under-first/relocate",
+        json!({ "new_root_path": elsewhere.to_str().unwrap() }),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+}
+
+#[tokio::test]
+async fn local_roots_unset_refuse_every_non_admin_local_project() {
+    let folder = TempDir::new().unwrap();
+    for value in [None, Some("")] {
+        let _roots = local_roots(value);
+        let (app, pool, _admin, _fixture) = setup().await;
+        let member = member_token(&pool).await;
+        let (status, message) =
+            create_local_full(&app, &member, "anywhere", &folder.path().join("p")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value:?}");
+        assert!(
+            message.contains("FOLD_LOCAL_ROOTS") && message.contains("only admins"),
+            "{value:?}: {message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn local_roots_do_not_limit_admins() {
+    let folder = TempDir::new().unwrap();
+    let _roots = local_roots(None);
+    let (app, _pool, admin, _fixture) = setup().await;
+
+    let (status, message) = create_local_full(&app, &admin, "admin-anywhere", folder.path()).await;
+    assert!(status.is_success(), "{status} {message}");
+
+    // The system-directory rule still applies to admins.
+    let (status, _) = create_local_full(&app, &admin, "admin-proc", Path::new("/proc/self")).await;
+    assert!(status.is_client_error(), "{status}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_roots_refuse_a_link_out_of_an_allowed_folder() {
+    let allowed = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(outside.path(), allowed.path().join("escape")).unwrap();
+    let _roots = local_roots(Some(&path_list(&[allowed.path()])));
+    let (app, pool, _admin, _fixture) = setup().await;
+    let member = member_token(&pool).await;
+
+    for (slug, root) in [
+        ("via-link", allowed.path().join("escape")),
+        ("via-link-sub", allowed.path().join("escape/sub")),
+    ] {
+        let (status, message) = create_local_full(&app, &member, slug, &root).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{slug}");
+        assert!(message.contains("FOLD_LOCAL_ROOTS"), "{slug}: {message}");
+    }
+}
+
+#[tokio::test]
+async fn local_roots_refuse_case_and_dot_dot_variants() {
+    let base = TempDir::new().unwrap();
+    let allowed = base.path().join("Allowed");
+    std::fs::create_dir(&allowed).unwrap();
+    // The listed folder written with `..` and a trailing slash.
+    let listed = format!("{}/../Allowed/", allowed.display());
+    let _roots = local_roots(Some(&listed));
+    let (app, pool, _admin, _fixture) = setup().await;
+    let member = member_token(&pool).await;
+
+    let sep = std::path::MAIN_SEPARATOR;
+    let at = |rest: &str| std::path::PathBuf::from(format!("{}{sep}{rest}", base.path().display()));
+    for (slug, root) in [
+        ("dotdot-out", at("Allowed/../outside")),
+        ("dotdot-deep-out", at("Allowed/x/../../y")),
+        // On a case-sensitive filesystem these are other folders.
+        ("upper", at("ALLOWED/p")),
+        ("lower", at("allowed/p")),
+    ] {
+        let (status, message) = create_local_full(&app, &member, slug, &root).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{slug}: {message}");
+    }
+
+    // `..` that stays inside the listed folder is fine.
+    let (status, message) =
+        create_local_full(&app, &member, "dotdot-in", &at("Allowed/./x/../kept")).await;
+    assert!(status.is_success(), "{status} {message}");
+}
+
+/// Where the filesystem itself ignores case (a Windows drive under WSL), a
+/// case variant of a listed folder is that folder and is admitted. Skipped
+/// where no such mount exists.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn local_roots_admit_a_case_variant_only_where_the_filesystem_ignores_case() {
+    let mount = Path::new("/mnt/c/Users/developer/AppData/Local/Temp");
+    if !mount.exists() {
+        eprintln!("no case-insensitive mount; skipped");
+        return;
+    }
+    let base = mount.join(format!("fold-local-roots-{}", std::process::id()));
+    std::fs::create_dir_all(base.join("Allowed")).unwrap();
+    let _roots = local_roots(Some(base.join("Allowed").to_str().unwrap()));
+    let (app, pool, _admin, _fixture) = setup().await;
+    let member = member_token(&pool).await;
+
+    let (variant, _) =
+        create_local_full(&app, &member, "case-variant", &base.join("ALLOWED/p")).await;
+    let (other, _) = create_local_full(&app, &member, "case-other", &base.join("Other")).await;
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(
+        variant.is_success(),
+        "case variant on a case-insensitive mount: {variant}"
+    );
+    assert_eq!(other, StatusCode::FORBIDDEN);
 }

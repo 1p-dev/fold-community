@@ -38,6 +38,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 
 The directory must exist and be readable by the Fold process (uid 999 in Docker). Slug must match `^[a-z0-9][a-z0-9-]*$`.
 
+Admins can root a local project anywhere except `/proc`, `/sys` and `/dev`. A non-admin can only root one at or under a folder listed in the server setting `FOLD_LOCAL_ROOTS` (a list split like `PATH`); with it unset, only admins can create local projects, and the refusal (403) names the setting. GitHub and GitLab projects are not affected.
+
 ## Create a project (remote — GitHub/GitLab)
 
 ```bash
@@ -126,6 +128,7 @@ Why it's a metadata operation: memories store paths **relative** to `root_path` 
   ```
 
 - Remote (`github`/`gitlab`) projects are rejected: their root is a managed clone path, moved by changing the remote, not this endpoint.
+- The new root passes the same checks as creation: a non-admin can only move a project to a folder at or under one listed in `FOLD_LOCAL_ROOTS`.
 - Response: `{ "project": { … }, "job_id": "…", "message": "…" }`. `job_id` is present only when `reindex: true` queued a reconcile.
 
 There's also an MCP tool for this — **`project_relocate`** (`{ "project": "<id-or-slug>", "new_root_path": "…", "reindex": false }`). It shares the exact same server-side path as the REST endpoint (same guards, same defaults), so agents can relocate without raw REST. Requires write access to the project.
