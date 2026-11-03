@@ -494,6 +494,13 @@ async fn list_memories(
     // Fetch memories
     let mut memories = db::list_memories(&state.db, filter).await?;
 
+    // File rows the current indexing rules refuse are not returned.
+    crate::services::StoredFileRules::for_project(&project)
+        .retain(&mut memories, |m| {
+            (m.source.as_deref(), m.file_path.as_deref())
+        })
+        .await;
+
     // Resolve content from external storage (fold/)
     let project_root = std::path::PathBuf::from(&project.root_path);
 
@@ -1069,7 +1076,7 @@ async fn list_all_memories(
     };
 
     // Fetch memories
-    let memories = db::list_memories(&state.db, filter).await?;
+    let mut memories = db::list_memories(&state.db, filter).await?;
 
     // Count total across all accessible projects
     let mut total = 0u32;
@@ -1082,6 +1089,27 @@ async fn list_all_memories(
         .into_iter()
         .map(|p| (p.id.clone(), p))
         .collect();
+
+    // File rows the current indexing rules of their project refuse are
+    // not returned.
+    let mut rules_by_project: std::collections::HashMap<String, crate::services::StoredFileRules> =
+        std::collections::HashMap::new();
+    let mut keep = Vec::with_capacity(memories.len());
+    for memory in &memories {
+        let admitted = match project_map.get(&memory.project_id) {
+            Some(project) if memory.source.as_deref() == Some("file") => {
+                rules_by_project
+                    .entry(project.id.clone())
+                    .or_insert_with(|| crate::services::StoredFileRules::for_project(project))
+                    .admits_row(memory.source.as_deref(), memory.file_path.as_deref())
+                    .await
+            }
+            _ => true,
+        };
+        keep.push(admitted);
+    }
+    let mut keep = keep.into_iter();
+    memories.retain(|_| keep.next().unwrap_or(false));
 
     // Convert to response with project info
     let memory_responses: Vec<MemoryWithProject> = memories
@@ -1110,7 +1138,8 @@ async fn list_all_memories(
 /// GET /projects/:project_id/memories/:memory_id/source
 ///
 /// Returns the raw file content with appropriate Content-Type header.
-/// Only works for memories that have a file_path set.
+/// Only works for memories that have a file_path set, and only for a file
+/// the project's index holds (see `files::read_indexed_file`).
 #[axum::debug_handler]
 async fn download_source_file(
     State(state): State<AppState>,
@@ -1132,33 +1161,14 @@ async fn download_source_file(
         .file_path
         .ok_or_else(|| Error::NotFound("Memory does not have an associated source file".into()))?;
 
-    // Build the full path: project_root + file_path
-    let project_root = std::path::PathBuf::from(&project.root_path);
-    let full_path = project_root.join(&file_path);
-
-    // Security: ensure the resolved path is within the project root
-    let canonical_root = project_root
-        .canonicalize()
-        .map_err(|e| Error::Internal(format!("Failed to resolve project root: {}", e)))?;
-    let canonical_path = full_path
-        .canonicalize()
-        .map_err(|_| Error::NotFound(format!("Source file not found: {}", file_path)))?;
-
-    if !canonical_path.starts_with(&canonical_root) {
-        return Err(Error::Validation("Invalid file path".into()));
-    }
-
-    // Stream the file rather than reading it into memory: source files have
-    // no size cap here, and buffering a large one can OOM the container.
-    let file = tokio::fs::File::open(&canonical_path)
-        .await
-        .map_err(|e| Error::NotFound(format!("Failed to read source file: {}", e)))?;
-    let file_size = file
-        .metadata()
-        .await
-        .map(|m| m.len())
-        .map_err(|e| Error::Internal(format!("Failed to stat source file: {}", e)))?;
-    let stream = tokio_util::io::ReaderStream::new(file);
+    // A memory's file_path is only a claim: an agent memory can carry any
+    // path, `.env` or `../../etc/passwd` included. Serve the file only if
+    // the index holds it, through the same check as the file route. The
+    // file is read whole so its hash can be checked before any byte is
+    // sent; the check caps it at the size the file route serves, which an
+    // indexed file never exceeds.
+    let bytes = super::files::read_indexed_file(&state.db, &project, &file_path).await?;
+    let file_size = bytes.len();
 
     // Determine content type based on file extension
     let content_type = mime_guess::from_path(&file_path)
@@ -1180,7 +1190,7 @@ async fn download_source_file(
             format!("attachment; filename=\"{}\"", filename),
         )
         .header(header::CONTENT_LENGTH, file_size)
-        .body(Body::from_stream(stream))
+        .body(Body::from(bytes))
         .map_err(|e| Error::Internal(format!("Failed to build response: {}", e)))?;
 
     Ok(response)

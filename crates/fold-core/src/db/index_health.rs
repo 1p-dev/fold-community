@@ -179,6 +179,47 @@ pub async fn count_indexed_files(pool: &DbPool, project_id: &str) -> Result<i64>
     Ok(count)
 }
 
+/// Content hashes the index holds for one file: what the file routes
+/// serve against.
+///
+/// Returns the `content_hash` of every real indexed row (source = 'file',
+/// not a skip marker) whose path is exactly `file_path`, compared byte for
+/// byte. An empty list means the index does not hold the file. A skip on
+/// record empties the list even when real rows remain beside it (an
+/// interrupted re-attempt can leave both): a skip marker or a
+/// client-reported skip for the path can only refuse a file, never admit
+/// one, and reported skips are never cleared, so a client that later
+/// excludes a file it once sent is believed. Rows with no string
+/// content_hash (written before hashes were stamped) are left out; change
+/// detection treats a missing hash as changed, so the next pass restamps
+/// them.
+pub async fn indexed_file_hashes(
+    pool: &DbPool,
+    project_id: &str,
+    file_path: &str,
+) -> Result<Vec<String>> {
+    let sql = format!(
+        "SELECT DISTINCT json_extract(m.metadata, '$.content_hash') FROM memories m \
+         WHERE m.project_id = ?1 AND m.source = 'file' AND m.file_path = ?3 \
+           AND NOT {marker_m} \
+           AND json_type(m.metadata, '$.content_hash') = 'text' \
+           AND NOT EXISTS (SELECT 1 FROM memories k \
+                           WHERE k.project_id = ?1 AND k.source = 'file' \
+                             AND k.file_path = ?3 AND {marker_k}) \
+           AND NOT EXISTS (SELECT 1 FROM reported_file_skips r \
+                           WHERE r.project_id = ?1 AND r.file_path = ?3)",
+        marker_m = marker_predicate("m"),
+        marker_k = marker_predicate("k"),
+    );
+    let hashes: Vec<String> = sqlx::query_scalar(&sql)
+        .bind(project_id)
+        .bind(SKIP_MARKER_CONTENT)
+        .bind(file_path)
+        .fetch_all(pool)
+        .await?;
+    Ok(hashes)
+}
+
 /// Files not in the index, counted by reason and failure stage: skip
 /// markers plus client-reported skips.
 ///

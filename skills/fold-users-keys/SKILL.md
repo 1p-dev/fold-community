@@ -208,6 +208,7 @@ To rotate a regular token: create new → update consumers → revoke old.
 |---|---|
 | Read project memories | `viewer` on the project (or admin) |
 | Create memories, trigger reindex | `member` on the project (or admin) |
-| Create projects | any authenticated user |
+| Create projects (GitHub/GitLab) | any authenticated user |
+| Create or relocate local projects | `admin`; a non-admin only at or under a folder listed in `FOLD_LOCAL_ROOTS` |
 | Create users, groups, manage roles | `admin` |
 | Bootstrap | only when no admin exists |

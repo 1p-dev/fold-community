@@ -459,6 +459,10 @@ ADMIN_BOOTSTRAP_TOKEN=fold_yourtoken_here
 
 # Optional
 SESSION_SECRET=generate-secure-secret
+
+# Optional: folders non-admin users may root local projects in, split like
+# PATH. Unset: only admins can create or relocate local projects.
+FOLD_LOCAL_ROOTS=/data/projects
 ```
 
 **Note**: Provider configuration is stored in the database, not just env vars.
@@ -501,6 +505,8 @@ volumes:
 ```
 
 Use `:ro` (read-only) to prevent accidental modifications.
+
+**Who can create local projects.** Admins can root a local project anywhere except `/proc`, `/sys` and `/dev`. A non-admin can create or relocate one only at or under a folder listed in `FOLD_LOCAL_ROOTS`, a list split like `PATH` (`:`, or `;` on Windows). The check is made after symlinks are resolved, so a link inside a listed folder that points out of it is refused. With the setting empty or unset, only admins can create or relocate local projects, and the refusal names the setting. GitHub and GitLab projects are not affected, and existing projects keep working: the check runs only at creation and relocation. On an install where every user is an admin, nothing changes.
 
 # Provider Configuration
 

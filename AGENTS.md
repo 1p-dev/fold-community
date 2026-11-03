@@ -39,7 +39,7 @@ Qdrant must be running before Fold. A local development instance can be started 
 docker run -p 6333:6333 -p 6334:6334 qdrant/qdrant
 ```
 
-Relevant server settings include `RUST_LOG`, `GOOGLE_API_KEY`, `DATABASE_PATH`, and `QDRANT_URL`. Never store their secret values in memory or source control.
+Relevant server settings include `RUST_LOG`, `GOOGLE_API_KEY`, `DATABASE_PATH`, `QDRANT_URL`, and `FOLD_LOCAL_ROOTS` (the folders non-admin users may root local projects in; unset means only admins can create local projects). Never store their secret values in memory or source control.
 
 ## IMPORTANT: Avoid Cargo Builds
 
@@ -233,6 +233,10 @@ OPENAI_COMPAT_MODEL=claude-sonnet-4-20250514
 
 # Admin bootstrap token (generate something random)
 ADMIN_BOOTSTRAP_TOKEN=fold-<random-string>
+
+# Optional: folders non-admin users may root local projects in, split like
+# PATH. Unset means only admins can create or relocate local projects.
+# FOLD_LOCAL_ROOTS=/data/projects
 ```
 
 If not using CLIProxyAPI, replace the `OPENAI_COMPAT_*` variables with your preferred provider:

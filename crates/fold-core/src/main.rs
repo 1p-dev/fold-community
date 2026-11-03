@@ -143,6 +143,37 @@ async fn main() -> Result<()> {
         });
     }
 
+    // One-time prune of file rows the indexing rules now refuse: rows
+    // stored before the gate existed, such as a `.env` read through a link
+    // or a file under a `.foldignore`. Reads already leave such rows out;
+    // this removes them, as each project's next full pass would. Guarded by
+    // a maintenance flag; on failure the flag stays unset and the prune
+    // retries on the next startup.
+    {
+        let memory = state.memory.clone();
+        let db = state.db.clone();
+        tokio::spawn(async move {
+            const FLAG: &str = "prune_refused_file_rows_v1";
+            match db::maintenance_flag_done(&db, FLAG).await {
+                Ok(true) => {}
+                Ok(false) => match memory.prune_refused_file_rows().await {
+                    Ok(pruned) => {
+                        if let Err(e) = db::set_maintenance_flag(&db, FLAG).await {
+                            tracing::warn!(error = %e, "Failed to record refused-row prune flag");
+                        } else {
+                            tracing::info!(pruned, "Refused file-row prune complete");
+                        }
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "Refused file-row prune incomplete; will retry on next startup"
+                    ),
+                },
+                Err(e) => tracing::warn!(error = %e, "Failed to check maintenance flag"),
+            }
+        });
+    }
+
     // Startup scan for memories whose vector never reached Qdrant (issue
     // #39 damage). The scan is read-only; the repair runs as a visible
     // `heal_embeddings` job per affected project that rebuilds vectors in
