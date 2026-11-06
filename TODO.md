@@ -16,4 +16,3 @@ What is left after the phase 0 fixes (only indexed files are served, links are n
 - Projects are looked up by `id = ? OR slug = ?`, so a project whose slug equals another project's id is ambiguous; worth checking that access checks and reads always resolve the same project.
 - The source download builds `Content-Disposition` from the file name without escaping it, so a quote in a name breaks the header.
 - `FOLD_LOCAL_ROOTS` is documented in this repository but not yet in the wiki's configuration reference.
-- Release notes still to write: no action for most installs; rotate keys if the install was shared with untrusted users, or if a project had a symlink to a secret file; set `FOLD_LOCAL_ROOTS` so non-admins can create local projects; on first start Fold prunes stored rows the new rules refuse, and projects rooted in `/proc`, `/sys` or `/dev` stop indexing.
