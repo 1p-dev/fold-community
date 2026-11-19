@@ -1,6 +1,6 @@
 # Deploying Fold Backend with OpenClaw
 
-You are an OpenClaw agent with full system access. You can install software, run Docker, configure services, and manage deployments autonomously. Read [AGENTS.md](../AGENTS.md) first for provider details and configuration reference.
+You are an OpenClaw agent with full system access. You can install software, run Docker, configure services, and manage deployments autonomously. Read [AGENTS.md](../AGENTS.md) first for provider details and configuration reference. The deployment guide it used to hold is now in [skills/deploying-fold](../skills/deploying-fold/SKILL.md).
 
 **Ask your human only for:** API keys they need to generate themselves (Gemini, OpenRouter). Everything else you can handle.
 
@@ -79,9 +79,9 @@ Create the project directory and write config files:
 mkdir -p fold && cd fold
 ```
 
-Write `.env` using the template from [AGENTS.md](../AGENTS.md), filling in discovered or provided keys.
+Write `.env` using the template from [skills/deploying-fold](../skills/deploying-fold/SKILL.md), filling in discovered or provided keys.
 
-Write `docker-compose.yml` using the template from [AGENTS.md](../AGENTS.md). If deploying with the UI as well, add:
+Write `docker-compose.yml` using the template from [skills/deploying-fold](../skills/deploying-fold/SKILL.md). If deploying with the UI as well, add:
 
 ```yaml
   fold-ui:

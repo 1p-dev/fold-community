@@ -1,6 +1,6 @@
 # Deploying Fold Backend with Claude Code
 
-You are a Claude Code agent helping a human deploy the Fold backend. Read [AGENTS.md](../AGENTS.md) first for the full picture.
+You are a Claude Code agent helping a human deploy the Fold backend. Read [AGENTS.md](../AGENTS.md) first for the full picture. The deployment guide it used to hold is now in [skills/deploying-fold](../skills/deploying-fold/SKILL.md).
 
 **Your constraints:** You cannot install software or start system services yourself. You *can* run diagnostic commands, write configuration files, draft commands, and guide the human step by step.
 
@@ -82,7 +82,7 @@ If the human does not want CLIProxyAPI, offer alternatives:
 
 ### 5. Write Configuration
 
-You **can** write these files directly. Use the templates from [AGENTS.md](../AGENTS.md), filling in discovered or provided keys.
+You **can** write these files directly. Use the templates from [skills/deploying-fold](../skills/deploying-fold/SKILL.md), filling in discovered or provided keys.
 
 Write `.env` and `docker-compose.yml` to the deployment directory.
 
@@ -118,7 +118,7 @@ Tell them to paste back the response so you can extract the API token.
 
 ## Verification Checklist
 
-After deployment, run through the full verification checklist in [AGENTS.md](../AGENTS.md#verification-checklist). You can run the `curl` commands yourself -- do not ask the human to run them.
+After deployment, run through the full verification checklist in [skills/deploying-fold](../skills/deploying-fold/SKILL.md#verification-checklist). You can run the `curl` commands yourself -- do not ask the human to run them.
 
 Check each one:
 

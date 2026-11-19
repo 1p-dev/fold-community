@@ -9,7 +9,7 @@ Fold captures, organises, and retrieves project knowledge across your codebase. 
 > ### AI Agents -- Read This First
 >
 > If you are an AI agent (Claude Code, OpenClaw, Cursor, or similar), read **[AGENTS.md](./AGENTS.md)** before anything else.
-> It covers deployment, API keys, provider verification, and has platform-specific guides in [`agents/`](./agents/).
+> Its deployment skill, [skills/deploying-fold](./skills/deploying-fold/SKILL.md), covers deployment, API keys, provider verification, and has platform-specific guides in [`agents/`](./agents/).
 
 > **Official UI:** [fold-ui](https://github.com/1p-dev/fold-ui) — React web interface for Fold (separate repository)
 
