@@ -9,26 +9,85 @@
 
 This repo is medium or larger (more than 100 code files). Decided 19 November 2026; look again only if that clearly changes.
 
-Fold is a semantic memory system for development teams and AI agents. It indexes codebases, stores decisions, and retrieves full context via natural language search. Built with Rust/Axum, Qdrant vectors, and SQLite metadata, as a Rust workspace in `crates/`. The web UI is a separate repository, [fold-ui](https://github.com/1p-dev/fold-ui).
+Fold is a semantic memory system for development teams and AI agents. It indexes codebases, stores decisions, and retrieves full context via natural language search. Built with Rust/Axum, Qdrant vectors, and SQLite metadata.
 
-## Rules for every change
+## IMPORTANT: Search With Fold, Not Grep
 
-- **Search before you read.** Ask Fold's semantic search (`memory_search`) a descriptive question ("how the indexer persists progress per file") to find code, session memories and commit history; grep only for an exact string in a file you already found. If you have no index of this repo yet, make one: run a Fold ([skills/deploying-fold](skills/deploying-fold/SKILL.md)), add this folder as a local project ([skills/fold-projects](skills/fold-projects/SKILL.md)) and connect your agent to its `/mcp` endpoint (README, "Connect Claude Code"). A first index makes hundreds to thousands of LLM calls: route it through a subscription proxy or a cheap model, never through direct API keys without a budget.
-- **Builds are heavy.** Do not run `cargo build` or `cargo run` unless you must, and ask before starting one. Prefer `cargo check` and targeted tests. [building-and-testing](dev-skills/building-and-testing/SKILL.md) has the details.
-- **Never put a secret value** (an API key, the bootstrap token) in memory, an issue or source control.
-- **Reporting.** Backend bugs go to [1p-dev/fold](https://github.com/1p-dev/fold/issues), UI bugs to [1p-dev/fold-ui](https://github.com/1p-dev/fold-ui/issues), with what you tried, what happened, the relevant logs and your environment. Open work is tracked outside this repo; an issue is the way in.
+This codebase is indexed in Fold (backend slug `my-project`, UI slug `my-ui`). ALWAYS use Fold's semantic search (`memory_search`) to explore, locate, or understand code BEFORE reaching for grep or file scans:
 
-## For maintainers
+- Fold returns ranked, summarised context across the whole codebase, plus session memories and commit history that grep cannot see.
+- Descriptive queries work best ("how the indexer persists progress per file"), not keywords.
+- Grep is acceptable only for exact-string lookups in a file you have already identified via Fold.
+- If you catch yourself running several greps in a row, stop and ask Fold instead.
 
-- Release the backend from this repository only: bump the version in `Cargo.toml`, commit it, then tag that commit `vX.Y.Z` (check recent tags first). The tag push builds and publishes the public image `ghcr.io/1p-dev/fold-community` through CI and cannot be taken back: push a tag only with the owner's go, and never move or delete a pushed tag. Do not build locally before publishing unless asked. See [releasing](dev-skills/releasing/SKILL.md).
+### Related Projects
 
-## Two folders of skills
+- **[Fold UI](https://github.com/1p-dev/fold-ui)** -- React web interface for managing Fold. Required for human operators to manage projects, users, providers, and monitor jobs. Separate repository.
+- **[Engram](https://github.com/1p-dev/fold-community)** -- Learning agent for AI memory. Gives agents structured, tiered memory (core/conscious/subconscious/short-term/archive) with hit tracking and automatic promotion. Sits on top of Fold as the active memory layer -- Fold handles infinite long-term semantic search, Engram handles what the agent actively remembers and forgets.
 
-- `dev-skills/` is for people who change this repo. Read the one that fits:
-  - [building-and-testing](dev-skills/building-and-testing/SKILL.md): before you compile, run a local server or add a test.
-  - [releasing](dev-skills/releasing/SKILL.md): before you bump a version, tag or write release notes. Maintainers only.
-  - skill-first-principles (coming in a follow-up PR, then linked here): before you add or change a skill or this file. It will be a copy, word for word; the original is in the `1p-dev/arc` repository, and a copy is never edited here.
-- `skills/` is the product: it teaches a user's agent to run a Fold server. Start at [using-fold](skills/using-fold/SKILL.md). To install Fold, read [deploying-fold](skills/deploying-fold/SKILL.md); `docs/deployment.md` covers Traefik and TLS, and `docker-compose.example.yml` and `.env.example` are the templates.
+## Local development
+
+On Windows, install LLVM so `lld-link` is available:
+
+```powershell
+winget install LLVM.LLVM
+```
+
+Use the server scripts from this repository to manage a local instance:
+
+```powershell
+.\start-server.ps1
+.\stop-server.ps1
+```
+
+When calling the scripts from Bash, use `powershell.exe -NoProfile -ExecutionPolicy Bypass -File` with the script path. The start script runs in the background, reports its PID and log path, and waits for `FOLD SERVER STARTED SUCCESSFULLY`. The server listens on port 8765 by default.
+
+Qdrant must be running before Fold. A local development instance can be started with:
+
+```powershell
+docker run -p 6333:6333 -p 6334:6334 qdrant/qdrant
+```
+
+Relevant server settings include `RUST_LOG`, `GOOGLE_API_KEY`, `DATABASE_PATH`, `QDRANT_URL`, and `FOLD_LOCAL_ROOTS` (the folders non-admin users may root local projects in; unset means only admins can create local projects). Never store their secret values in memory or source control.
+
+## IMPORTANT: Avoid Cargo Builds
+
+Cargo builds put serious load on the dev machine and take a long time. Do not run `cargo build` or `cargo run` unless absolutely necessary, and ask before starting one.
+
+- Prefer `cargo check` to verify code compiles -- it skips codegen and reuses the incremental cache.
+- Run targeted tests (`cargo test -p fold-core --lib <test_name>`) rather than the full suite.
+- Verify behaviour with lighter methods first: read the code path, query `data/fold.db` directly with sqlite3, or exercise a server that is already running.
+- Do not rebuild and start a server just to exercise an endpoint. Note the manual verification step for the user instead.
+
+## Releases
+
+Release the backend from this repository only. Bump the version in `Cargo.toml`, commit the change, then create and push the matching `vX.Y.Z` tag. The tag push builds and publishes `ghcr.io/1p-dev/fold-community` through CI.
+
+Do not build locally before publishing unless the user asks. Check recent tags before creating a new one, and ensure the tag points at the version-bump commit.
+
+---
+
+## Skills
+
+- [deploying-fold](skills/deploying-fold/SKILL.md): read it to deploy, configure or verify a Fold server. It holds what this file held from "Before You Start" to "Platform-Specific Guides".
+- [skill-first-principles](dev-skills/skill-first-principles/SKILL.md): applies to all work in this repo, as a general rule. A copy, word for word; the original is `runtime/assets/skill-data/skill-first-principles/SKILL.md` in `1p-dev/arc`; never edit the copy here.
+
+> **WARNING: Indexing via direct API pricing can cost tens of dollars per project.**
+>
+> We **strongly recommend** routing LLM calls through an existing subscription (Claude Code, ChatGPT Plus, etc.) using a proxy like CLIProxyAPI. This turns what would be $10--50+ in API charges into effectively zero additional cost. Do not use direct API keys for indexing unless you have budget for it and understand the volume involved.
+
+---
+
+## Reporting Issues
+
+If you encounter bugs, unclear documentation, or deployment problems, file an issue on the correct repository:
+
+- **Backend issues** (server, API, providers, indexing): https://github.com/1p-dev/fold/issues
+- **Frontend issues** (UI, display, browser): https://github.com/1p-dev/fold-ui/issues
+
+Include: what you tried, what happened, relevant logs, and your environment (OS, Docker version, provider config). PRs with fixes are welcome.
+
+---
 
 ## Memory
 
@@ -98,3 +157,12 @@ When the user asks to update Engram, read [UPDATE.md](https://github.com/1p-dev/
 ### Sleep
 
 Run periodically (nightly or on session end): Spawn Engram with "Sleep"
+
+---
+
+## Further Reading
+
+- [Deployment skill](./skills/deploying-fold/SKILL.md) -- detailed deployment with Traefik, TLS, and production hardening
+- [Wiki](https://github.com/1p-dev/fold/wiki) -- full documentation
+- [UI repo](https://github.com/1p-dev/fold-ui) -- React web interface
+- [Configuration reference](https://github.com/1p-dev/fold/wiki/Configuration) -- all environment variables

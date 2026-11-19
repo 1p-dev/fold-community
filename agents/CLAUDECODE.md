@@ -82,7 +82,7 @@ If the human does not want CLIProxyAPI, offer alternatives:
 
 ### 5. Write Configuration
 
-You **can** write these files directly. Use the templates from [docker-compose.example.yml](../docker-compose.example.yml) and [.env.example](../.env.example), filling in discovered or provided keys.
+You **can** write these files directly. Use the templates from [skills/deploying-fold](../skills/deploying-fold/SKILL.md), filling in discovered or provided keys.
 
 Write `.env` and `docker-compose.yml` to the deployment directory.
 

@@ -1,43 +1,103 @@
 ---
 name: deploying-fold
-description: "Install and first-run a Fold server: decisions to make, Docker and Qdrant, embedding and LLM provider keys, first admin, and the checks to pass before adding projects. Use when a person or agent wants to deploy Fold, or a fresh install does not work. Trigger on 'deploy fold', 'install fold', 'fold setup', 'fold first run', 'fold docker'."
+description: "Deploying and first-running a Fold server: decisions to make, Qdrant and Docker, embedding and LLM providers, the compose file and .env, first run, and the verification checklist to pass before adding projects. Use when a person or agent wants to install, configure or verify a Fold server. Trigger on 'deploy fold', 'install fold', 'fold setup', 'fold first run', 'fold docker', 'fold verification checklist'."
 ---
 
 # Deploying Fold
 
-Do the steps in order. Do not add projects or start indexing until every check under "Verification checklist" passes. Once Fold runs, the other skills take over: start at [using-fold](../using-fold/SKILL.md).
+## Before You Start
 
-## Decide first (or ask your human)
+Decide (or ask your human) the following. When in doubt, go with the recommended defaults.
 
-When in doubt, take the recommended default.
+1. **Where will this run?** Local machine, VPS, or cloud. Any Linux/macOS/Windows host works.
+2. **Docker or bare metal?** Docker compose is recommended. Bare metal works but you manage Qdrant yourself.
+3. **Embedding provider?** Gemini is recommended (free tier, good quality). See [Embedding Providers](#embedding-providers).
+4. **LLM provider for indexing?** CLIProxyAPI is recommended (routes through a Claude subscription, near-free). See [LLM Provider](#llm-provider-for-indexing).
+5. **Do you want the UI?** Optional. See the [fold-ui repo](https://github.com/1p-dev/fold-ui).
+6. **Local only or web-exposed?** Fold and the UI can run locally (localhost) or be exposed on the internet. If web-exposed, use a reverse proxy (Traefik recommended). The API and UI can share a single domain -- Traefik routes static assets to the UI and API calls to Fold. Everything is secured by API token, so public exposure is safe. See [Deployment skill](../../docs/deployment.md) for Traefik config.
 
-1. **Where it runs:** a local machine, a VPS or the cloud; Linux, macOS or Windows all work.
-2. **Docker or bare metal:** Docker Compose is recommended. Bare metal works, but you manage Qdrant yourself.
-3. **Embedding provider:** Gemini is recommended (free tier, key from https://aistudio.google.com/apikey).
-4. **LLM provider for indexing:** see "Indexing cost" below.
-5. **The UI:** optional, a separate repository: [fold-ui](https://github.com/1p-dev/fold-ui).
-6. **Local only or exposed:** exposed to the internet, put Fold behind a reverse proxy (Traefik is recommended; [docs/deployment.md](../../docs/deployment.md) has the configuration). Everything is secured by API token.
+---
 
-## Install
+## Infrastructure
 
-- Qdrant (the vector database) must run before Fold. Fold connects over gRPC on 6334; the REST port 6333 is for health checks and the dashboard.
-- Start from [docker-compose.example.yml](../../docker-compose.example.yml) (image `ghcr.io/1p-dev/fold-community:latest`, Fold on port 8765) and [.env.example](../../.env.example). The compose file starts Qdrant for you and waits for it to be healthy.
-- Put at least an embedding key in `.env`: `GOOGLE_API_KEY` for Gemini. Set `ADMIN_BOOTSTRAP_TOKEN` to a random string.
-- If you use a subscription proxy for the LLM (below), add `OPENAI_COMPAT_BASE_URL`, `OPENAI_COMPAT_API_KEY` and `OPENAI_COMPAT_MODEL` to the `fold` service's environment.
-- Providers, their priority and fallback: [fold-providers](../fold-providers/SKILL.md).
+### Qdrant (Required)
 
-## Two rules about embeddings
+Qdrant is the vector database that powers semantic search. It must be running before Fold starts.
 
-- **All vectors must be 768 dimensions.** Mixing dimensions breaks search entirely.
-- **If you change the embedding provider after indexing, you must re-index everything.** Different providers produce incompatible vector spaces even at the same dimension.
+```bash
+# Standalone
+docker run -d --name qdrant --restart unless-stopped \
+  -p 6333:6333 -p 6334:6334 \
+  -v qdrant-data:/qdrant/storage \
+  qdrant/qdrant:latest
+```
 
-## Indexing cost
+Fold connects via gRPC on port 6334. The REST API on 6333 is useful for health checks and debugging.
 
-The first index of a project is extremely LLM-heavy: hundreds to thousands of calls, depending on the codebase. Later updates are much lighter. Through direct API keys it can cost tens of dollars per project. Route the LLM calls through an existing subscription with a proxy such as [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (an OpenAI-compatible endpoint, set with the `OPENAI_COMPAT_*` variables above), or use a cheap model through OpenRouter (`OPENROUTER_API_KEY`, `OPENROUTER_MODEL`). Use direct Anthropic or OpenAI keys only with a budget.
+### Ports
 
-## Several LLM providers of one type
+| Service | Default Port | Protocol | Notes |
+|---------|-------------|----------|-------|
+| Fold API | 8765 | HTTP | Main server |
+| Qdrant REST | 6333 | HTTP | Health checks, dashboard |
+| Qdrant gRPC | 6334 | gRPC | Fold connects here |
+| Fold UI | 80 (Docker) / 5173 (dev) | HTTP | Optional web interface |
 
-The `OPENAI_COMPAT_*`, `OPENROUTER_*`, `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` variables each create one provider. For several providers, including two of the same type with different models or endpoints, name each one with `LLM_PROVIDER_<LABEL>_<FIELD>`. `TYPE` is required (`anthropic`, `openai`, `openrouter`, `openai_compat` or `gemini`); `BASE_URL`, `MODEL`, `API_KEY` (optional for `openai_compat`) and `PRIORITY` follow. Fold tries providers in priority order, lowest number first, and falls back on failure.
+### Docker (Recommended)
+
+Pre-built images are available from GitHub Container Registry:
+
+```bash
+docker pull ghcr.io/1p-dev/fold-community:latest
+docker pull ghcr.io/1p-dev/fold-community-ui:latest  # optional
+```
+
+You are free to choose your own proxy setup (Traefik, nginx, Caddy) or none at all. Docker compose handles internal networking between Fold and Qdrant automatically.
+
+---
+
+## Embedding Providers
+
+**All vectors must be 768 dimensions. This is non-negotiable -- mixing dimensions breaks search entirely.**
+
+| Provider | Model | Env Var | Cost | Recommended |
+|----------|-------|---------|------|-------------|
+| **Gemini** | `gemini-embedding-001` | `GOOGLE_API_KEY` | Free tier (60 req/min) | Yes |
+| Ollama | `nomic-embed-text` | `OLLAMA_URL` | Free (local) | Budget/offline option |
+| OpenAI | `text-embedding-3-small` | `OPENAI_API_KEY` | Paid (minor) | Works well |
+
+- Gemini produces native 768-dimension vectors and has a generous free tier. Get a key at https://aistudio.google.com/apikey
+- Ollama runs locally with zero cost but needs a GPU for reasonable speed and is less accurate than Gemini.
+- OpenAI models are standardised to 768 dimensions via the API `dimensions` parameter.
+- Fold handles provider fallback automatically: Gemini > OpenAI > Ollama (by default priority).
+
+**If you change embedding provider after indexing, you must re-index everything.** Different providers produce incompatible vector spaces even at the same dimension count.
+
+---
+
+## LLM Provider (for Indexing)
+
+Fold uses LLM calls to generate summaries during indexing. The first index of a project is **extremely LLM-heavy** -- hundreds to thousands of calls depending on codebase size. After the initial index, incremental updates are much lighter.
+
+> **WARNING: Indexing via direct API pricing can cost tens of dollars per project.**
+>
+> We **strongly recommend** routing LLM calls through an existing subscription (Claude Code, ChatGPT Plus, etc.) using a proxy like CLIProxyAPI. This turns what would be $10--50+ in API charges into effectively zero additional cost. Do not use direct API keys for indexing unless you have budget for it and understand the volume involved.
+
+| Provider | Env Vars | Cost | Recommended |
+|----------|----------|------|-------------|
+| **CLIProxyAPI** | `OPENAI_COMPAT_BASE_URL`, `OPENAI_COMPAT_API_KEY`, `OPENAI_COMPAT_MODEL` | Near-free (uses existing subscription) | **Strongly recommended** |
+| OpenRouter | `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` | Varies (cheap models available) | Good alternative |
+| Ollama | Via dynamic provider config | Free (local) | Slower, less accurate |
+| Anthropic | `ANTHROPIC_API_KEY` | **Expensive at indexing volume** | Use only if budgeted |
+| OpenAI | `OPENAI_API_KEY` | **Expensive at indexing volume** | Use only if budgeted |
+
+**[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)** wraps Claude Code, Gemini CLI, ChatGPT Codex, and other AI subscriptions as an OpenAI-compatible API. It exposes a local endpoint that Fold connects to via `OPENAI_COMPAT_BASE_URL`. If you already pay for Claude Code, Gemini, or ChatGPT -- you already have what you need. This is by far the cheapest way to run Fold.
+
+Multiple providers can coexist. Fold tries them in priority order (lower number = tried first) and falls back on failure.
+
+### Dynamic provider config
+
+For advanced setups, configure multiple named providers:
 
 ```bash
 LLM_PROVIDER_PRIMARY_TYPE=openai_compat
@@ -52,7 +112,89 @@ LLM_PROVIDER_FALLBACK_MODEL=anthropic/claude-haiku-4.5
 LLM_PROVIDER_FALLBACK_PRIORITY=5
 ```
 
-## First run
+---
+
+## Quick Start
+
+### docker-compose.yml
+
+```yaml
+services:
+  fold:
+    image: ghcr.io/1p-dev/fold-community:latest
+    ports:
+      - "8765:8765"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8765
+      - DATABASE_PATH=/data/fold.db
+      - QDRANT_URL=http://qdrant:6334
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY}
+      - OPENAI_COMPAT_BASE_URL=${OPENAI_COMPAT_BASE_URL}
+      - OPENAI_COMPAT_API_KEY=${OPENAI_COMPAT_API_KEY}
+      - OPENAI_COMPAT_MODEL=${OPENAI_COMPAT_MODEL}
+      - ADMIN_BOOTSTRAP_TOKEN=${ADMIN_BOOTSTRAP_TOKEN}
+    volumes:
+      - fold-data:/data
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8765/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant-data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 2 bash -c '</dev/tcp/localhost/6333' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+volumes:
+  fold-data:
+  qdrant-data:
+```
+
+### Recommended .env
+
+```bash
+# Embeddings (Gemini -- free tier)
+GOOGLE_API_KEY=<your-gemini-api-key>
+
+# LLM (CLIProxyAPI -- routes through your subscription)
+OPENAI_COMPAT_BASE_URL=http://host.docker.internal:<cliproxy-port>
+OPENAI_COMPAT_API_KEY=anything
+OPENAI_COMPAT_MODEL=claude-sonnet-4-20250514
+
+# Admin bootstrap token (generate something random)
+ADMIN_BOOTSTRAP_TOKEN=fold-<random-string>
+
+# Optional: folders non-admin users may root local projects in, split like
+# PATH. Unset means only admins can create or relocate local projects.
+# FOLD_LOCAL_ROOTS=/data/projects
+```
+
+If not using CLIProxyAPI, replace the `OPENAI_COMPAT_*` variables with your preferred provider:
+
+```bash
+# OpenRouter alternative
+OPENROUTER_API_KEY=sk-or-...
+OPENROUTER_MODEL=anthropic/claude-haiku-4.5
+```
+
+### First Run
 
 ```bash
 docker compose up -d
@@ -65,27 +207,90 @@ curl -X POST http://localhost:8765/auth/bootstrap \
   -d '{"bootstrap_token":"fold-<your-token>","email":"admin@example.com"}'
 ```
 
-The bootstrap response returns an API token. **Save it**: every later call needs it.
+The bootstrap response returns an API token. **Save it** -- you need it for everything below.
 
-## Verification checklist
+---
 
-Replace `<TOKEN>` with the API token. Run them yourself; do not ask the human to.
+## Deployment Checklist
 
-1. **Qdrant is reachable:** `curl http://localhost:6333/healthz` returns `{"title":"qdrant - vectorass engine",...}`.
-2. **Fold health:** `curl http://localhost:8765/health` returns `{"status":"healthy","version":"..."}`.
-3. **Embedding providers:** `curl -H "Authorization: Bearer <TOKEN>" http://localhost:8765/providers/embedding` lists at least one provider with `status: "available"`. If the list is empty or every provider errors, the key is wrong or missing. Then test one: `curl -X POST -H "Authorization: Bearer <TOKEN>" http://localhost:8765/providers/embedding/<PROVIDER_ID>/test`. Fix the key before going on.
-4. **LLM providers:** the same on `/providers/llm` and `/providers/llm/<PROVIDER_ID>/test`; at least one provider must be listed.
-5. **System status:** `curl -H "Authorization: Bearer <TOKEN>" http://localhost:8765/status` returns the database, Qdrant connectivity, provider health and background job state.
+Run through this in order. Do not add projects or start indexing until every check passes.
 
-Do not add projects until all five pass: indexing with broken providers wastes time and produces incomplete results.
+### Install checklist
 
-## Guides for agent platforms
+- [ ] Docker and Docker Compose installed
+- [ ] Qdrant container running and healthy
+- [ ] Fold container running and healthy
+- [ ] `.env` configured with embedding provider key
+- [ ] `.env` configured with LLM provider
+- [ ] Admin bootstrapped, API token saved
 
-- Claude Code: [agents/CLAUDECODE.md](../../agents/CLAUDECODE.md)
-- OpenClaw: [agents/OPENCLAW.md](../../agents/OPENCLAW.md)
+### Verification checklist
 
-For another platform, follow this skill and adapt: Qdrant running, an embedding key set, an LLM provider set, Fold started.
+After Fold is running, verify each component before adding projects:
 
-## When it goes wrong
+**1. Qdrant is reachable**
 
-[fold-troubleshooting](../fold-troubleshooting/SKILL.md). Bugs in the server go to https://github.com/1p-dev/fold/issues.
+```bash
+curl http://localhost:6333/healthz
+# Expected: {"title":"qdrant - vectorass engine","version":"..."}
+```
+
+**2. Fold health check passes**
+
+```bash
+curl http://localhost:8765/health
+# Expected: {"status":"healthy","version":"..."}
+```
+
+**3. Embedding providers are configured**
+
+```bash
+curl -H "Authorization: Bearer <TOKEN>" http://localhost:8765/providers/embedding
+```
+
+You should see at least one provider listed with `status: "available"`. If the list is empty or all providers show errors, your embedding API key is wrong or missing.
+
+**Test the embedding provider:**
+
+```bash
+curl -X POST -H "Authorization: Bearer <TOKEN>" \
+  http://localhost:8765/providers/embedding/<PROVIDER_ID>/test
+```
+
+This sends a test embedding request. It should return successfully. If it fails, fix the API key before proceeding.
+
+**4. LLM providers are configured**
+
+```bash
+curl -H "Authorization: Bearer <TOKEN>" http://localhost:8765/providers/llm
+```
+
+At least one provider should be listed. Test it:
+
+```bash
+curl -X POST -H "Authorization: Bearer <TOKEN>" \
+  http://localhost:8765/providers/llm/<PROVIDER_ID>/test
+```
+
+**5. System status**
+
+```bash
+curl -H "Authorization: Bearer <TOKEN>" http://localhost:8765/status
+```
+
+This returns detailed system information including database status, Qdrant connectivity, provider health, and background job state.
+
+**Do not add projects until all five checks pass.** Indexing with broken providers wastes time and produces incomplete results.
+
+---
+
+## Platform-Specific Guides
+
+Read the guide for your agent platform:
+
+| Platform | Guide |
+|----------|-------|
+| **Claude Code** | [agents/CLAUDECODE.md](../../agents/CLAUDECODE.md) |
+| **OpenClaw** | [agents/OPENCLAW.md](../../agents/OPENCLAW.md) |
+
+If your platform is not listed, follow the generic instructions above and adapt. The core requirements are the same: Qdrant running, embedding key configured, LLM provider set, Fold started.

@@ -79,9 +79,9 @@ Create the project directory and write config files:
 mkdir -p fold && cd fold
 ```
 
-Write `.env` using the template from [.env.example](../.env.example), filling in discovered or provided keys.
+Write `.env` using the template from [skills/deploying-fold](../skills/deploying-fold/SKILL.md), filling in discovered or provided keys.
 
-Write `docker-compose.yml` using the template from [docker-compose.example.yml](../docker-compose.example.yml). If deploying with the UI as well, add:
+Write `docker-compose.yml` using the template from [skills/deploying-fold](../skills/deploying-fold/SKILL.md). If deploying with the UI as well, add:
 
 ```yaml
   fold-ui:
