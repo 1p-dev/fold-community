@@ -1,6 +1,6 @@
 # Deploying Fold Backend with OpenClaw
 
-You are an OpenClaw agent with full system access. You can install software, run Docker, configure services, and manage deployments autonomously. Read [skills/deploying-fold](../skills/deploying-fold/SKILL.md) first for provider details and configuration reference.
+You are an OpenClaw agent with full system access. You can install software, run Docker, configure services, and manage deployments autonomously. Read [AGENTS.md](../AGENTS.md) first for provider details and configuration reference. The deployment guide it used to hold is now in [skills/deploying-fold](../skills/deploying-fold/SKILL.md).
 
 **Ask your human only for:** API keys they need to generate themselves (Gemini, OpenRouter). Everything else you can handle.
 

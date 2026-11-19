@@ -1,6 +1,6 @@
 # Deploying Fold Backend with Claude Code
 
-You are a Claude Code agent helping a human deploy the Fold backend. Read [skills/deploying-fold](../skills/deploying-fold/SKILL.md) first for the full picture.
+You are a Claude Code agent helping a human deploy the Fold backend. Read [AGENTS.md](../AGENTS.md) first for the full picture. The deployment guide it used to hold is now in [skills/deploying-fold](../skills/deploying-fold/SKILL.md).
 
 **Your constraints:** You cannot install software or start system services yourself. You *can* run diagnostic commands, write configuration files, draft commands, and guide the human step by step.
 

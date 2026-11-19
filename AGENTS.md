@@ -70,11 +70,34 @@ Do not build locally before publishing unless the user asks. Check recent tags b
 ## Skills
 
 - [deploying-fold](skills/deploying-fold/SKILL.md): read it to deploy, configure or verify a Fold server. It holds what this file held from "Before You Start" to "Platform-Specific Guides".
-- [skill-first-principles](dev-skills/skill-first-principles/SKILL.md): applies to all work in this repo, as a general rule. A copy, word for word; the original is `runtime/assets/skill-data/skill-first-principles/SKILL.md` in `1p-dev/arc`; never edit the copy here.
+- [skill-first-principles](dev-skills/skill-first-principles/SKILL.md): applies to all work in this repo, as a general rule. A copy, word for word; the original is `runtime/assets/skill-data/skill-first-principles/SKILL.md` in `1p-dev/arc`.
+
+## Deployment safeguards
+
+6. **Local only or web-exposed?** Fold and the UI can run locally (localhost) or be exposed on the internet. If web-exposed, use a reverse proxy (Traefik recommended). The API and UI can share a single domain -- Traefik routes static assets to the UI and API calls to Fold. Everything is secured by API token, so public exposure is safe. See [Deployment skill](./skills/deploying-fold/SKILL.md) for Traefik config.
+
+**All vectors must be 768 dimensions. This is non-negotiable -- mixing dimensions breaks search entirely.**
+
+**If you change embedding provider after indexing, you must re-index everything.** Different providers produce incompatible vector spaces even at the same dimension count.
 
 > **WARNING: Indexing via direct API pricing can cost tens of dollars per project.**
 >
 > We **strongly recommend** routing LLM calls through an existing subscription (Claude Code, ChatGPT Plus, etc.) using a proxy like CLIProxyAPI. This turns what would be $10--50+ in API charges into effectively zero additional cost. Do not use direct API keys for indexing unless you have budget for it and understand the volume involved.
+
+```bash
+# Admin bootstrap token (generate something random)
+ADMIN_BOOTSTRAP_TOKEN=fold-<random-string>
+
+# Optional: folders non-admin users may root local projects in, split like
+# PATH. Unset means only admins can create or relocate local projects.
+# FOLD_LOCAL_ROOTS=/data/projects
+```
+
+The bootstrap response returns an API token. **Save it** -- you need it for everything below.
+
+Run through this in order. Do not add projects or start indexing until every check passes.
+
+**Do not add projects until all five checks pass.** Indexing with broken providers wastes time and produces incomplete results.
 
 ---
 
