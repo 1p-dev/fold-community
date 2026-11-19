@@ -22,7 +22,7 @@ When in doubt, take the recommended default.
 
 - Qdrant (the vector database) must run before Fold. Fold connects over gRPC on 6334; the REST port 6333 is for health checks and the dashboard.
 - Start from [docker-compose.example.yml](../../docker-compose.example.yml) (image `ghcr.io/1p-dev/fold-community:latest`, Fold on port 8765) and [.env.example](../../.env.example). The compose file starts Qdrant for you and waits for it to be healthy.
-- Put at least an embedding key in `.env`: `GOOGLE_API_KEY` for Gemini. Set `ADMIN_BOOTSTRAP_TOKEN` to something random, in the form `fold-<random-string>`.
+- Put at least an embedding key in `.env`: `GOOGLE_API_KEY` for Gemini. Set `ADMIN_BOOTSTRAP_TOKEN` to a random string.
 - If you use a subscription proxy for the LLM (below), add `OPENAI_COMPAT_BASE_URL`, `OPENAI_COMPAT_API_KEY` and `OPENAI_COMPAT_MODEL` to the `fold` service's environment.
 - Providers, their priority and fallback: [fold-providers](../fold-providers/SKILL.md).
 
