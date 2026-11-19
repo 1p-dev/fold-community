@@ -1,5 +1,14 @@
 # Fold -- Agent Deployment Guide
 
+## Read this first
+
+- This file is for everyone who works on this repo: any agent, any tool, any developer. Keep it true for all of them.
+- Keep local information out of it: nothing about one person's machine, paths, accounts or team setup. That belongs in your own tool's settings or memory.
+- Do not assume a tool. Some agents reading this will not have the tools others have.
+- This repo is large enough that you must work with a memory and code search system, such as Fold, and not from reading files alone. If you have none, stop and tell your developer: it needs setting up before you work here.
+
+This repo is medium or larger (more than 100 code files). Decided 19 November 2026; look again only if that clearly changes.
+
 Fold is a semantic memory system for development teams and AI agents. It indexes codebases, stores decisions, and retrieves full context via natural language search. Built with Rust/Axum, Qdrant vectors, and SQLite metadata.
 
 ## IMPORTANT: Search With Fold, Not Grep
