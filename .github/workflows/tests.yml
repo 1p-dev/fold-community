@@ -22,6 +22,7 @@ jobs:
     # job is a fresh Ubuntu 24.04 container with no Rust and none of the
     # hosted image's libraries, so the toolchain and the native build
     # dependencies are installed below.
+    # On our build box: if this workflow ever gains a pull_request trigger, this job needs the own-branch guard (if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository).
     runs-on: [hosted, ubuntu-24.04]
     steps:
       - uses: actions/checkout@v4

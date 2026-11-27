@@ -12,6 +12,7 @@ jobs:
   build-and-release:
     # Our build box's Docker runner, not a GitHub-hosted one: the only
     # credential is the job's own GITHUB_TOKEN.
+    # On our build box: if this workflow ever gains a pull_request trigger, this job needs the own-branch guard (if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository).
     runs-on: [hosted, ubuntu-24.04]
     permissions:
       contents: write
