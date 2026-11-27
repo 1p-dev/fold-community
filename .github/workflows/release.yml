@@ -10,7 +10,9 @@ env:
 
 jobs:
   build-and-release:
-    runs-on: ubuntu-latest
+    # Our build box's Docker runner, not a GitHub-hosted one: the only
+    # credential is the job's own GITHUB_TOKEN.
+    runs-on: [hosted, ubuntu-24.04]
     permissions:
       contents: write
       packages: write
