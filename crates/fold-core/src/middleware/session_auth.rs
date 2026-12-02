@@ -165,15 +165,21 @@ async fn validate_session(state: &AppState, session_id: &str) -> Result<SessionU
 
     // Check if expired
     if session.expires_at < chrono::Utc::now() {
-        // Clean up expired session
-        let db = state.db.clone();
-        let sid = session_id.to_string();
-        tokio::spawn(async move {
-            let _ = sqlx::query("DELETE FROM sessions WHERE id = ?")
-                .bind(&sid)
-                .execute(&db)
-                .await;
-        });
+        // Clean up expired session when the background write gate is free
+        if let Some(permit) = state.embeddings.background_write_gate().try_acquire_owned() {
+            let db = state.db.clone();
+            let sid = session_id.to_string();
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(error) = sqlx::query("DELETE FROM sessions WHERE id = ?")
+                    .bind(&sid)
+                    .execute(&db)
+                    .await
+                {
+                    tracing::warn!(%error, session_id = %sid, "Failed to delete expired session");
+                }
+            });
+        }
         return Err(Error::Unauthenticated);
     }
 
@@ -196,16 +202,22 @@ async fn validate_session(state: &AppState, session_id: &str) -> Result<SessionU
     let halfway = chrono::Utc::now() + (max_age / 2);
 
     if session.expires_at < halfway {
-        let new_expires = chrono::Utc::now() + max_age;
-        let db = state.db.clone();
-        let sid = session_id.to_string();
-        tokio::spawn(async move {
-            let _ = sqlx::query("UPDATE sessions SET expires_at = ? WHERE id = ?")
-                .bind(new_expires)
-                .bind(&sid)
-                .execute(&db)
-                .await;
-        });
+        if let Some(permit) = state.embeddings.background_write_gate().try_acquire_owned() {
+            let new_expires = chrono::Utc::now() + max_age;
+            let db = state.db.clone();
+            let sid = session_id.to_string();
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(error) = sqlx::query("UPDATE sessions SET expires_at = ? WHERE id = ?")
+                    .bind(new_expires)
+                    .bind(&sid)
+                    .execute(&db)
+                    .await
+                {
+                    tracing::warn!(%error, session_id = %sid, "Failed to extend session expiry");
+                }
+            });
+        }
     }
 
     Ok(SessionUser {

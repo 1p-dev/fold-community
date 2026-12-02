@@ -61,6 +61,8 @@ pub struct QdrantService {
 struct QdrantServiceInner {
     client: Qdrant,
     prefix: String,
+    #[cfg(feature = "test-utils")]
+    stub_search_results: Option<Vec<VectorSearchResult>>,
 }
 
 /// Search result from Qdrant
@@ -93,6 +95,28 @@ impl QdrantService {
             inner: Arc::new(QdrantServiceInner {
                 client,
                 prefix: config.collection_prefix.clone(),
+                stub_search_results: None,
+            }),
+        })
+    }
+
+    /// Build a client that answers `search` from a fixed in-memory result list
+    /// without contacting a remote Qdrant server.
+    ///
+    /// Available only to workspace tests under `test-utils`.
+    #[cfg(feature = "test-utils")]
+    pub fn new_with_stub_search(
+        config: &QdrantConfig,
+        results: Vec<VectorSearchResult>,
+    ) -> Result<Self> {
+        let client = Qdrant::from_url(&config.url)
+            .build()
+            .map_err(|e| Error::VectorStore(format!("Failed to configure Qdrant: {}", e)))?;
+        Ok(Self {
+            inner: Arc::new(QdrantServiceInner {
+                client,
+                prefix: config.collection_prefix.clone(),
+                stub_search_results: Some(results),
             }),
         })
     }
@@ -124,6 +148,8 @@ impl QdrantService {
                         inner: Arc::new(QdrantServiceInner {
                             client,
                             prefix: config.collection_prefix.clone(),
+                            #[cfg(feature = "test-utils")]
+                            stub_search_results: None,
                         }),
                     });
                 }
@@ -315,6 +341,11 @@ impl QdrantService {
         limit: usize,
         filter: Option<SearchFilter>,
     ) -> Result<Vec<VectorSearchResult>> {
+        #[cfg(feature = "test-utils")]
+        if let Some(results) = &self.inner.stub_search_results {
+            return Ok(results.iter().take(limit).cloned().collect());
+        }
+
         let collection_name = self.collection_name(project_slug);
 
         let mut builder =

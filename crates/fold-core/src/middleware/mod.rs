@@ -173,14 +173,20 @@ async fn validate_session_internal(
     let session = session.ok_or(Error::Unauthenticated)?;
 
     if session.expires_at < chrono::Utc::now() {
-        let db = state.db.clone();
-        let sid = session_id.to_string();
-        tokio::spawn(async move {
-            let _ = sqlx::query("DELETE FROM sessions WHERE id = ?")
-                .bind(&sid)
-                .execute(&db)
-                .await;
-        });
+        if let Some(permit) = state.embeddings.background_write_gate().try_acquire_owned() {
+            let db = state.db.clone();
+            let sid = session_id.to_string();
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(error) = sqlx::query("DELETE FROM sessions WHERE id = ?")
+                    .bind(&sid)
+                    .execute(&db)
+                    .await
+                {
+                    tracing::warn!(%error, session_id = %sid, "Failed to delete expired session");
+                }
+            });
+        }
         return Err(Error::Unauthenticated);
     }
 

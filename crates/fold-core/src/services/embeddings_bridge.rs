@@ -4,8 +4,9 @@
 //! for provider management, OAuth tokens, and usage tracking.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use fold_embeddings::{
     default_dimension, default_endpoint, default_model, EmbeddingCallbacks,
     EmbeddingConfig as BaseEmbeddingConfig, EmbeddingOutput, EmbeddingProviderConfig,
@@ -18,28 +19,87 @@ use crate::config::EmbeddingConfig;
 use crate::db::{
     list_enabled_embedding_providers, reconcile_embedding_provider_keys_from_env,
     record_embedding_provider_error, seed_embedding_providers_from_env,
-    update_embedding_provider_last_used, DbPool, EmbeddingProviderRow, NewProjectTokenUsage,
-    ProjectTokenUsageKind, ProjectTokenUsageOperation,
+    update_embedding_provider_last_used, BackgroundWriteGate, DbPool, EmbeddingProviderRow,
+    NewProjectTokenUsage, ProjectTokenUsageKind, ProjectTokenUsageOperation, QueuedWriteSlot,
 };
 use crate::error::{Error, Result};
 
 use super::token_usage::{estimate_tokens, normalize_token_usage, ReportedTokenUsage};
 
+/// Bounded retry backoff for background search token usage accounting when
+/// SQLite stays locked past the pool's `busy_timeout`.
+const SEARCH_USAGE_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_millis(100),
+    Duration::from_millis(500),
+    Duration::from_millis(1_500),
+];
+
+fn is_sqlite_busy_or_locked(error: &Error) -> bool {
+    match error {
+        Error::Database(sqlx::Error::PoolTimedOut) => true,
+        Error::Database(sqlx::Error::Database(db_err)) => {
+            let msg = db_err.message().to_ascii_lowercase();
+            matches!(db_err.code().as_deref(), Some("5" | "6" | "261" | "262" | "517"))
+                || msg.contains("database is locked")
+                || msg.contains("database table is locked")
+                || msg.contains("database is busy")
+        }
+        _ => false,
+    }
+}
+
 /// Database-backed callbacks for the embedding service.
 struct DbCallbacks {
     db: DbPool,
+    bg_write_gate: BackgroundWriteGate,
 }
 
 #[async_trait::async_trait]
 impl EmbeddingCallbacks for DbCallbacks {
     async fn on_provider_used(&self, provider_id: &str) {
-        let _ = update_embedding_provider_last_used(&self.db, provider_id).await;
+        // Idempotent timestamp update: drop if the background write gate is busy.
+        let Some(permit) = self.bg_write_gate.try_acquire_owned() else {
+            return;
+        };
+        let db = self.db.clone();
+        let provider_id = provider_id.to_string();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(error) = update_embedding_provider_last_used(&db, &provider_id).await {
+                warn!(
+                    %error,
+                    provider_id = %provider_id,
+                    "Failed to update embedding provider last_used_at"
+                );
+            }
+        });
     }
 
     async fn on_provider_error(&self, provider_id: &str, error: &str) {
-        // Persist per-provider failure counters so a broken provider is
-        // distinguishable from a healthy idle one via the API (issue #40).
-        let _ = record_embedding_provider_error(&self.db, provider_id, error).await;
+        // Persist per-provider failure counters in the background so provider
+        // fallback never stalls behind an active SQLite write lock (issue #40).
+        let Some(slot) = self.bg_write_gate.try_reserve_queued() else {
+            warn!(
+                provider_id,
+                "Background write queue full; dropping embedding provider error update"
+            );
+            return;
+        };
+        let db = self.db.clone();
+        let provider_id = provider_id.to_string();
+        let error_msg = error.to_string();
+        tokio::spawn(async move {
+            let Some(_permit) = slot.acquire().await else {
+                return;
+            };
+            if let Err(err) = record_embedding_provider_error(&db, &provider_id, &error_msg).await {
+                warn!(
+                    error = %err,
+                    provider_id = %provider_id,
+                    "Failed to record embedding provider error"
+                );
+            }
+        });
     }
 }
 
@@ -82,6 +142,7 @@ fn row_to_runtime_provider(row: EmbeddingProviderRow) -> RuntimeEmbeddingProvide
 pub struct EmbeddingService {
     inner: BaseEmbeddingService,
     db: Option<DbPool>,
+    bg_write_gate: BackgroundWriteGate,
 }
 
 impl EmbeddingService {
@@ -153,8 +214,11 @@ impl EmbeddingService {
             );
         }
 
-        let callbacks: Option<Arc<dyn EmbeddingCallbacks>> =
-            Some(Arc::new(DbCallbacks { db: db.clone() }));
+        let bg_write_gate = BackgroundWriteGate::default();
+        let callbacks: Option<Arc<dyn EmbeddingCallbacks>> = Some(Arc::new(DbCallbacks {
+            db: db.clone(),
+            bg_write_gate: bg_write_gate.clone(),
+        }));
 
         let inner = BaseEmbeddingService::from_providers(providers, dimension, callbacks)
             .map_err(|e| Error::Internal(e.to_string()))?;
@@ -162,6 +226,7 @@ impl EmbeddingService {
         Ok(Self {
             inner,
             db: Some(db),
+            bg_write_gate,
         })
     }
 
@@ -186,7 +251,18 @@ impl EmbeddingService {
         let inner = BaseEmbeddingService::from_config(&base_config)
             .map_err(|e| Error::Internal(e.to_string()))?;
 
-        Ok(Self { inner, db: None })
+        Ok(Self {
+            inner,
+            db: None,
+            bg_write_gate: BackgroundWriteGate::default(),
+        })
+    }
+
+    /// Shared single-writer gate for background SQLite bookkeeping writes so
+    /// queued writes occupy at most one pool connection and never starve
+    /// concurrent WAL readers.
+    pub(crate) fn background_write_gate(&self) -> BackgroundWriteGate {
+        self.bg_write_gate.clone()
     }
 
     /// Reload providers from the database.
@@ -372,6 +448,9 @@ impl EmbeddingService {
     }
 
     /// Generate one search embedding and attribute it to one canonical project ID.
+    ///
+    /// Search token accounting is dispatched in the background with bounded
+    /// retry so searches never stall behind an active SQLite write lock.
     pub async fn embed_single_for_search_for_project(
         &self,
         project_id: &str,
@@ -383,15 +462,7 @@ impl EmbeddingService {
             .embed_single_for_search_with_usage(text)
             .await
             .map_err(Self::classify)?;
-        Ok(self
-            .record_scoped_usage(
-                project_id,
-                None,
-                ProjectTokenUsageOperation::Search,
-                estimate_tokens(text),
-                output,
-            )
-            .await)
+        Ok(self.spawn_search_usage(project_id, estimate_tokens(text), output))
     }
 
     /// Generate embeddings in batches for large inputs.
@@ -430,6 +501,51 @@ impl EmbeddingService {
         } else {
             Ok(())
         }
+    }
+
+    fn spawn_search_usage<T>(
+        &self,
+        project_id: &str,
+        estimated_input: i64,
+        output: EmbeddingOutput<T>,
+    ) -> T {
+        if output.provider_used {
+            if let Some(db) = self.db.clone() {
+                let usage = normalize_token_usage(
+                    estimated_input,
+                    0,
+                    ReportedTokenUsage {
+                        input_tokens: output.usage.input_tokens,
+                        output_tokens: Some(0),
+                        total_tokens: output.usage.total_tokens,
+                    },
+                );
+                let Some(slot) = self.bg_write_gate.try_reserve_queued() else {
+                    warn!(
+                        project_id,
+                        total_tokens = usage.total_tokens,
+                        "Background write queue full; dropping search token usage event"
+                    );
+                    return output.value;
+                };
+                let project_id = project_id.to_string();
+                let recorded_at = Utc::now();
+                tokio::spawn(async move {
+                    record_search_usage_with_retry(
+                        db,
+                        slot,
+                        project_id,
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.total_tokens,
+                        usage.estimated,
+                        recorded_at,
+                    )
+                    .await;
+                });
+            }
+        }
+        output.value
     }
 
     async fn record_scoped_usage<T>(
@@ -472,6 +588,60 @@ impl EmbeddingService {
             }
         }
         output.value
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_search_usage_with_retry(
+    db: DbPool,
+    slot: QueuedWriteSlot,
+    project_id: String,
+    input_tokens: i64,
+    output_tokens: i64,
+    total_tokens: i64,
+    estimated: bool,
+    recorded_at: DateTime<Utc>,
+) {
+    for attempt in 0..=SEARCH_USAGE_RETRY_DELAYS.len() {
+        let result = {
+            let Some(_permit) = slot.acquire().await else {
+                return;
+            };
+            crate::db::record_project_token_usage(
+                &db,
+                NewProjectTokenUsage {
+                    project_id: &project_id,
+                    kind: ProjectTokenUsageKind::Semantic,
+                    operation: ProjectTokenUsageOperation::Search,
+                    job_id: None,
+                    input_tokens,
+                    output_tokens,
+                    total_tokens,
+                    estimated,
+                    recorded_at,
+                },
+            )
+            .await
+        };
+
+        match result {
+            Ok(()) => return,
+            Err(error)
+                if is_sqlite_busy_or_locked(&error)
+                    && attempt < SEARCH_USAGE_RETRY_DELAYS.len() =>
+            {
+                tokio::time::sleep(SEARCH_USAGE_RETRY_DELAYS[attempt]).await;
+            }
+            Err(error) => {
+                warn!(
+                    %error,
+                    project_id = %project_id,
+                    attempts = attempt + 1,
+                    "Failed to record project semantic token usage"
+                );
+                return;
+            }
+        }
     }
 }
 

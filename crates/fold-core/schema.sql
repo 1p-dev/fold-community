@@ -647,6 +647,7 @@ CREATE TABLE IF NOT EXISTS git_commits (
 
 CREATE INDEX IF NOT EXISTS idx_git_commits_project ON git_commits(project_id);
 CREATE INDEX IF NOT EXISTS idx_git_commits_sha ON git_commits(sha);
+CREATE INDEX IF NOT EXISTS idx_git_commits_summary_memory ON git_commits(summary_memory_id);
 
 -- ============================================================================
 -- Git Pull Requests (indexed PRs)
@@ -671,6 +672,7 @@ CREATE TABLE IF NOT EXISTS git_pull_requests (
 
 CREATE INDEX IF NOT EXISTS idx_git_pull_requests_project ON git_pull_requests(project_id);
 CREATE INDEX IF NOT EXISTS idx_git_pull_requests_state ON git_pull_requests(state);
+CREATE INDEX IF NOT EXISTS idx_git_pull_requests_memory ON git_pull_requests(memory_id);
 
 -- ============================================================================
 -- Provider OAuth States (for provider OAuth flows)

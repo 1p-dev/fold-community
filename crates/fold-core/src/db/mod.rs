@@ -19,6 +19,7 @@ mod providers;
 mod sessions;
 mod token_usage;
 mod users;
+mod write_gate;
 
 // Re-export Qdrant client (actual implementation in services)
 pub mod qdrant;
@@ -39,6 +40,7 @@ pub use providers::*;
 pub use sessions::*;
 pub use token_usage::*;
 pub use users::*;
+pub use write_gate::*;
 
 use crate::Result;
 use tracing::info;
@@ -147,6 +149,9 @@ async fn run_migrations(pool: &DbPool) {
         "ALTER TABLE jobs ADD COLUMN blocked_reason TEXT",
         "CREATE INDEX IF NOT EXISTS idx_jobs_project_status ON jobs(project_id, status)",
         "CREATE INDEX IF NOT EXISTS idx_jobs_project_status_completed_at ON jobs(project_id, status, completed_at)",
+        // Foreign-key indexes for ON DELETE SET NULL lookups when deleting memories
+        "CREATE INDEX IF NOT EXISTS idx_git_commits_summary_memory ON git_commits(summary_memory_id)",
+        "CREATE INDEX IF NOT EXISTS idx_git_pull_requests_memory ON git_pull_requests(memory_id)",
     ];
 
     for sql in &migrations {
@@ -358,5 +363,49 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(aggregate_exists, 1);
+    }
+
+    #[tokio::test]
+    async fn existing_git_tables_receive_memory_fk_index_migrations() {
+        let pool = init_pool(":memory:").await.unwrap();
+        for statement in [
+            "CREATE TABLE projects (id TEXT PRIMARY KEY)",
+            "CREATE TABLE memories (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE)",
+            "CREATE TABLE git_commits (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                sha TEXT NOT NULL,
+                message TEXT NOT NULL,
+                committed_at TEXT NOT NULL,
+                summary_memory_id TEXT REFERENCES memories(id) ON DELETE SET NULL
+            )",
+            "CREATE TABLE git_pull_requests (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                number INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                state TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                memory_id TEXT REFERENCES memories(id) ON DELETE SET NULL
+            )",
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+
+        run_migrations(&pool).await;
+
+        for index_name in [
+            "idx_git_commits_summary_memory",
+            "idx_git_pull_requests_memory",
+        ] {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
+            )
+            .bind(index_name)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(exists, 1, "expected migration to create {index_name}");
+        }
     }
 }

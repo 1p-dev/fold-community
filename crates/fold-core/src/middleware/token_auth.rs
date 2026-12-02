@@ -158,15 +158,18 @@ pub async fn require_token(
     // Validate token and get context
     let auth_context = validate_token(&state, &token).await?;
 
-    // Update last_used_at (fire and forget - don't block the request)
-    let db = state.db.clone();
-    let token_id = auth_context.token_id.clone();
-    tokio::spawn(async move {
-        let _ = sqlx::query("UPDATE api_tokens SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?")
-            .bind(&token_id)
-            .execute(&db)
-            .await;
-    });
+    // Update last_used in the background; drop if the write gate is busy so
+    // concurrent searches never occupy extra SQLite pool connections.
+    if let Some(permit) = state.embeddings.background_write_gate().try_acquire_owned() {
+        let db = state.db.clone();
+        let token_id = auth_context.token_id.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(error) = crate::db::update_api_token_last_used(&db, &token_id).await {
+                tracing::warn!(%error, token_id = %token_id, "Failed to update api_token last_used");
+            }
+        });
+    }
 
     // Inject AuthContext into request extensions
     req.extensions_mut().insert(auth_context);

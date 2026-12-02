@@ -2413,8 +2413,8 @@ Return JSON:
         // Truncate to requested limit
         results.truncate(limit);
 
-        // Update access tracking for returned results
-        self.track_search_access(&results).await;
+        // Update access tracking in the background so search never stalls on a write lock.
+        self.track_search_access(&results);
 
         Ok(results)
     }
@@ -2583,25 +2583,51 @@ Return JSON:
         Ok(links.into_iter().map(|(id,)| id).collect())
     }
 
-    /// Update access tracking for memories returned in search results.
-    async fn track_search_access(&self, results: &[MemorySearchResult]) {
+    /// Schedule background access tracking for memories returned in search results.
+    ///
+    /// Runs outside the search response path so searches never wait on SQLite's
+    /// write lock, and logs failures instead of surfacing them to callers.
+    fn track_search_access(&self, results: &[MemorySearchResult]) {
         if results.is_empty() {
             return;
         }
 
-        for result in results {
-            let _ = sqlx::query(
-                r#"
-                UPDATE memories
-                SET retrieval_count = retrieval_count + 1,
-                    last_accessed = datetime('now')
-                WHERE id = ?
-                "#,
-            )
-            .bind(&result.memory.id)
-            .execute(&self.db)
-            .await;
-        }
+        let ids: Vec<String> = results.iter().map(|r| r.memory.id.clone()).collect();
+        let Some(slot) = self.embeddings.background_write_gate().try_reserve_queued() else {
+            warn!(
+                count = ids.len(),
+                "Background write queue full; dropping search access tracking update"
+            );
+            return;
+        };
+        let db = self.db.clone();
+
+        tokio::spawn(async move {
+            let Some(_permit) = slot.acquire().await else {
+                return;
+            };
+
+            for chunk in ids.chunks(500) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let sql = format!(
+                    "UPDATE memories
+                     SET retrieval_count = COALESCE(retrieval_count, 0) + 1,
+                         last_accessed = datetime('now')
+                     WHERE id IN ({placeholders})"
+                );
+                let mut query = sqlx::query(&sql);
+                for id in chunk {
+                    query = query.bind(id);
+                }
+                if let Err(error) = query.execute(&db).await {
+                    warn!(
+                        %error,
+                        count = chunk.len(),
+                        "Failed to update search access tracking"
+                    );
+                }
+            }
+        });
     }
 
     // =========================================================================
