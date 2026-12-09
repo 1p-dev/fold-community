@@ -332,19 +332,22 @@ impl ChunkerService {
         // files, likely due to accumulated internal state in the C scanner.
         let mut parser = match self.create_parser(language) {
             Some(p) => p,
-            None => {
-                warn!(language = %language, "No tree-sitter grammar, falling back to line-based");
-                return self.chunk_lines(content);
-            }
+            None => return self.chunk_lines(content),
         };
 
-        // Set a timeout to prevent pathological grammars from running
-        // indefinitely and consuming gigabytes of memory.
-        parser.set_timeout_micros(10_000_000); // 10 seconds
-
+        // Enforce a parse timeout via progress callback to prevent pathological
+        // grammars from running indefinitely and consuming gigabytes of memory.
         debug!(language = %language, size = content.len(), "Tree-sitter parse starting");
         let parse_start = std::time::Instant::now();
-        let tree = match parser.parse(content, None) {
+        let timeout = std::time::Duration::from_secs(10);
+        let bytes = content.as_bytes();
+        let mut progress = |_: &tree_sitter::ParseState| parse_start.elapsed() >= timeout;
+        let options = tree_sitter::ParseOptions::new().progress_callback(&mut progress);
+        let tree = match parser.parse_with_options(
+            &mut |i, _| bytes.get(i..).unwrap_or_default(),
+            None,
+            Some(options),
+        ) {
             Some(t) => t,
             None => {
                 warn!(
@@ -429,52 +432,58 @@ impl ChunkerService {
 
     /// Create a tree-sitter parser for the given language
     fn create_parser(&self, language: &str) -> Option<tree_sitter::Parser> {
-        let mut parser = tree_sitter::Parser::new();
-
-        // Most grammars use the new LanguageFn API (LANGUAGE constant)
-        // Some older grammars use the old Language API (language() function)
-        let result = match language.to_lowercase().as_str() {
+        let ts_language: tree_sitter::Language = match language.to_lowercase().as_str() {
             // Systems languages
-            "rust" => parser.set_language(&tree_sitter_rust::LANGUAGE.into()),
-            "c" => parser.set_language(&tree_sitter_c::LANGUAGE.into()),
-            "cpp" | "c++" | "cc" | "cxx" => parser.set_language(&tree_sitter_cpp::LANGUAGE.into()),
-            "zig" => parser.set_language(&tree_sitter_zig::LANGUAGE.into()),
+            "rust" => tree_sitter_rust::LANGUAGE.into(),
+            "c" => tree_sitter_c::LANGUAGE.into(),
+            "cpp" | "c++" | "cc" | "cxx" => tree_sitter_cpp::LANGUAGE.into(),
+            "zig" => tree_sitter_zig::LANGUAGE.into(),
             // JVM languages
-            "java" => parser.set_language(&tree_sitter_java::LANGUAGE.into()),
-            "kotlin" | "kt" => parser.set_language(&tree_sitter_kotlin_ng::LANGUAGE.into()),
-            "scala" => parser.set_language(&tree_sitter_scala::LANGUAGE.into()),
+            "java" => tree_sitter_java::LANGUAGE.into(),
+            "kotlin" | "kt" => tree_sitter_kotlin_ng::LANGUAGE.into(),
+            "scala" => tree_sitter_scala::LANGUAGE.into(),
             // .NET languages
-            "csharp" | "cs" | "c#" => parser.set_language(&tree_sitter_c_sharp::LANGUAGE.into()),
+            "csharp" | "cs" | "c#" => tree_sitter_c_sharp::LANGUAGE.into(),
             // Scripting languages
-            "python" | "py" => parser.set_language(&tree_sitter_python::LANGUAGE.into()),
-            "ruby" | "rb" => parser.set_language(&tree_sitter_ruby::LANGUAGE.into()),
-            "php" => parser.set_language(&tree_sitter_php::LANGUAGE_PHP.into()),
-            "lua" => parser.set_language(&tree_sitter_lua::LANGUAGE.into()),
-            "elixir" | "ex" | "exs" => parser.set_language(&tree_sitter_elixir::LANGUAGE.into()),
-            "bash" | "sh" | "shell" | "zsh" => {
-                parser.set_language(&tree_sitter_bash::LANGUAGE.into())
-            }
+            "python" | "py" => tree_sitter_python::LANGUAGE.into(),
+            "ruby" | "rb" => tree_sitter_ruby::LANGUAGE.into(),
+            "php" => tree_sitter_php::LANGUAGE_PHP.into(),
+            "lua" => tree_sitter_lua::LANGUAGE.into(),
+            "elixir" | "ex" | "exs" => tree_sitter_elixir::LANGUAGE.into(),
+            "bash" | "sh" | "shell" | "zsh" => tree_sitter_bash::LANGUAGE.into(),
             // Web languages
-            "typescript" | "ts" => {
-                parser.set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
-            }
-            "tsx" => parser.set_language(&tree_sitter_typescript::LANGUAGE_TSX.into()),
-            "javascript" | "js" => parser.set_language(&tree_sitter_javascript::LANGUAGE.into()),
-            "jsx" => parser.set_language(&tree_sitter_javascript::LANGUAGE.into()), // JSX uses same grammar
-            "html" | "htm" => parser.set_language(&tree_sitter_html::LANGUAGE.into()),
-            "css" | "scss" | "sass" => parser.set_language(&tree_sitter_css::LANGUAGE.into()),
+            "typescript" | "ts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            "javascript" | "js" | "jsx" => tree_sitter_javascript::LANGUAGE.into(),
+            "html" | "htm" => tree_sitter_html::LANGUAGE.into(),
+            "css" | "scss" | "sass" => tree_sitter_css::LANGUAGE.into(),
             // Mobile languages
-            "swift" => parser.set_language(&tree_sitter_swift::LANGUAGE.into()),
+            "swift" => tree_sitter_swift::LANGUAGE.into(),
             // Other
-            "go" | "golang" => parser.set_language(&tree_sitter_go::LANGUAGE.into()),
+            "go" | "golang" => tree_sitter_go::LANGUAGE.into(),
             // Data/config formats
-            "json" => parser.set_language(&tree_sitter_json::LANGUAGE.into()),
-            "toml" => parser.set_language(&tree_sitter_toml_ng::LANGUAGE.into()),
-            "yaml" | "yml" => parser.set_language(&tree_sitter_yaml::LANGUAGE.into()),
-            _ => return None,
+            "json" => tree_sitter_json::LANGUAGE.into(),
+            "toml" => tree_sitter_toml_ng::LANGUAGE.into(),
+            "yaml" | "yml" => tree_sitter_yaml::LANGUAGE.into(),
+            _ => {
+                warn!(
+                    language = %language,
+                    "No tree-sitter grammar wired for language, falling back to line-based"
+                );
+                return None;
+            }
         };
 
-        result.ok()?;
+        let mut parser = tree_sitter::Parser::new();
+        if let Err(err) = parser.set_language(&ts_language) {
+            warn!(
+                language = %language,
+                abi_version = ts_language.abi_version(),
+                error = %err,
+                "Failed to load tree-sitter grammar, falling back to line-based"
+            );
+            return None;
+        }
         Some(parser)
     }
 
@@ -1508,6 +1517,63 @@ Use it like this.
                 "chunk ends at line {} but the file has {}",
                 chunk.end_line,
                 total_lines
+            );
+        }
+    }
+
+    /// Every language wired in `create_parser` must load a tree-sitter parser
+    /// and extract AST chunks rather than silently falling back to line-based
+    /// chunking (which happened when ABI 15 grammars were rejected by 0.24).
+    #[test]
+    fn all_wired_languages_use_tree_sitter_not_line_fallback() {
+        let service = ChunkerService::new();
+        let samples: &[(&str, &str)] = &[
+            ("rust", "fn greet(name: &str) {\n    let msg = format!(\"hi {name}\");\n    println!(\"{msg}\");\n}\n"),
+            ("c", "int add(int a, int b) {\n    int sum = a + b;\n    return sum;\n}\n"),
+            ("cpp", "int add(int a, int b) {\n    int sum = a + b;\n    return sum;\n}\n"),
+            ("zig", "pub fn add(a: i32, b: i32) i32 {\n    const sum = a + b;\n    return sum;\n}\n"),
+            ("java", "public class Greeter {\n    public String greet() {\n        return \"hi\";\n    }\n}\n"),
+            ("kotlin", "class Greeter {\n    fun greet(): String {\n        return \"hi\"\n    }\n}\n"),
+            ("scala", "class Greeter {\n  def greet(): String = {\n    \"hi\"\n  }\n}\n"),
+            ("csharp", "using System;\n\nnamespace Demo;\n\npublic class Greeter\n{\n    public string Greet()\n    {\n        return \"hi\";\n    }\n}\n"),
+            ("python", "def greet(name):\n    msg = f\"hi {name}\"\n    return msg\n"),
+            ("ruby", "def greet(name)\n  msg = \"hi #{name}\"\n  msg\nend\n"),
+            ("php", "<?php\nfunction greet($name) {\n    $msg = \"hi \" . $name;\n    return $msg;\n}\n"),
+            ("lua", "function greet(name)\n  local msg = \"hi \" .. name\n  return msg\nend\n"),
+            ("elixir", "defmodule Greeter do\n  def greet(name) do\n    \"hi #{name}\"\n  end\nend\n"),
+            ("bash", "greet() {\n  local name=\"$1\"\n  echo \"hi $name\"\n}\n"),
+            ("typescript", "function greet(name: string): string {\n  const msg = \"hi \" + name;\n  return msg;\n}\n"),
+            ("tsx", "function App(): JSX.Element {\n  const label = \"hi\";\n  return <div>{label}</div>;\n}\n"),
+            ("javascript", "function greet(name) {\n  const msg = \"hi \" + name;\n  return msg;\n}\n"),
+            ("jsx", "function App() {\n  const label = \"hi\";\n  return <div>{label}</div>;\n}\n"),
+            ("html", "<div>\n  <h1>Hello</h1>\n  <p>World</p>\n</div>\n"),
+            ("css", ".card {\n  color: black;\n  padding: 8px;\n}\n"),
+            ("swift", "func greet(name: String) -> String {\n    let msg = \"hi \\(name)\"\n    return msg\n}\n"),
+            ("go", "package main\n\nfunc greet(name string) string {\n\tmsg := \"hi \" + name\n\treturn msg\n}\n"),
+            ("json", "{\n  \"name\": \"fold\",\n  \"version\": 1\n}\n"),
+            ("toml", "[package]\nname = \"fold\"\nversion = \"0.6.1\"\n"),
+            ("yaml", "service:\n  name: fold\n  port: 8765\n"),
+        ];
+
+        for &(lang, code) in samples {
+            assert_eq!(
+                service.select_strategy(lang),
+                ChunkStrategy::TreeSitter,
+                "{lang}: expected TreeSitter strategy"
+            );
+            assert!(
+                service.create_parser(lang).is_some(),
+                "{lang}: create_parser returned None (grammar ABI mismatch?)"
+            );
+            let chunks = service.chunk(code, lang);
+            assert!(
+                !chunks.is_empty(),
+                "{lang}: expected at least one AST chunk"
+            );
+            assert!(
+                chunks.iter().all(|c| c.node_type != "lines"),
+                "{lang}: fell back to line-based chunking (got {:?})",
+                chunks.iter().map(|c| &c.node_type).collect::<Vec<_>>()
             );
         }
     }

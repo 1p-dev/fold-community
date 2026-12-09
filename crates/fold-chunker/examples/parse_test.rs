@@ -15,11 +15,17 @@ fn main() {
         .expect("Failed to set language");
 
     // Timeout: 5 seconds
-    parser.set_timeout_micros(5_000_000);
-
     println!("Parsing with 5s timeout...");
     let start = std::time::Instant::now();
-    match parser.parse(&content, None) {
+    let timeout = std::time::Duration::from_secs(5);
+    let bytes = content.as_bytes();
+    let mut progress = |_: &tree_sitter::ParseState| start.elapsed() >= timeout;
+    let options = tree_sitter::ParseOptions::new().progress_callback(&mut progress);
+    match parser.parse_with_options(
+        &mut |i, _| bytes.get(i..).unwrap_or_default(),
+        None,
+        Some(options),
+    ) {
         Some(tree) => {
             let elapsed = start.elapsed();
             println!(
