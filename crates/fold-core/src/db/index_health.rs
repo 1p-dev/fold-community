@@ -874,6 +874,8 @@ mod tests {
             error_details: Vec::new(),
             errors_previously_known: usize::from(snapshot.contains("src/flaky.rs")),
             large_files: Vec::new(),
+            summary_reuse_hits: 0,
+            summary_reuse_misses: 0,
         };
         assert!(result.only_known_failures());
         assert!(!result.errors_should_fail_job());

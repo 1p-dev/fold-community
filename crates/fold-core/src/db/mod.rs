@@ -152,6 +152,8 @@ async fn run_migrations(pool: &DbPool) {
         // Foreign-key indexes for ON DELETE SET NULL lookups when deleting memories
         "CREATE INDEX IF NOT EXISTS idx_git_commits_summary_memory ON git_commits(summary_memory_id)",
         "CREATE INDEX IF NOT EXISTS idx_git_pull_requests_memory ON git_pull_requests(memory_id)",
+        // Expression index for cross-project file summary reuse by source content hash
+        "CREATE INDEX IF NOT EXISTS idx_memories_meta_content_hash ON memories(json_extract(metadata, '$.content_hash'))",
     ];
 
     for sql in &migrations {

@@ -623,6 +623,18 @@ pub struct IndexResult {
     /// whoever raised the cap can see what they bought (#43).
     #[serde(default)]
     pub large_files: Vec<LargeFileCost>,
+    /// Files whose LLM summaries were reused across projects.
+    #[serde(default)]
+    pub summary_reuse_hits: usize,
+    /// Files that missed reuse and called the LLM.
+    #[serde(default)]
+    pub summary_reuse_misses: usize,
+}
+
+#[derive(Default)]
+struct ReuseCounters {
+    hits: AtomicUsize,
+    misses: AtomicUsize,
 }
 
 impl IndexResult {
@@ -1130,6 +1142,8 @@ impl IndexerService {
             error_details: Vec::new(),
             errors_previously_known: 0,
             large_files: Vec::new(),
+            summary_reuse_hits: 0,
+            summary_reuse_misses: 0,
         };
 
         // Find all matching files
@@ -1255,6 +1269,7 @@ impl IndexerService {
         // Use atomic counters for thread-safe stats
         let indexed_count = Arc::new(AtomicUsize::new(0));
         let skipped_count = Arc::new(AtomicUsize::new(0));
+        let reuse_counters = Arc::new(ReuseCounters::default());
         let error_count = Arc::new(AtomicUsize::new(0));
         let known_error_count = Arc::new(AtomicUsize::new(0));
         let processed_count = Arc::new(AtomicUsize::new(0));
@@ -1277,6 +1292,7 @@ impl IndexerService {
             .for_each_concurrent(self.concurrency_limit, |(_, file_path)| {
                 let indexed_count = Arc::clone(&indexed_count);
                 let skipped_count = Arc::clone(&skipped_count);
+                let reuse_counters = Arc::clone(&reuse_counters);
                 let error_count = Arc::clone(&error_count);
                 let known_error_count = Arc::clone(&known_error_count);
                 let previously_failed = Arc::clone(&previously_failed);
@@ -1321,6 +1337,7 @@ impl IndexerService {
                             checkpoint.as_ref(),
                             Some(&cancel),
                             git_dates.as_deref(),
+                            Some(reuse_counters.as_ref()),
                         )
                         .await
                     {
@@ -1397,6 +1414,8 @@ impl IndexerService {
         // Extract final counts
         stats.indexed_files = indexed_count.load(Ordering::Relaxed);
         stats.skipped_files = skipped_count.load(Ordering::Relaxed);
+        stats.summary_reuse_hits = reuse_counters.hits.load(Ordering::Relaxed);
+        stats.summary_reuse_misses = reuse_counters.misses.load(Ordering::Relaxed);
         stats.errors = error_count.load(Ordering::Relaxed);
         stats.errors_previously_known = known_error_count.load(Ordering::Relaxed);
         stats.error_details = std::mem::take(&mut *error_details.lock().unwrap());
@@ -1482,6 +1501,23 @@ impl IndexerService {
 
         let duration = (Utc::now() - start_time).num_milliseconds() as f64 / 1000.0;
         stats.duration_seconds = duration;
+
+        info!(
+            project = %project.slug,
+            job_id = %job_id,
+            reuse_hits = stats.summary_reuse_hits,
+            reuse_misses = stats.summary_reuse_misses,
+            "Summary reuse totals"
+        );
+        self.log_to_job(
+            job_id,
+            LogLevel::Info,
+            &format!(
+                "Summary reuse totals: reuse_hits={} reuse_misses={}",
+                stats.summary_reuse_hits, stats.summary_reuse_misses
+            ),
+        )
+        .await;
 
         info!(
             project = %project.slug,
@@ -1679,7 +1715,7 @@ impl IndexerService {
     ) -> Result<bool> {
         let _file_permit = self.acquire_file_slot().await;
         self.index_file_inner(
-            file_path, project, root, author, force, job_id, checkpoint, None, None,
+            file_path, project, root, author, force, job_id, checkpoint, None, None, None,
         )
         .await
     }
@@ -1700,6 +1736,7 @@ impl IndexerService {
         checkpoint: Option<&IndexJobCheckpoint>,
         cancel: Option<&CancellationFlag>,
         git_dates: Option<&HashMap<String, fold_git::GitFileDates>>,
+        reuse_counters: Option<&ReuseCounters>,
     ) -> Result<bool> {
         // Index only a regular file reached without following a symlink.
         // Every path to the indexer passes through here (the walk, the
@@ -2058,11 +2095,50 @@ impl IndexerService {
             return Ok(false);
         }
 
-        // Generate summary using LLM. When the provider trips the error-count
-        // circuit breaker mid-pass, WAIT for recovery instead of failing the
-        // file: a transient 30s outage otherwise cascades — every remaining
-        // file in the walk fails instantly and the whole pass is wasted
-        // (observed live: 7,456 files failed in under a minute).
+        // Unified chunk-first indexing: chunk → reuse existing LLM summaries by
+        // content hash + language if available, otherwise wait for LLM and
+        // summarise → embed & store fresh chunks/vectors/links for this project.
+        let result = self
+            .index_file_chunked(
+                &content,
+                &rel_path,
+                &language,
+                &memory_id,
+                &content_hash_value,
+                file_path,
+                root,
+                project,
+                author,
+                force,
+                job_id,
+                git_dates,
+                cancel,
+                reuse_counters,
+            )
+            .await;
+
+        if matches!(&result, Err(Error::Llm(_))) {
+            self.record_llm_failure();
+        }
+
+        if result.is_ok() {
+            Self::record_checkpoint(checkpoint, &rel_path, &content_hash_value).await?;
+        }
+        result
+    }
+
+    /// Wait for LLM availability and apply the adaptive throttle gate before
+    /// making LLM calls on a summary-reuse miss. Returns `Ok(None)` if cancelled.
+    async fn wait_for_llm_slot(
+        &self,
+        rel_path: &str,
+        cancel: Option<&CancellationFlag>,
+    ) -> Result<Option<(bool, std::time::Instant)>> {
+        // When the provider trips the error-count circuit breaker mid-pass,
+        // WAIT for recovery instead of failing the file: a transient 30s outage
+        // otherwise cascades — every remaining file in the walk fails instantly
+        // and the whole pass is wasted (observed live: 7,456 files failed in
+        // under a minute).
         if !self.llm.is_available().await {
             const AVAILABILITY_PATIENCE_SECS: u64 = 300;
             const POLL_SECS: u64 = 5;
@@ -2074,7 +2150,7 @@ impl IndexerService {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(POLL_SECS)).await;
                 if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 if self.llm.is_available().await {
                     break;
@@ -2091,41 +2167,9 @@ impl IndexerService {
         // Slowdown gate: waits out an error-burst pause; true = half speed.
         let half_speed = self.throttle_gate().await;
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            return Ok(false);
+            return Ok(None);
         }
-        let llm_work_start = std::time::Instant::now();
-
-        // Unified chunk-first indexing: chunk → summarise each chunk → synthesise overall summary.
-        // Every file goes through this path so the LLM sees the full content, never a truncated snippet.
-        let result = self
-            .index_file_chunked(
-                &content,
-                &rel_path,
-                &language,
-                &memory_id,
-                &content_hash_value,
-                file_path,
-                root,
-                project,
-                author,
-                job_id,
-                git_dates,
-                cancel,
-            )
-            .await;
-
-        if matches!(&result, Err(Error::Llm(_))) {
-            self.record_llm_failure();
-        }
-        if half_speed {
-            // Half speed: idle for as long as the file took to process
-            tokio::time::sleep(llm_work_start.elapsed()).await;
-        }
-
-        if result.is_ok() {
-            Self::record_checkpoint(checkpoint, &rel_path, &content_hash_value).await?;
-        }
-        result
+        Ok(Some((half_speed, std::time::Instant::now())))
     }
 
     async fn record_checkpoint(
@@ -2597,9 +2641,11 @@ impl IndexerService {
         root: &Path,
         project: &Project,
         author: Option<&str>,
+        force: bool,
         job_id: &str,
         git_dates: Option<&HashMap<String, fold_git::GitFileDates>>,
         cancel: Option<&CancellationFlag>,
+        reuse_counters: Option<&ReuseCounters>,
     ) -> Result<bool> {
         let file_rss_start = process_memory_mb().unwrap_or(0.0);
         let file_start = std::time::Instant::now();
@@ -2699,6 +2745,64 @@ impl IndexerService {
             "MEMORY_PROFILE: after chunking"
         );
 
+        // Reuse existing LLM summaries across projects when an identical file
+        // (same source content hash, language, and chunk line ranges) is already indexed.
+        let chunk_ranges: Vec<(i32, i32)> = code_chunks
+            .iter()
+            .map(|c| (c.start_line as i32, c.end_line as i32))
+            .collect();
+        let reused = if !force {
+            self.memory_service
+                .find_reusable_file_summary(
+                    content_hash_value,
+                    language,
+                    &chunk_ranges,
+                    &project.id,
+                    rel_path,
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    warn!(file = %rel_path, error = %e, "Summary reuse lookup failed; summarising");
+                    None
+                })
+        } else {
+            None
+        };
+        let reused_summary = reused.is_some();
+        if reused_summary {
+            if let Some(c) = reuse_counters {
+                c.hits.fetch_add(1, Ordering::Relaxed);
+            }
+            info!(
+                project = %project.slug,
+                job_id = %job_id,
+                file = %rel_path,
+                chunks = total_chunks,
+                "Summary reuse hit"
+            );
+        } else {
+            if let Some(c) = reuse_counters {
+                c.misses.fetch_add(1, Ordering::Relaxed);
+            }
+            info!(
+                project = %project.slug,
+                job_id = %job_id,
+                file = %rel_path,
+                chunks = total_chunks,
+                force,
+                "Summary reuse miss, summarising with LLM"
+            );
+        }
+
+        let llm_slot = if !reused_summary {
+            match self.wait_for_llm_slot(rel_path, cancel).await? {
+                Some(slot) => Some(slot),
+                None => return Ok(false),
+            }
+        } else {
+            None
+        };
+
         // Step 2: LLM summarises the chunks. Summaries dominate per-file wall
         // time, so chunks are batched into one prompt per chunk_summary_batch
         // sections. The local buffer feeds a process-wide semaphore shared by
@@ -2742,8 +2846,11 @@ impl IndexerService {
         // When the whole file fits in one batch (most files), a single
         // combined call returns the section summaries AND the file-level
         // summary, removing the separate summarize_large_file round-trip.
-        let mut combined_file_summary: Option<crate::models::CodeSummary> = None;
-        let chunk_summaries: Vec<(String, String)> = if batches.len() == 1 {
+        let mut combined_file_summary: Option<crate::models::CodeSummary> =
+            reused.as_ref().map(|r| r.file_summary.clone());
+        let chunk_summaries: Vec<(String, String)> = if let Some(reused) = reused {
+            reused.chunk_summaries
+        } else if batches.len() == 1 {
             let contents = &batches[0].1;
             let combined = {
                 let _summary_permit = self.acquire_summary_slot().await;
@@ -2955,18 +3062,30 @@ impl IndexerService {
                 "MEMORY_PROFILE: after file summary stored + embedded"
             );
 
-            // Auto-link
+            // Auto-link (skip LLM link suggestions on reused files so a hit makes zero LLM calls)
             if let Some(ref linker) = self.linker {
-                match linker
-                    .auto_link_for_indexing_job(
-                        &project.id,
-                        &project.slug,
-                        &memory.id,
-                        0.70,
-                        job_id,
-                    )
-                    .await
-                {
+                let link_result = if reused_summary {
+                    linker
+                        .auto_link_without_llm_for_indexing_job(
+                            &project.id,
+                            &project.slug,
+                            &memory.id,
+                            0.70,
+                            job_id,
+                        )
+                        .await
+                } else {
+                    linker
+                        .auto_link_for_indexing_job(
+                            &project.id,
+                            &project.slug,
+                            &memory.id,
+                            0.70,
+                            job_id,
+                        )
+                        .await
+                };
+                match link_result {
                     Ok(result) => {
                         info!(
                             memory_id = %memory.id,
@@ -3158,6 +3277,11 @@ impl IndexerService {
             project_hashes.insert(rel_path.to_string(), content_hash_value.to_string());
         }
 
+        if let Some((true, llm_work_start)) = llm_slot {
+            // Half speed: idle for as long as the file took to process
+            tokio::time::sleep(llm_work_start.elapsed()).await;
+        }
+
         Ok(true)
     }
 
@@ -3286,6 +3410,8 @@ mod tests {
             error_details: Vec::new(),
             errors_previously_known: 0,
             large_files: Vec::new(),
+            summary_reuse_hits: 0,
+            summary_reuse_misses: 0,
         }
     }
 

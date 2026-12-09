@@ -58,11 +58,17 @@ pub struct QdrantService {
     inner: Arc<QdrantServiceInner>,
 }
 
+#[cfg(feature = "test-utils")]
+type StubCollections =
+    std::sync::RwLock<HashMap<String, HashMap<String, HashMap<String, Value>>>>;
+
 struct QdrantServiceInner {
     client: Qdrant,
     prefix: String,
     #[cfg(feature = "test-utils")]
     stub_search_results: Option<Vec<VectorSearchResult>>,
+    #[cfg(feature = "test-utils")]
+    stub_collections: Option<StubCollections>,
 }
 
 /// Search result from Qdrant
@@ -96,6 +102,7 @@ impl QdrantService {
                 client,
                 prefix: config.collection_prefix.clone(),
                 stub_search_results: None,
+                stub_collections: None,
             }),
         })
     }
@@ -117,6 +124,24 @@ impl QdrantService {
                 client,
                 prefix: config.collection_prefix.clone(),
                 stub_search_results: Some(results),
+                stub_collections: None,
+            }),
+        })
+    }
+
+    /// Build a test client that records upserted point IDs per collection so
+    /// indexing + search + project deletion tests run without a Qdrant server.
+    #[cfg(feature = "test-utils")]
+    pub fn new_stub_store(config: &QdrantConfig) -> Result<Self> {
+        let client = Qdrant::from_url(&config.url)
+            .build()
+            .map_err(|e| Error::VectorStore(format!("Failed to configure Qdrant: {}", e)))?;
+        Ok(Self {
+            inner: Arc::new(QdrantServiceInner {
+                client,
+                prefix: config.collection_prefix.clone(),
+                stub_search_results: None,
+                stub_collections: Some(std::sync::RwLock::new(HashMap::new())),
             }),
         })
     }
@@ -150,6 +175,8 @@ impl QdrantService {
                             prefix: config.collection_prefix.clone(),
                             #[cfg(feature = "test-utils")]
                             stub_search_results: None,
+                            #[cfg(feature = "test-utils")]
+                            stub_collections: None,
                         }),
                     });
                 }
@@ -188,6 +215,11 @@ impl QdrantService {
     /// deleted and recreated with the correct dimension.
     pub async fn create_collection(&self, project_slug: &str, dimension: usize) -> Result<()> {
         let collection_name = self.collection_name(project_slug);
+        #[cfg(feature = "test-utils")]
+        if let Some(ref cols) = self.inner.stub_collections {
+            cols.write().unwrap().entry(collection_name).or_default();
+            return Ok(());
+        }
 
         // Check if collection exists
         let exists = self
@@ -261,6 +293,11 @@ impl QdrantService {
     /// Delete a collection.
     pub async fn delete_collection(&self, project_slug: &str) -> Result<()> {
         let collection_name = self.collection_name(project_slug);
+        #[cfg(feature = "test-utils")]
+        if let Some(ref cols) = self.inner.stub_collections {
+            cols.write().unwrap().remove(&collection_name);
+            return Ok(());
+        }
 
         let exists = self
             .inner
@@ -307,6 +344,15 @@ impl QdrantService {
         }
 
         let collection_name = self.collection_name(project_slug);
+        #[cfg(feature = "test-utils")]
+        if let Some(ref cols) = self.inner.stub_collections {
+            let mut guard = cols.write().unwrap();
+            let col = guard.entry(collection_name).or_default();
+            for (id, _, payload) in points {
+                col.insert(id, payload);
+            }
+            return Ok(());
+        }
 
         let qdrant_points: Vec<PointStruct> = points
             .into_iter()
@@ -344,6 +390,22 @@ impl QdrantService {
         #[cfg(feature = "test-utils")]
         if let Some(results) = &self.inner.stub_search_results {
             return Ok(results.iter().take(limit).cloned().collect());
+        }
+        #[cfg(feature = "test-utils")]
+        if let Some(ref cols) = self.inner.stub_collections {
+            let guard = cols.read().unwrap();
+            let Some(col) = guard.get(&self.collection_name(project_slug)) else {
+                return Ok(vec![]);
+            };
+            return Ok(col
+                .iter()
+                .take(limit)
+                .map(|(id, payload)| VectorSearchResult {
+                    id: id.clone(),
+                    score: 1.0,
+                    payload: payload.clone(),
+                })
+                .collect());
         }
 
         let collection_name = self.collection_name(project_slug);
@@ -399,6 +461,15 @@ impl QdrantService {
         }
 
         let collection_name = self.collection_name(project_slug);
+        #[cfg(feature = "test-utils")]
+        if let Some(ref cols) = self.inner.stub_collections {
+            if let Some(col) = cols.write().unwrap().get_mut(&collection_name) {
+                for id in ids {
+                    col.remove(&id);
+                }
+            }
+            return Ok(());
+        }
 
         let point_ids: Vec<PointId> = ids.into_iter().map(PointId::from).collect();
 

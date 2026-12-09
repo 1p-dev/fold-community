@@ -74,7 +74,7 @@ impl LinkerService {
         memory_id: &str,
         min_confidence: f64,
     ) -> Result<LinkingResult> {
-        self.auto_link_with_indexing_job(project_id, project_slug, memory_id, min_confidence, None)
+        self.auto_link_with_indexing_job(project_id, project_slug, memory_id, min_confidence, None, true)
             .await
     }
 
@@ -87,14 +87,21 @@ impl LinkerService {
         min_confidence: f64,
         job_id: &str,
     ) -> Result<LinkingResult> {
-        self.auto_link_with_indexing_job(
-            project_id,
-            project_slug,
-            memory_id,
-            min_confidence,
-            Some(job_id),
-        )
-        .await
+        self.auto_link_with_indexing_job(project_id, project_slug, memory_id, min_confidence, Some(job_id), true)
+            .await
+    }
+
+    /// Auto-link using semantic and path signals only (no LLM calls), used for reused summaries.
+    pub async fn auto_link_without_llm_for_indexing_job(
+        &self,
+        project_id: &str,
+        project_slug: &str,
+        memory_id: &str,
+        min_confidence: f64,
+        job_id: &str,
+    ) -> Result<LinkingResult> {
+        self.auto_link_with_indexing_job(project_id, project_slug, memory_id, min_confidence, Some(job_id), false)
+            .await
     }
 
     async fn auto_link_with_indexing_job(
@@ -104,6 +111,7 @@ impl LinkerService {
         memory_id: &str,
         min_confidence: f64,
         indexing_job_id: Option<&str>,
+        include_llm: bool,
     ) -> Result<LinkingResult> {
         let memory = self
             .memory
@@ -125,8 +133,8 @@ impl LinkerService {
             all_suggestions.extend(path_suggestions);
         }
 
-        // 3. Find LLM-suggested links (if LLM available)
-        if self.llm.is_available().await {
+        // 3. Find LLM-suggested links (if LLM available and enabled)
+        if include_llm && self.llm.is_available().await {
             let llm_suggestions = self
                 .find_llm_links(&memory, project_id, project_slug, indexing_job_id)
                 .await?;

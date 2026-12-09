@@ -154,6 +154,8 @@ CREATE TABLE IF NOT EXISTS memories (
 CREATE INDEX IF NOT EXISTS idx_memories_project ON memories(project_id);
 CREATE INDEX IF NOT EXISTS idx_memories_hash ON memories(content_hash);
 CREATE INDEX IF NOT EXISTS idx_memories_file ON memories(project_id, file_path);
+CREATE INDEX IF NOT EXISTS idx_memories_meta_content_hash
+    ON memories(json_extract(metadata, '$.content_hash'));
 
 -- ============================================================================
 -- Client-reported skipped files (upload model, issue #44)

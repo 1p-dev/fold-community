@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 use crate::db::{self, DbPool};
 use crate::error::{Error, Result};
 use crate::models::{
-    Memory, MemoryCreate, MemorySearchResult, MemorySource, MemoryType, MemoryUpdate,
+    CodeSummary, Memory, MemoryCreate, MemorySearchResult, MemorySource, MemoryType, MemoryUpdate,
     SKIP_MARKER_CONTENT, SKIP_MARKER_REASONS,
 };
 
@@ -56,6 +56,25 @@ fn skip_marker_reason_tests(column: &str) -> Vec<String> {
 
 const COMMIT_HALF_LIFE_DAYS: f64 = 180.0;
 const COMMIT_STRENGTH_WEIGHT: f64 = 0.08;
+
+/// Reusable LLM outputs extracted from an existing indexed file in any project.
+#[derive(Debug, Clone)]
+pub struct ReusedFileSummary {
+    pub file_summary: CodeSummary,
+    pub chunk_summaries: Vec<(String, String)>,
+}
+
+/// True when `row.content` still matches the `content_hash` recorded when the
+/// indexer wrote it. Rejects rows whose summary text was edited after indexing.
+fn summary_content_matches_hash(row: &Memory) -> bool {
+    let (Some(content), Some(expected_hash)) = (row.content.as_deref(), row.content_hash.as_deref())
+    else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(content.as_bytes());
+    hex::encode(hasher.finalize()) == expected_hash
+}
 
 /// Per-project result of the read-only missing-vector scan (issue #42):
 /// what a heal job would touch, reported before anything is spent.
@@ -1353,6 +1372,144 @@ Return JSON:
         Ok(row.map(|(hash, version)| (hash, version.map(|v| v.max(0) as u32))))
     }
 
+    /// Look up reusable LLM summaries across all projects by source content
+    /// hash, language, and exact chunk line ranges (any `index_version`).
+    ///
+    /// Uses `idx_memories_meta_content_hash` to find the newest source file
+    /// holding a complete set of non-empty summaries for `expected_chunk_ranges`,
+    /// then loads only that file's rows and verifies both chunk line boundaries
+    /// and summary integrity (`sha256(content) == content_hash`).
+    pub async fn find_reusable_file_summary(
+        &self,
+        content_hash: &str,
+        language: &str,
+        expected_chunk_ranges: &[(i32, i32)],
+        exclude_project_id: &str,
+        exclude_file_path: &str,
+    ) -> Result<Option<ReusedFileSummary>> {
+        let expected_chunks = expected_chunk_ranges.len();
+        if expected_chunks == 0 {
+            return Ok(None);
+        }
+        let expected_i64 = expected_chunks as i64;
+
+        let source: Option<(String, String)> = sqlx::query_as(
+            r#"
+            SELECT project_id, file_path
+            FROM memories
+            WHERE json_extract(metadata, '$.content_hash') = ?
+              AND type = 'codebase'
+              AND source = 'file'
+              AND file_path IS NOT NULL
+              AND NOT (project_id = ? AND file_path = ?)
+              AND COALESCE(language, '') = ?
+              AND content IS NOT NULL AND trim(content) != '' AND trim(content) != ?
+              AND COALESCE(json_extract(metadata, '$.raw_content'), 0) != 1
+              AND COALESCE(json_extract(metadata, '$.index_failed'), 0) != 1
+            GROUP BY project_id, file_path
+            HAVING COUNT(DISTINCT json_extract(metadata, '$.chunk_index')) = ?
+               AND MAX(COALESCE(json_extract(metadata, '$.chunk_index'), -1)) < ?
+               AND (? = 1 OR MAX(COALESCE(json_extract(metadata, '$.is_file_summary'), 0)) = 1)
+            ORDER BY MAX(updated_at) DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(content_hash)
+        .bind(exclude_project_id)
+        .bind(exclude_file_path)
+        .bind(language)
+        .bind(SKIP_MARKER_CONTENT)
+        .bind(expected_i64)
+        .bind(expected_i64)
+        .bind(expected_i64)
+        .fetch_optional(&self.db)
+        .await?;
+
+        let Some((src_project, src_path)) = source else {
+            return Ok(None);
+        };
+
+        let rows: Vec<Memory> = sqlx::query_as(
+            "SELECT * FROM memories WHERE project_id = ? AND file_path = ? \
+             AND json_extract(metadata, '$.content_hash') = ? ORDER BY updated_at DESC",
+        )
+        .bind(&src_project)
+        .bind(&src_path)
+        .bind(content_hash)
+        .fetch_all(&self.db)
+        .await?;
+
+        let mut sentinel: Option<(&Memory, Value)> = None;
+        let mut chunks: HashMap<usize, &Memory> = HashMap::with_capacity(expected_chunks);
+        for row in &rows {
+            if row.is_index_skip_marker() {
+                continue;
+            }
+            let Some(meta) = row
+                .metadata
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            else {
+                continue;
+            };
+            if meta.get("is_file_summary").and_then(Value::as_bool) == Some(true) {
+                sentinel.get_or_insert((row, meta));
+            } else if let Some(idx) = meta.get("chunk_index").and_then(Value::as_u64) {
+                chunks.entry(idx as usize).or_insert(row);
+            }
+        }
+
+        let mut chunk_summaries = Vec::with_capacity(expected_chunks);
+        for (i, &(line_start, line_end)) in expected_chunk_ranges.iter().enumerate() {
+            let Some(r) = chunks.get(&i) else {
+                return Ok(None);
+            };
+            if r.line_start != Some(line_start)
+                || r.line_end != Some(line_end)
+                || !summary_content_matches_hash(r)
+            {
+                return Ok(None);
+            }
+            chunk_summaries.push((
+                r.title.clone().unwrap_or_default(),
+                r.content.clone().unwrap_or_default(),
+            ));
+        }
+
+        let lang = (!language.is_empty()).then(|| language.to_string());
+        let file_summary = if let Some((s, meta)) = sentinel {
+            if !summary_content_matches_hash(s) {
+                return Ok(None);
+            }
+            CodeSummary {
+                title: s.title.clone().unwrap_or_default(),
+                summary: s.content.clone().unwrap_or_default(),
+                keywords: s.keywords_vec(),
+                tags: s.tags_vec(),
+                language: lang,
+                created_date: meta
+                    .get("original_date")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+            }
+        } else {
+            let (title, summary) = chunk_summaries[0].clone();
+            CodeSummary {
+                title,
+                summary,
+                keywords: Vec::new(),
+                tags: Vec::new(),
+                language: lang,
+                created_date: None,
+            }
+        };
+
+        Ok(Some(ReusedFileSummary {
+            file_summary,
+            chunk_summaries,
+        }))
+    }
+
     /// Get a memory without updating access tracking (for internal use).
     async fn get_without_tracking(
         &self,
@@ -1465,9 +1622,18 @@ Return JSON:
         let project = crate::db::get_project(&self.db, project_id).await?;
         let project_root = std::path::PathBuf::from(&project.root_path);
 
-        // Determine if this is an agent memory and whether it uses fold/ storage
+        // Determine if this is an agent memory and whether it uses fold/ storage.
+        // Only agent memories may be updated; file and git memories are managed
+        // by the indexer (matching MCP execute_memory_update and preventing
+        // user edits to indexed summaries from leaking across projects).
         let source = existing.source.as_deref().unwrap_or("agent");
-        let is_agent_memory = !matches!(source, "file" | "git");
+        if source != "agent" {
+            return Err(Error::Validation(format!(
+                "Cannot update {} memory. Only agent memories can be updated. File and git memories are managed by the indexer.",
+                source
+            )));
+        }
+        let is_agent_memory = true;
         let uses_fold_storage = is_agent_memory && project.is_local();
 
         // Get current content based on storage location

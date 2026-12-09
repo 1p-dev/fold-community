@@ -638,8 +638,8 @@ async fn get_memory(
 ///
 /// PUT /projects/:project_id/memories/:memory_id
 ///
-/// For agent memories, this updates both SQLite metadata and the fold/ file.
-/// For file/git memories, this updates SQLite only.
+/// Only agent memories may be updated; file and git memories are managed by
+/// the indexer and rejected by `MemoryService::update`.
 #[axum::debug_handler]
 async fn update_memory(
     State(state): State<AppState>,
