@@ -411,7 +411,7 @@ async fn handle_gitlab_webhook(
 /// A rejection is the sender's problem (a stale hook registration with an
 /// old secret, a wrong token, a project that never enabled webhooks), so it
 /// must never read as a server error. Before this every rejection was a
-/// silent 500: on production-host a stale second hook on one repo produced 179 ERROR
+/// silent 500: in production a stale second hook on one repo produced 179 ERROR
 /// lines a day with no reason anywhere in fold's own logs.
 fn reject(
     provider: &str,

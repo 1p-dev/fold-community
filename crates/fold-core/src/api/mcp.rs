@@ -2284,7 +2284,7 @@ The skill includes five scripts:
 
 It also provides a structured workspace layout with directories for concepts, conversations, sessions, dictations, and temporal snapshots.
 
-**For OpenClaw agents** (or other agents with skill support): install the `fold-memory` skill from `skills/fold-memory/` in the Fold repository (https://github.com/1p-dev/fold). The skill is designed for OpenClaw but works with any agent that has filesystem access.
+**For OpenClaw agents** (or other agents with skill support): install the `fold-memory` skill from `skills/fold-memory/` in the Fold repository (https://github.com/1p-dev/fold-community). The skill is designed for OpenClaw but works with any agent that has filesystem access.
 
 **For other agents**: copy the relevant sections from `skills/fold-memory/SKILL.md` into your agent instructions file. The key sections are Memory Architecture, Workspace Layout, and Agent Bootstrap Integration."#,
         slug = slug,
@@ -2450,7 +2450,7 @@ Before configuring your agent, **ask the user** which mode they prefer:
 >
 > **Option A: Alongside your existing memory** -- use Fold's MCP tools (`memory_search`, `memory_add`, `memory_list`) as a supplementary semantic search and memory layer. This is the simplest setup.
 >
-> **Option B: Replace your memory system** -- adopt the `fold-memory` skill, which provides a complete three-layer memory architecture (hot/warm/cold), recall and remember scripts, and a structured workspace layout. Designed for OpenClaw agents but works with any agent that has filesystem access. The skill is available at `skills/fold-memory/` in the Fold repository (https://github.com/1p-dev/fold).
+> **Option B: Replace your memory system** -- adopt the `fold-memory` skill, which provides a complete three-layer memory architecture (hot/warm/cold), recall and remember scripts, and a structured workspace layout. Designed for OpenClaw agents but works with any agent that has filesystem access. The skill is available at `skills/fold-memory/` in the Fold repository (https://github.com/1p-dev/fold-community).
 >
 > Which would you prefer?
 

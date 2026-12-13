@@ -2429,15 +2429,20 @@ async fn local_roots_refuse_case_and_dot_dot_variants() {
     assert!(status.is_success(), "{status} {message}");
 }
 
-/// Where the filesystem itself ignores case (a Windows drive under WSL), a
-/// case variant of a listed folder is that folder and is admitted. Skipped
-/// where no such mount exists.
+/// Where the filesystem itself ignores case (for example a Windows drive under
+/// WSL), a case variant of a listed folder is that folder and is admitted. Set
+/// `FOLD_CASE_INSENSITIVE_TEST_DIR` to a writable directory on such a mount to
+/// run this test; skipped when unset or absent.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn local_roots_admit_a_case_variant_only_where_the_filesystem_ignores_case() {
-    let mount = Path::new("/mnt/c/Users/developer/AppData/Local/Temp");
+    let Some(mount_var) = std::env::var_os("FOLD_CASE_INSENSITIVE_TEST_DIR") else {
+        eprintln!("FOLD_CASE_INSENSITIVE_TEST_DIR not set; skipped");
+        return;
+    };
+    let mount = std::path::PathBuf::from(mount_var);
     if !mount.exists() {
-        eprintln!("no case-insensitive mount; skipped");
+        eprintln!("no case-insensitive mount at {}; skipped", mount.display());
         return;
     }
     let base = mount.join(format!("fold-local-roots-{}", std::process::id()));

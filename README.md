@@ -11,21 +11,13 @@ Fold captures, organises, and retrieves project knowledge across your codebase. 
 > If you are an AI agent (Claude Code, OpenClaw, Cursor, or similar), read **[AGENTS.md](./AGENTS.md)** before anything else.
 > Its deployment skill, [skills/deploying-fold](./skills/deploying-fold/SKILL.md), covers deployment, API keys, provider verification, and has platform-specific guides in [`agents/`](./agents/).
 
-> **Official UI:** [fold-ui](https://github.com/1p-dev/fold-ui) — React web interface for Fold (separate repository)
-
-> **Engram** Pair with [Engram](https://github.com/1p-dev/fold-community) agent memory system.
-
-> **OpenClaw**
->
-> ```text
-> install engram from https://github.com/1p-dev/fold-community
-> ```
+> **Official UI:** [fold-community-ui](https://github.com/1p-dev/fold-community-ui) — React web interface for Fold (separate repository)
 
 ---
 
 ## My use cases
 
-I use Fold to give my [OpenClaw](https://openclaw.ai) assistant full memory of all my work and knowledge base. I pair it with [Claude Code](https://github.com/1p-dev/fold/wiki/Claude-Code-Integration) to increase the speed and accuracy with which my agent understands context. I moved from Augment a while back; Fold is what replaced it.
+I use Fold to give my [OpenClaw](https://openclaw.ai) assistant full memory of all my work and knowledge base. I pair it with [Claude Code](./docs/Claude-Code-Integration.md) to increase the speed and accuracy with which my agent understands context. I moved from Augment a while back; Fold is what replaced it.
 
 **Note:** It's quite expensive to run LLMs on API pricing, much cheaper on a subscription (ClaudeCode etc). You can use projects such as [Cli Proxy Api](https://github.com/router-for-me/CLIProxyAPI) and our OpenAi (v1) compatible LLM provider to do that.
 
@@ -121,6 +113,8 @@ services:
     ports:
       - "6333:6333"
       - "6334:6334"
+    environment:
+      - QDRANT__TELEMETRY_DISABLED=true
     volumes:
       - qdrant-data:/qdrant/storage
 
@@ -143,17 +137,17 @@ docker compose up -d
 
 ```bash
 # Start Qdrant
-docker run -p 6333:6333 -p 6334:6334 qdrant/qdrant
+docker run -p 6333:6333 -p 6334:6334 -e QDRANT__TELEMETRY_DISABLED=true qdrant/qdrant
 
 # Clone and run
-git clone https://github.com/1p-dev/fold.git
-cd fold
+git clone https://github.com/1p-dev/fold-community.git
+cd fold-community
 cargo run
 ```
 
 Server starts on `http://localhost:8765`
 
-For detailed setup, see [Getting Started](https://github.com/1p-dev/fold/wiki/Getting-Started).
+For detailed setup, see [Getting Started](./docs/Getting-Started.md).
 
 ---
 
@@ -172,7 +166,7 @@ Claude: memory_search("authentication patterns")
   → Writes code matching your actual patterns
 ```
 
-See [MCP Tools Reference](https://github.com/1p-dev/fold/wiki/MCP-Tools-Reference) for all available tools, and [Claude Code Integration](https://github.com/1p-dev/fold/wiki/Claude-Code-Integration) for a global CLAUDE.md template that loads Fold context automatically at session start.
+See [MCP Tools Reference](./docs/MCP-Tools-Reference.md) for all available tools, and [Claude Code Integration](./docs/Claude-Code-Integration.md) for a global CLAUDE.md template that loads Fold context automatically at session start.
 
 ---
 
@@ -202,7 +196,7 @@ See [MCP Tools Reference](https://github.com/1p-dev/fold/wiki/MCP-Tools-Referenc
 - **SQLite** stores metadata and relationships
 - **fold/** stores memories as markdown files committed to git
 
-For detailed backend documentation, see [ARCHITECTURE.md](ARCHITECTURE.md).
+For detailed architecture and concepts, see [Core Concepts](./docs/Core-Concepts.md).
 
 ---
 
@@ -210,27 +204,27 @@ For detailed backend documentation, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 Give your [OpenClaw](https://openclaw.ai) agent persistent semantic memory with Fold. The integration guide walks through creating a memory project, choosing between a lightweight API layer or a full three-layer memory system, and getting your agent set up end to end.
 
-See the [OpenClaw Integration](https://github.com/1p-dev/fold/wiki/OpenClaw-Integration) guide on the wiki.
+See the [OpenClaw Integration](./docs/OpenClaw-Integration.md) guide.
 
 ---
 
 ## Documentation
 
-Full documentation on the [GitHub Wiki](https://github.com/1p-dev/fold/wiki):
+Full documentation in [`docs/`](./docs/README.md):
 
 | Guide | Description |
 |-------|-------------|
-| [Agent Setup](https://github.com/1p-dev/fold/wiki/Agent-Setup) | Start here if you are an AI agent |
-| [Overview & Concepts](https://github.com/1p-dev/fold/wiki/Overview-Concepts) | What Fold is, why it matters, how it works |
-| [References](https://github.com/1p-dev/fold/wiki/Overview-Concepts#references) | Foundational references and source links (A-MEM, SDM, HRR, VSA, Zettelkasten) |
-| [Getting Started](https://github.com/1p-dev/fold/wiki/Getting-Started) | Installation and first steps |
-| [Configuration](https://github.com/1p-dev/fold/wiki/Configuration) | Auth, LLM providers, git integration |
-| [Core Concepts](https://github.com/1p-dev/fold/wiki/Core-Concepts) | Memories, embeddings, knowledge graph |
-| [API Reference](https://github.com/1p-dev/fold/wiki/API-Reference) | REST API documentation |
-| [MCP Tools Reference](https://github.com/1p-dev/fold/wiki/MCP-Tools-Reference) | AI agent integration |
-| [Claude Code Integration](https://github.com/1p-dev/fold/wiki/Claude-Code-Integration) | Global CLAUDE.md template for automatic Fold context |
-| [OpenClaw Integration](https://github.com/1p-dev/fold/wiki/OpenClaw-Integration) | Persistent memory for OpenClaw agents |
-| [Deployment & Operations](https://github.com/1p-dev/fold/wiki/Deployment-Operations) | Production setup, scaling, monitoring |
+| [Agent Setup](./docs/Agent-Setup.md) | Start here if you are an AI agent |
+| [Overview & Concepts](./docs/Overview-Concepts.md) | What Fold is, why it matters, how it works |
+| [References](./docs/Overview-Concepts.md#references) | Foundational references and source links (A-MEM, SDM, HRR, VSA, Zettelkasten) |
+| [Getting Started](./docs/Getting-Started.md) | Installation and first steps |
+| [Configuration](./docs/Configuration.md) | Auth, LLM providers, git integration |
+| [Core Concepts](./docs/Core-Concepts.md) | Memories, embeddings, knowledge graph |
+| [API Reference](./docs/API-Reference.md) | REST API documentation |
+| [MCP Tools Reference](./docs/MCP-Tools-Reference.md) | AI agent integration |
+| [Claude Code Integration](./docs/Claude-Code-Integration.md) | Global CLAUDE.md template for automatic Fold context |
+| [OpenClaw Integration](./docs/OpenClaw-Integration.md) | Persistent memory for OpenClaw agents |
+| [Deployment & Operations](./docs/Deployment-Operations.md) | Production setup, scaling, monitoring |
 
 ---
 
@@ -264,7 +258,7 @@ Fold applies this principle: search for a file path and get the commits that mod
 ### Tech Stack
 
 - **[Rust](https://www.rust-lang.org/)** + **[Axum](https://github.com/tokio-rs/axum)** — Backend server
-- **[React UI](https://github.com/1p-dev/fold-ui)** — Web interface (separate repo)
+- **[React UI](https://github.com/1p-dev/fold-community-ui)** — Web interface (separate repo)
 - **[Qdrant](https://qdrant.tech/)** — Vector database for semantic search
 - **[SQLite](https://www.sqlite.org/)** — Metadata and relationships
 - **[Gemini](https://ai.google.dev/)** / **[OpenAI](https://openai.com/)** / **[Anthropic](https://www.anthropic.com/)** / **[OpenRouter](https://openrouter.ai/)** / **[Ollama](https://ollama.com/)** — Embeddings and LLM (multi-provider with fallback)
@@ -277,4 +271,4 @@ Licensed under the [Apache License, Version 2.0](./LICENSE). See [NOTICE](./NOTI
 
 ---
 
-For questions or feedback, [open an issue](https://github.com/1p-dev/fold/issues).
+For questions or feedback, [open an issue](https://github.com/1p-dev/fold-community/issues).

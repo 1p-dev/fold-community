@@ -37,6 +37,7 @@ If not running:
 ```bash
 docker run -d --name qdrant --restart unless-stopped \
   -p 6333:6333 -p 6334:6334 \
+  -e QDRANT__TELEMETRY_DISABLED=true \
   -v qdrant-data:/qdrant/storage \
   qdrant/qdrant:latest
 
@@ -206,10 +207,10 @@ If you hit a bug or something does not work as documented, file an issue directl
 
 ```bash
 # Backend issues (server, API, providers, indexing)
-gh issue create -R 1p-dev/fold --title "..." --body "..."
+gh issue create -R 1p-dev/fold-community --title "..." --body "..."
 
 # UI issues (display, browser, frontend)
-gh issue create -R 1p-dev/fold-ui --title "..." --body "..."
+gh issue create -R 1p-dev/fold-community-ui --title "..." --body "..."
 ```
 
 Include what you tried, what happened, relevant logs, and environment details. PRs with fixes are welcome.
@@ -218,6 +219,6 @@ Include what you tried, what happened, relevant logs, and environment details. P
 
 ## Further Reading
 
-- UI setup: https://github.com/1p-dev/fold-ui/blob/main/AGENTS.md
+- UI setup: https://github.com/1p-dev/fold-community-ui/blob/main/AGENTS.md
 - Full deployment guide with Traefik: [skills/deploying-fold/SKILL.md](../skills/deploying-fold/SKILL.md)
-- Wiki: https://github.com/1p-dev/fold/wiki
+- Documentation: [docs/README.md](../docs/README.md)

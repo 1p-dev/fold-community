@@ -2,7 +2,7 @@
 
 Deploy, configure and operate Fold instances for teams and AI agents.
 
-**Latest Documentation**: Always check [github.com/1p-dev/fold/wiki](https://github.com/1p-dev/fold/wiki) for current deployment guides and configuration options.
+**Latest Documentation**: See [`docs/`](./README.md) for current deployment guides and configuration options.
 
 # Quick Deployment
 
@@ -101,6 +101,7 @@ services:
       - ./data/qdrant:/qdrant/storage
     environment:
       - QDRANT__SERVICE__GRPC_PORT=6334
+      - QDRANT__TELEMETRY_DISABLED=true
     healthcheck:
       test: ["CMD-SHELL", "timeout 2 bash -c '</dev/tcp/localhost/6333' || exit 1"]
       interval: 10s

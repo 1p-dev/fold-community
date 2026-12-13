@@ -13,7 +13,7 @@ Decide (or ask your human) the following. When in doubt, go with the recommended
 2. **Docker or bare metal?** Docker compose is recommended. Bare metal works but you manage Qdrant yourself.
 3. **Embedding provider?** Gemini is recommended (free tier, good quality). See [Embedding Providers](#embedding-providers).
 4. **LLM provider for indexing?** CLIProxyAPI is recommended (routes through a Claude subscription, near-free). See [LLM Provider](#llm-provider-for-indexing).
-5. **Do you want the UI?** Optional. See the [fold-ui repo](https://github.com/1p-dev/fold-ui).
+5. **Do you want the UI?** Optional. See the [fold-community-ui repo](https://github.com/1p-dev/fold-community-ui).
 6. **Local only or web-exposed?** Fold and the UI can run locally (localhost) or be exposed on the internet. If web-exposed, use a reverse proxy (Traefik recommended). The API and UI can share a single domain -- Traefik routes static assets to the UI and API calls to Fold. Everything is secured by API token, so public exposure is safe. See [Deployment skill](../../docs/deployment.md) for Traefik config.
 
 ---
@@ -28,6 +28,7 @@ Qdrant is the vector database that powers semantic search. It must be running be
 # Standalone
 docker run -d --name qdrant --restart unless-stopped \
   -p 6333:6333 -p 6334:6334 \
+  -e QDRANT__TELEMETRY_DISABLED=true \
   -v qdrant-data:/qdrant/storage \
   qdrant/qdrant:latest
 ```
@@ -152,6 +153,8 @@ services:
     ports:
       - "6333:6333"
       - "6334:6334"
+    environment:
+      - QDRANT__TELEMETRY_DISABLED=true
     volumes:
       - qdrant-data:/qdrant/storage
     healthcheck:

@@ -136,7 +136,7 @@ For "what's been written recently" or "what does this author own":
   "limit": 20,
   "sort_by": "updated_at",
   "sort_dir": "desc",
-  "author": "developer",
+  "author": "alice",
   "tags": ["architecture"]
 }
 ```

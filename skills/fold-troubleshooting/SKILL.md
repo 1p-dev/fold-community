@@ -53,7 +53,7 @@ Returns `healthy` / `degraded` / `unhealthy` plus an `issues` list. Each issue i
 ### Server won't start
 
 - **`error opening db`** — `DATABASE_PATH` not writable. In Docker the data dir must be owned by uid 999. Run `chown -R 999:999 ./data`.
-- **`failed to connect to qdrant`** — Qdrant not running, or `QDRANT_URL` wrong. Start with `docker run -p 6333:6333 -p 6334:6334 qdrant/qdrant`.
+- **`failed to connect to qdrant`** — Qdrant not running, or `QDRANT_URL` wrong. Start with `docker run -p 6333:6333 -p 6334:6334 -e QDRANT__TELEMETRY_DISABLED=true qdrant/qdrant`.
 - **`invalid ADMIN_API_KEY format`** — must match `fold_<8-char-prefix>_<secret>`. Regenerate.
 - **`port already in use`** — another server on 8765. Run `srv/stop-server.ps1` first.
 

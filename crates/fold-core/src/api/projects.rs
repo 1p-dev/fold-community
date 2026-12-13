@@ -5566,7 +5566,7 @@ mod tests {
         }
         use crate::db::JobType::{IndexRepo, ReindexRepo};
 
-        // Today's shape on 1p-dev: an incremental job from July
+        // Typical production shape: an incremental job from July
         // failed one file and left no marker, then a clean full reindex
         // ran months later. Healthy, and the stale job is still reported.
         seed_health_project(&pool, "p-stale").await;
