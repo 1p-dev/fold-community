@@ -1,12 +1,26 @@
 name: Release
 
 # Builds and publishes the Fold Community container image to GHCR and creates
-# the GitHub Release on version tags (v*).
-# Dormant while the repository is private so private repos do not consume
-# billed GitHub-hosted minutes or push to private packages before cutover.
+# the GitHub Release on version tags (v*), plus a guarded workflow_dispatch
+# path for building and pushing a single versioned image tag from an ancestor
+# of origin/main (never :latest, no GitHub Release).
+# Tag pushes remain dormant while the repository is private so private repos do
+# not consume billed GitHub-hosted minutes or push to private packages before
+# cutover; workflow_dispatch is explicitly allowed while private for security
+# patch builds.
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Full 40-character commit SHA on origin/main to build
+        required: true
+        type: string
+      tag:
+        description: Suffixed image tag (e.g. 0.6.3-sec1; never latest or bare X.Y.Z)
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -17,7 +31,7 @@ env:
 
 jobs:
   build-and-release:
-    if: '!github.event.repository.private'
+    if: github.event_name == 'push' && !github.event.repository.private
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -105,3 +119,115 @@ jobs:
           # A release's own notes, when docs/releases/<tag>.md exists, come first; the list of merged pull requests follows.
           body_path: ${{ hashFiles(format('docs/releases/{0}.md', github.ref_name)) != '' && format('docs/releases/{0}.md', github.ref_name) || '' }}
           generate_release_notes: true
+
+  dispatch-image:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Validate dispatch inputs
+        id: validate
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REPO_NAME: ${{ env.IMAGE_NAME }}
+          REGISTRY_HOST: ${{ env.REGISTRY }}
+        run: |
+          if [[ ! "$INPUT_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::ref must be a full 40-character lowercase hex commit SHA"
+            exit 1
+          fi
+          if [[ "${INPUT_TAG,,}" == "latest" ]]; then
+            echo "::error::tag must never be latest"
+            exit 1
+          fi
+          if [[ ! "$INPUT_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.]+$ ]]; then
+            echo "::error::tag must be a suffixed semver matching ^[0-9]+\\.[0-9]+\\.[0-9]+-[0-9A-Za-z.]+$ (e.g. 0.6.3-sec1)"
+            exit 1
+          fi
+          repo_lc="${REPO_NAME,,}"
+          {
+            echo "ref=${INPUT_REF}"
+            echo "image_tag=${REGISTRY_HOST}/${repo_lc}:${INPUT_TAG}"
+            echo "cache_ref=${REGISTRY_HOST}/${repo_lc}:buildcache"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.validate.outputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify dispatched commit is an ancestor of origin/main
+        env:
+          INPUT_REF: ${{ steps.validate.outputs.ref }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          resolved_head="$(git rev-parse HEAD)"
+          if [[ "$resolved_head" != "$INPUT_REF" ]]; then
+            echo "::error::Checked out HEAD (${resolved_head}) does not match requested ref (${INPUT_REF})"
+            exit 1
+          fi
+          auth_b64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}" \
+            git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          unset auth_b64
+          if ! git merge-base --is-ancestor "$INPUT_REF" refs/remotes/origin/main; then
+            echo "::error::Commit ${INPUT_REF} is not an ancestor of origin/main"
+            exit 1
+          fi
+          echo "Verified ${INPUT_REF} is an ancestor of origin/main"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Refuse to overwrite an existing image tag
+        env:
+          IMAGE_TAG: ${{ steps.validate.outputs.image_tag }}
+        run: |
+          if docker buildx imagetools inspect "$IMAGE_TAG" >/dev/null 2>&1; then
+            echo "::error::Image tag ${IMAGE_TAG} already exists in GHCR; refusing to overwrite"
+            exit 1
+          fi
+          echo "Verified ${IMAGE_TAG} does not exist yet"
+
+      - name: Build image for verification
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          load: true
+          push: false
+          tags: fold:ci
+          cache-from: type=registry,ref=${{ steps.validate.outputs.cache_ref }}
+
+      - name: Verify runtime files under /app are world-readable
+        run: |
+          unreadable="$(docker run --rm --entrypoint sh fold:ci -c 'find /app \( ! -perm -0004 -o \( -type d ! -perm -0001 \) \)')"
+          if [ -n "$unreadable" ]; then
+            echo "::error::paths under /app are not world-readable (need o+r, dirs o+x):"
+            echo "$unreadable"
+            exit 1
+          fi
+          echo "every file under /app is world-readable"
+
+      - name: Build and push versioned Docker image (never latest)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.validate.outputs.image_tag }}
+          cache-from: type=registry,ref=${{ steps.validate.outputs.cache_ref }}
+          cache-to: type=registry,ref=${{ steps.validate.outputs.cache_ref }},mode=max
