@@ -1,0 +1,177 @@
+//! Integration tests for browser-cookie-only sessions (no Bearer header):
+//! - `require_auth` (`middleware/mod.rs` `validate_session_internal`) resolves `users.display_name`
+//!   so cookie-only requests succeed on `/auth/me`, protected routes (`/status`), and admin routes
+//!   (`/providers/llm`)
+//! - `require_session` (`middleware/session_auth.rs` `validate_session`) resolves `users.display_name`
+//!   so `POST /auth/logout` succeeds without a database error, deletes the session, and clears the cookie
+//! - Expired, unknown, and logged-out sessions are refused with 401; non-admin sessions get 403 on admin routes
+
+mod common;
+
+use axum::http::header::{COOKIE, SET_COOKIE};
+use axum::http::{HeaderValue, StatusCode};
+use chrono::{Duration, Utc};
+use serde_json::Value;
+
+async fn insert_session(pool: &fold_core::db::DbPool, session_id: &str, user_id: &str, expires_in: Duration) {
+    let expires = (Utc::now() + expires_in).to_rfc3339();
+    sqlx::query("INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)")
+        .bind(session_id)
+        .bind(user_id)
+        .bind(expires)
+        .execute(pool)
+        .await
+        .expect("insert session");
+}
+
+#[tokio::test]
+async fn cookie_only_session_passes_auth_me_protected_route_and_logout() {
+    let (server, pool) = common::build_test_app().await;
+    insert_session(&pool, "sess-cookie-admin", "test-user", Duration::days(1)).await;
+    let cookie = HeaderValue::from_static("fold_session=sess-cookie-admin");
+
+    // 1. /auth/me with cookie only (no Authorization header)
+    let me_resp = server
+        .get("/auth/me")
+        .add_header(COOKIE, cookie.clone())
+        .await;
+    assert_eq!(me_resp.status_code(), StatusCode::OK);
+    let me_body: Value = me_resp.json();
+    assert_eq!(me_body["id"], "test-user");
+    assert_eq!(me_body["name"], "Test User");
+    assert_eq!(me_body["roles"][0], "admin");
+
+    // 2. Protected route (/status) and admin route (/providers/llm) with cookie only
+    let status_resp = server
+        .get("/status")
+        .add_header(COOKIE, cookie.clone())
+        .await;
+    assert_eq!(status_resp.status_code(), StatusCode::OK);
+
+    let providers_resp = server
+        .get("/providers/llm")
+        .add_header(COOKIE, cookie.clone())
+        .await;
+    assert_eq!(providers_resp.status_code(), StatusCode::OK);
+
+    // 3. POST /auth/logout with cookie only (exercises require_session / session_auth.rs)
+    let logout_resp = server
+        .post("/auth/logout")
+        .add_header(COOKIE, cookie.clone())
+        .await;
+    assert_eq!(logout_resp.status_code(), StatusCode::OK);
+
+    let clear_cookie = logout_resp
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|h| h.starts_with("fold_session=") && h.to_ascii_lowercase().contains("max-age=0"));
+    assert!(clear_cookie, "logout must clear fold_session cookie");
+
+    let (remaining,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM sessions WHERE id = 'sess-cookie-admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0, "logout must delete the session row");
+
+    // 4. Same cookie must now be rejected on /auth/me
+    let after_logout = server
+        .get("/auth/me")
+        .add_header(COOKIE, cookie)
+        .await;
+    assert_eq!(after_logout.status_code(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn cookie_only_non_admin_allowed_on_me_and_logout_refused_on_admin_route() {
+    let (server, pool) = common::build_test_app().await;
+    sqlx::query(
+        r#"
+        INSERT INTO users (id, provider, subject, email, display_name, role, created_at)
+        VALUES ('u-cookie-member', 'local', 'u-cookie-member', 'member@example.com', 'Member Name', 'member', datetime('now'))
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    insert_session(
+        &pool,
+        "sess-cookie-member",
+        "u-cookie-member",
+        Duration::days(1),
+    )
+    .await;
+    let cookie = HeaderValue::from_static("fold_session=sess-cookie-member");
+
+    let me_resp = server
+        .get("/auth/me")
+        .add_header(COOKIE, cookie.clone())
+        .await;
+    assert_eq!(me_resp.status_code(), StatusCode::OK);
+    let me_body: Value = me_resp.json();
+    assert_eq!(me_body["id"], "u-cookie-member");
+    assert_eq!(me_body["name"], "Member Name");
+    assert_eq!(me_body["roles"][0], "member");
+
+    let admin_resp = server
+        .get("/providers/llm")
+        .add_header(COOKIE, cookie.clone())
+        .await;
+    assert_eq!(admin_resp.status_code(), StatusCode::FORBIDDEN);
+
+    let logout_resp = server
+        .post("/auth/logout")
+        .add_header(COOKIE, cookie)
+        .await;
+    assert_eq!(logout_resp.status_code(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn cookie_only_expired_and_unknown_sessions_refused() {
+    let (server, pool) = common::build_test_app().await;
+    insert_session(
+        &pool,
+        "sess-cookie-expired",
+        "test-user",
+        Duration::minutes(-5),
+    )
+    .await;
+
+    let expired_cookie = HeaderValue::from_static("fold_session=sess-cookie-expired");
+    assert_eq!(
+        server
+            .get("/auth/me")
+            .add_header(COOKIE, expired_cookie.clone())
+            .await
+            .status_code(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        server
+            .post("/auth/logout")
+            .add_header(COOKIE, expired_cookie)
+            .await
+            .status_code(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let unknown_cookie = HeaderValue::from_static("fold_session=sess-does-not-exist");
+    assert_eq!(
+        server
+            .get("/auth/me")
+            .add_header(COOKIE, unknown_cookie.clone())
+            .await
+            .status_code(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        server
+            .post("/auth/logout")
+            .add_header(COOKIE, unknown_cookie)
+            .await
+            .status_code(),
+        StatusCode::UNAUTHORIZED
+    );
+}

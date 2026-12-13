@@ -155,7 +155,7 @@ async fn validate_session_internal(
     struct UserRow {
         id: String,
         email: Option<String>,
-        name: Option<String>,
+        display_name: Option<String>,
         role: String,
     }
 
@@ -192,7 +192,7 @@ async fn validate_session_internal(
 
     let user: Option<UserRow> = sqlx::query_as(
         r#"
-        SELECT id, email, name, role
+        SELECT id, email, display_name, role
         FROM users
         WHERE id = ?
         "#,
@@ -206,7 +206,7 @@ async fn validate_session_internal(
     Ok(SessionUser {
         user_id: user.id,
         email: user.email,
-        name: user.name,
+        name: user.display_name,
         role: user.role,
     })
 }
