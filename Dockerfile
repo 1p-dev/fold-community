@@ -104,6 +104,7 @@ EXPOSE 8765
 #     AUTH_PROVIDER_GITHUB_TYPE=github
 #     AUTH_PROVIDER_GITHUB_CLIENT_ID=xxx
 #     AUTH_PROVIDER_GITHUB_CLIENT_SECRET=xxx
+#     AUTH_PROVIDER_GITHUB_ALLOW_NEW_USERS=false  # default: false (set true for open sign-up)
 #
 # LLM (optional, for AI features):
 #   ANTHROPIC_API_KEY     - Claude API key

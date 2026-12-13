@@ -3,7 +3,7 @@
 //! This module combines all API routes into a single router.
 //! Routes are organized by domain and apply appropriate middleware.
 
-mod auth;
+pub mod auth;
 mod events;
 pub mod files;
 pub mod groups;

@@ -772,11 +772,28 @@ pub struct TokenRefreshResult {
     pub refresh_token_expires_at: chrono::DateTime<chrono::Utc>,
 }
 
+const GITHUB_OAUTH_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+
 /// Refresh a GitHub App user access token using the refresh token.
 ///
 /// Returns new tokens and their expiry times. The caller is responsible
 /// for persisting these to the database.
 pub async fn refresh_github_token(
+    client_id: &str,
+    client_secret: &str,
+    refresh_token: &str,
+) -> Result<TokenRefreshResult> {
+    refresh_github_token_at(
+        GITHUB_OAUTH_TOKEN_URL,
+        client_id,
+        client_secret,
+        refresh_token,
+    )
+    .await
+}
+
+async fn refresh_github_token_at(
+    token_url: &str,
     client_id: &str,
     client_secret: &str,
     refresh_token: &str,
@@ -788,7 +805,7 @@ pub async fn refresh_github_token(
         .map_err(|e| Error::GitHub(format!("Failed to create HTTP client: {}", e)))?;
 
     let response = client
-        .post("https://github.com/login/oauth/access_token")
+        .post(token_url)
         .header("Accept", "application/json")
         .form(&[
             ("client_id", client_id),
@@ -846,9 +863,24 @@ pub async fn refresh_github_token(
 ///
 /// For non-GitHub accounts or accounts without expiry (legacy OAuth App tokens),
 /// returns the stored token as-is.
+///
+/// Token refresh deliberately ignores `enabled` and `allow_new_users` so project
+/// sync and repository access keep working even when GitHub web sign-in or new
+/// user sign-up is turned off.
 pub async fn get_valid_token(
     pool: &crate::db::DbPool,
     account: &crate::db::ConnectedAccount,
+) -> Result<String> {
+    get_valid_token_with_config(pool, account, crate::config(), GITHUB_OAUTH_TOKEN_URL).await
+}
+
+/// Parameterized helper for [`get_valid_token`] so tests can verify token
+/// refresh against an explicit config and local mock token endpoint.
+pub async fn get_valid_token_with_config(
+    pool: &crate::db::DbPool,
+    account: &crate::db::ConnectedAccount,
+    config: &crate::config::Config,
+    token_url: &str,
 ) -> Result<String> {
     // For non-GitHub accounts, or accounts without expiry tracking, return as-is
     if account.provider != "github" || account.token_expires_at.is_none() {
@@ -871,7 +903,6 @@ pub async fn get_valid_token(
         Error::Internal("GitHub token expired but no refresh token available".into())
     })?;
 
-    let config = crate::config();
     let github_provider = config
         .auth
         .providers
@@ -879,7 +910,8 @@ pub async fn get_valid_token(
         .find(|p| matches!(p.provider_type, crate::config::AuthProviderType::GitHub))
         .ok_or_else(|| Error::Internal("GitHub auth provider not configured".into()))?;
 
-    let result = refresh_github_token(
+    let result = refresh_github_token_at(
+        token_url,
         &github_provider.client_id,
         &github_provider.client_secret,
         refresh_token,

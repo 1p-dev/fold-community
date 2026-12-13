@@ -154,6 +154,13 @@ pub struct AuthProvider {
     pub scopes: Vec<String>,
     pub icon: Option<String>,
     pub enabled: bool,
+    /// Whether an OAuth sign-in that matches no existing user or connected
+    /// account may create a new member account.
+    ///
+    /// Configured via `AUTH_PROVIDER_{NAME}_ALLOW_NEW_USERS`. Defaults to
+    /// `false` for all provider types (GitHub, GitLab, and OIDC) so unknown
+    /// users cannot self-register unless an operator opts in explicitly.
+    pub allow_new_users: bool,
     /// GitHub App slug (e.g. "fold-g1") -- used to build install URLs.
     pub app_slug: Option<String>,
     /// GitHub App webhook secret for signature verification.
@@ -433,12 +440,21 @@ impl Config {
     ///   AUTH_PROVIDER_GOOGLE_CLIENT_ID=xxx
     ///   AUTH_PROVIDER_GOOGLE_CLIENT_SECRET=xxx
     fn parse_auth_providers() -> HashMap<String, AuthProvider> {
+        Self::parse_auth_providers_from_iter(env::vars())
+    }
+
+    /// Parse auth providers from an arbitrary key-value iterator (for testing).
+    pub fn parse_auth_providers_from_iter<I>(vars: I) -> HashMap<String, AuthProvider>
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        let env_map: HashMap<String, String> = vars.into_iter().collect();
         let mut providers = HashMap::new();
         let mut provider_names: std::collections::HashSet<String> =
             std::collections::HashSet::new();
 
         // First pass: collect all provider names
-        for (key, _) in env::vars() {
+        for key in env_map.keys() {
             if let Some(rest) = key.strip_prefix("AUTH_PROVIDER_") {
                 if let Some(idx) = rest.find('_') {
                     let name = rest[..idx].to_lowercase();
@@ -451,43 +467,52 @@ impl Config {
         for name in provider_names {
             let prefix = format!("AUTH_PROVIDER_{}_", name.to_uppercase());
 
-            let provider_type = env::var(format!("{}TYPE", prefix))
-                .ok()
+            let provider_type = env_map
+                .get(&format!("{}TYPE", prefix))
                 .and_then(|t| t.parse().ok());
 
             let Some(provider_type) = provider_type else {
                 continue;
             };
 
-            let client_id = match env::var(format!("{}CLIENT_ID", prefix)) {
-                Ok(v) => v,
-                Err(_) => continue,
+            let Some(client_id) = env_map.get(&format!("{}CLIENT_ID", prefix)).cloned() else {
+                continue;
             };
 
-            let client_secret = match env::var(format!("{}CLIENT_SECRET", prefix)) {
-                Ok(v) => v,
-                Err(_) => continue,
+            let Some(client_secret) = env_map.get(&format!("{}CLIENT_SECRET", prefix)).cloned()
+            else {
+                continue;
             };
 
-            let display_name =
-                env::var(format!("{}DISPLAY_NAME", prefix)).unwrap_or_else(|_| name.clone());
+            let display_name = env_map
+                .get(&format!("{}DISPLAY_NAME", prefix))
+                .cloned()
+                .unwrap_or_else(|| name.clone());
 
-            let issuer = env::var(format!("{}ISSUER", prefix)).ok();
+            let issuer = env_map.get(&format!("{}ISSUER", prefix)).cloned();
 
-            let scopes = env::var(format!("{}SCOPES", prefix))
-                .unwrap_or_else(|_| "openid profile email".to_string())
+            let scopes = env_map
+                .get(&format!("{}SCOPES", prefix))
+                .cloned()
+                .unwrap_or_else(|| "openid profile email".to_string())
                 .split_whitespace()
                 .map(String::from)
                 .collect();
 
-            let icon = env::var(format!("{}ICON", prefix)).ok();
+            let icon = env_map.get(&format!("{}ICON", prefix)).cloned();
 
-            let enabled = env::var(format!("{}ENABLED", prefix))
-                .map(|v| v.to_lowercase() != "false")
-                .unwrap_or(true);
+            let enabled = parse_bool(env_map.get(&format!("{}ENABLED", prefix)).cloned(), true);
 
-            let app_slug = env::var(format!("{}APP_SLUG", prefix)).ok();
-            let webhook_secret = env::var(format!("{}WEBHOOK_SECRET", prefix)).ok();
+            // OAuth/OIDC sign-in refuses unknown users by default across all
+            // provider types; operators who want open sign-up must opt in.
+            let allow_new_users_default = false;
+            let allow_new_users = parse_bool(
+                env_map.get(&format!("{}ALLOW_NEW_USERS", prefix)).cloned(),
+                allow_new_users_default,
+            );
+
+            let app_slug = env_map.get(&format!("{}APP_SLUG", prefix)).cloned();
+            let webhook_secret = env_map.get(&format!("{}WEBHOOK_SECRET", prefix)).cloned();
 
             providers.insert(
                 name.clone(),
@@ -501,6 +526,7 @@ impl Config {
                     scopes,
                     icon,
                     enabled,
+                    allow_new_users,
                     app_slug,
                     webhook_secret,
                 },
@@ -911,5 +937,79 @@ mod tests {
         assert_eq!(parse_cgroup_memory_limit("268435456\n"), Some(268_435_456));
         assert_eq!(parse_cgroup_memory_limit("max\n"), None);
         assert_eq!(parse_cgroup_memory_limit("not-a-number"), None);
+    }
+
+    #[test]
+    fn github_provider_disallows_new_users_by_default() {
+        let vars = vec![
+            ("AUTH_PROVIDER_GITHUB_TYPE".into(), "github".into()),
+            ("AUTH_PROVIDER_GITHUB_CLIENT_ID".into(), "cid".into()),
+            ("AUTH_PROVIDER_GITHUB_CLIENT_SECRET".into(), "csec".into()),
+        ];
+
+        let providers = Config::parse_auth_providers_from_iter(vars);
+        let github = providers.get("github").expect("github provider parsed");
+
+        assert!(github.enabled);
+        assert!(!github.allow_new_users);
+    }
+
+    #[test]
+    fn github_provider_allows_new_users_when_explicitly_enabled() {
+        let vars = vec![
+            ("AUTH_PROVIDER_GITHUB_TYPE".into(), "github".into()),
+            ("AUTH_PROVIDER_GITHUB_CLIENT_ID".into(), "cid".into()),
+            ("AUTH_PROVIDER_GITHUB_CLIENT_SECRET".into(), "csec".into()),
+            (
+                "AUTH_PROVIDER_GITHUB_ALLOW_NEW_USERS".into(),
+                "true".into(),
+            ),
+        ];
+
+        let providers = Config::parse_auth_providers_from_iter(vars);
+        let github = providers.get("github").expect("github provider parsed");
+
+        assert!(github.allow_new_users);
+    }
+
+    #[test]
+    fn github_provider_allow_new_users_fails_closed_on_invalid_values() {
+        for bad in ["", "maybe", "ture", "false", "0", "no"] {
+            let vars = vec![
+                ("AUTH_PROVIDER_GITHUB_TYPE".into(), "github".into()),
+                ("AUTH_PROVIDER_GITHUB_CLIENT_ID".into(), "cid".into()),
+                ("AUTH_PROVIDER_GITHUB_CLIENT_SECRET".into(), "csec".into()),
+                ("AUTH_PROVIDER_GITHUB_ALLOW_NEW_USERS".into(), bad.into()),
+            ];
+            let providers = Config::parse_auth_providers_from_iter(vars);
+            let github = providers.get("github").expect("github provider parsed");
+            assert!(
+                !github.allow_new_users,
+                "expected allow_new_users=false for value {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_github_providers_disallow_new_users_by_default_and_honour_opt_in() {
+        let vars = vec![
+            ("AUTH_PROVIDER_CORP_TYPE".into(), "oidc".into()),
+            ("AUTH_PROVIDER_CORP_CLIENT_ID".into(), "cid".into()),
+            ("AUTH_PROVIDER_CORP_CLIENT_SECRET".into(), "csec".into()),
+            ("AUTH_PROVIDER_GITLAB_TYPE".into(), "gitlab".into()),
+            ("AUTH_PROVIDER_GITLAB_CLIENT_ID".into(), "gid".into()),
+            ("AUTH_PROVIDER_GITLAB_CLIENT_SECRET".into(), "gsec".into()),
+            (
+                "AUTH_PROVIDER_GITLAB_ALLOW_NEW_USERS".into(),
+                "true".into(),
+            ),
+            ("AUTH_PROVIDER_GITLAB_ENABLED".into(), "0".into()),
+        ];
+
+        let providers = Config::parse_auth_providers_from_iter(vars);
+        assert!(!providers["corp"].allow_new_users);
+        assert!(providers["corp"].enabled);
+        assert!(providers["gitlab"].allow_new_users);
+        assert!(!providers["gitlab"].enabled);
     }
 }

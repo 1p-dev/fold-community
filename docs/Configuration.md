@@ -493,7 +493,9 @@ DECAY_STRENGTH_WEIGHT=0.0
 
 ## Authentication (OIDC)
 
-Fold uses OpenID Connect for authentication. Configure at least one provider.
+Fold uses OAuth 2.0 / OpenID Connect for authentication. Configure at least one provider.
+
+For every provider type (`github`, `gitlab`, and `oidc`), `AUTH_PROVIDER_{NAME}_ALLOW_NEW_USERS` defaults to `false`: unknown users cannot self-register unless you explicitly set `AUTH_PROVIDER_{NAME}_ALLOW_NEW_USERS=true`. Existing users and users who already linked a connected account continue to sign in without changes.
 
 ### Google
 
@@ -520,6 +522,9 @@ AUTH_PROVIDER_GITHUB_CLIENT_ID=Iv23lixxxxxxxxxx
 AUTH_PROVIDER_GITHUB_CLIENT_SECRET=your-github-secret
 AUTH_PROVIDER_GITHUB_APP_SLUG=my-fold-app
 AUTH_PROVIDER_GITHUB_ENABLED=true
+# Optional: allow brand-new users to create accounts on first sign-in via this
+# provider (off by default for all OAuth and OIDC providers).
+AUTH_PROVIDER_GITHUB_ALLOW_NEW_USERS=false
 ```
 
 **Setup:**

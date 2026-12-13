@@ -184,6 +184,14 @@ impl AuthService {
             .get_provider(&oidc_state.provider)
             .ok_or_else(|| Error::NotFound(format!("Provider {}", oidc_state.provider)))?;
 
+        if !provider.enabled {
+            let _ = self.delete_oidc_state(&oidc_state.id).await;
+            return Err(Error::PermissionDenied(format!(
+                "Sign-in provider '{}' is disabled",
+                provider.id
+            )));
+        }
+
         let redirect_uri = oidc_state
             .redirect_uri
             .as_ref()
@@ -211,7 +219,7 @@ impl AuthService {
         let user_info = self.get_user_info(provider, access_token).await?;
 
         // Create or update user
-        let user = self.upsert_user(&oidc_state.provider, &user_info).await?;
+        let user = self.upsert_user(provider, &user_info).await?;
 
         // Create session
         let session_token = nanoid::nanoid!(64);
@@ -387,14 +395,14 @@ impl AuthService {
     }
 
     /// Create or update user from provider info.
-    async fn upsert_user(&self, provider: &str, info: &UserInfo) -> Result<User> {
+    async fn upsert_user(&self, provider: &AuthProvider, info: &UserInfo) -> Result<User> {
         // Check if user exists
         let existing: Option<User> = sqlx::query_as(
             r#"
             SELECT * FROM users WHERE provider = ? AND provider_id = ?
             "#,
         )
-        .bind(provider)
+        .bind(&provider.id)
         .bind(&info.sub)
         .fetch_optional(&self.db)
         .await?;
@@ -424,6 +432,14 @@ impl AuthService {
             return Ok(user);
         }
 
+        if !provider.allow_new_users {
+            return Err(Error::PermissionDenied(format!(
+                "New user sign-up via '{}' is disabled. Ask an administrator to create your account or set AUTH_PROVIDER_{}_ALLOW_NEW_USERS=true.",
+                provider.id,
+                provider.id.to_uppercase()
+            )));
+        }
+
         // Create new user
         let username = info
             .preferred_username
@@ -443,7 +459,7 @@ impl AuthService {
             display_name: info.name.clone(),
             avatar_url: info.picture.clone(),
             role: "member".to_string(),
-            provider: Some(provider.to_string()),
+            provider: Some(provider.id.clone()),
             provider_id: Some(info.sub.clone()),
             default_project: None,
             last_active: Some(now),

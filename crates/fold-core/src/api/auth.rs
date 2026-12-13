@@ -71,7 +71,6 @@ async fn get_oidc_discovery(issuer: &str) -> Result<OidcDiscovery> {
     );
 
     let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true) // Allow self-signed certs for local dev
         .build()
         .map_err(|e| Error::Internal(format!("Failed to create HTTP client: {}", e)))?;
 
@@ -429,6 +428,14 @@ async fn login_redirect(
     Ok(Redirect::temporary(&auth_url).into_response())
 }
 
+/// Optional endpoint overrides used by integration tests to point OAuth calls
+/// at a local mock HTTP server instead of live GitHub endpoints.
+#[derive(Debug, Default, Clone)]
+pub struct OAuthEndpointOverrides {
+    pub github_token_url: Option<String>,
+    pub github_userinfo_url: Option<String>,
+}
+
 /// Handle OAuth callback from provider.
 ///
 /// GET /auth/callback/:provider?code=...&state=...
@@ -441,6 +448,19 @@ async fn oauth_callback(
     jar: CookieJar,
     Path(provider): Path<String>,
     Query(query): Query<OAuthCallbackQuery>,
+) -> Result<Response> {
+    oauth_callback_with_config(state, jar, provider, query, crate::config(), None).await
+}
+
+/// Core OAuth callback handler parameterized by config and optional test
+/// endpoints so integration tests can exercise the full callback flow offline.
+pub async fn oauth_callback_with_config(
+    state: AppState,
+    jar: CookieJar,
+    provider: String,
+    query: OAuthCallbackQuery,
+    config: &crate::config::Config,
+    endpoints: Option<&OAuthEndpointOverrides>,
 ) -> Result<Response> {
     // Check for OAuth errors
     if let Some(_error) = query.error {
@@ -484,23 +504,41 @@ async fn oauth_callback(
         return Err(Error::InvalidInput("Provider mismatch".into()));
     }
 
-    let config = crate::config();
     let provider_config = config
         .auth
         .providers
         .get(&provider)
         .ok_or_else(|| Error::NotFound(format!("Auth provider: {}", provider)))?;
 
+    // Honour AUTH_PROVIDER_{NAME}_ENABLED on the callback too so an in-flight
+    // OAuth state cannot complete after the provider is switched off.
+    if !provider_config.enabled {
+        let _ = sqlx::query("DELETE FROM oauth_states WHERE id = ?")
+            .bind(&oauth_state.id)
+            .execute(&state.db)
+            .await;
+        tracing::warn!(
+            provider = %provider,
+            "OAuth callback rejected: auth provider is disabled"
+        );
+        return Err(Error::PermissionDenied(format!(
+            "Sign-in provider '{}' is disabled",
+            provider
+        )));
+    }
+
     // Exchange code for tokens
     let token_result = exchange_code_for_tokens(
         provider_config,
         &code,
         &format!("{}/auth/callback/{}", config.server.public_url, provider),
+        endpoints,
     )
     .await?;
 
     // Fetch user info from provider
-    let user_info = fetch_user_info(provider_config, &token_result.access_token).await?;
+    let user_info =
+        fetch_user_info(provider_config, &token_result.access_token, endpoints).await?;
 
     // GitHub App: installation_id comes from the callback query
     let installation_id = query.installation_id;
@@ -539,8 +577,8 @@ async fn oauth_callback(
         return Ok(axum::response::Html(html).into_response());
     }
 
-    // Standard login flow: create or update user
-    let user_id = upsert_user(&state, &provider, &user_info).await?;
+    // Standard login flow: find existing user or create one if allowed
+    let user_id = upsert_user(&state, provider_config, &user_info).await?;
 
     // Also store as a connected account for repo access (GitHub/GitLab)
     if matches!(
@@ -1492,16 +1530,16 @@ async fn exchange_code_for_tokens(
     provider: &crate::config::AuthProvider,
     code: &str,
     redirect_uri: &str,
+    endpoints: Option<&OAuthEndpointOverrides>,
 ) -> Result<TokenExchangeResult> {
     let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true) // Allow self-signed certs for local dev
         .build()
         .map_err(|e| Error::Internal(format!("Failed to create HTTP client: {}", e)))?;
 
     let token_url = match provider.provider_type {
-        crate::config::AuthProviderType::GitHub => {
-            "https://github.com/login/oauth/access_token".to_string()
-        }
+        crate::config::AuthProviderType::GitHub => endpoints
+            .and_then(|e| e.github_token_url.clone())
+            .unwrap_or_else(|| "https://github.com/login/oauth/access_token".to_string()),
         crate::config::AuthProviderType::GitLab => {
             let issuer = provider.issuer.as_deref().unwrap_or("https://gitlab.com");
             format!("{}/oauth/token", issuer)
@@ -1582,15 +1620,17 @@ async fn exchange_code_for_tokens(
 async fn fetch_user_info(
     provider: &crate::config::AuthProvider,
     access_token: &str,
+    endpoints: Option<&OAuthEndpointOverrides>,
 ) -> Result<OAuthUserInfo> {
     let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true) // Allow self-signed certs for local dev
         .build()
         .map_err(|e| Error::Internal(format!("Failed to create HTTP client: {}", e)))?;
 
     let (url, auth_header) = match provider.provider_type {
         crate::config::AuthProviderType::GitHub => (
-            "https://api.github.com/user".to_string(),
+            endpoints
+                .and_then(|e| e.github_userinfo_url.clone())
+                .unwrap_or_else(|| "https://api.github.com/user".to_string()),
             format!("token {}", access_token),
         ),
         crate::config::AuthProviderType::GitLab => {
@@ -1704,15 +1744,20 @@ struct OAuthUserInfo {
 }
 
 /// Create or update user in database.
+///
+/// Existing users matched by `(provider, subject)` or by a unique linked
+/// `connected_accounts` row are always allowed to sign in. When no matching
+/// user exists, `provider.allow_new_users` must be `true`; otherwise sign-in
+/// is refused with a clear `PermissionDenied` error.
 async fn upsert_user(
     state: &AppState,
-    provider: &str,
+    provider: &crate::config::AuthProvider,
     user_info: &OAuthUserInfo,
 ) -> Result<String> {
     // Check if user exists by provider + subject
     let existing: Option<(String,)> =
         sqlx::query_as("SELECT id FROM users WHERE provider = ? AND subject = ?")
-            .bind(provider)
+            .bind(&provider.id)
             .bind(&user_info.provider_id)
             .fetch_optional(&state.db)
             .await?;
@@ -1736,6 +1781,56 @@ async fn upsert_user(
         return Ok(user_id);
     }
 
+    // Check if an existing user has this provider account linked in connected_accounts.
+    let connected: Vec<(String,)> = sqlx::query_as(
+        r#"
+        SELECT ca.user_id
+        FROM connected_accounts ca
+        INNER JOIN users u ON u.id = ca.user_id
+        WHERE ca.provider = ? AND ca.provider_user_id = ?
+        ORDER BY ca.updated_at DESC
+        LIMIT 2
+        "#,
+    )
+    .bind(&provider.id)
+    .bind(&user_info.provider_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    if connected.len() == 1 {
+        let user_id = connected[0].0.clone();
+        sqlx::query("UPDATE users SET last_login = datetime('now') WHERE id = ?")
+            .bind(&user_id)
+            .execute(&state.db)
+            .await?;
+        return Ok(user_id);
+    }
+
+    if connected.len() > 1 {
+        tracing::warn!(
+            provider = %provider.id,
+            subject = %user_info.provider_id,
+            "OAuth sign-in refused: multiple Fold accounts linked to the same provider account"
+        );
+        return Err(Error::PermissionDenied(
+            "Multiple Fold accounts are linked to this provider account; sign in with your primary method or contact an administrator."
+                .into(),
+        ));
+    }
+
+    if !provider.allow_new_users {
+        tracing::warn!(
+            provider = %provider.id,
+            subject = %user_info.provider_id,
+            "OAuth sign-in refused: new user sign-up is disabled for provider"
+        );
+        return Err(Error::PermissionDenied(format!(
+            "New user sign-up via '{}' is disabled. Ask an administrator to create your account or set AUTH_PROVIDER_{}_ALLOW_NEW_USERS=true.",
+            provider.id,
+            provider.id.to_uppercase()
+        )));
+    }
+
     // Create new user
     let user_id = uuid::Uuid::new_v4().to_string();
     let role = "member"; // Default role
@@ -1747,7 +1842,7 @@ async fn upsert_user(
         "#,
     )
     .bind(&user_id)
-    .bind(provider)
+    .bind(&provider.id)
     .bind(&user_info.provider_id)
     .bind(&user_info.email)
     .bind(&user_info.name)

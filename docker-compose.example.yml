@@ -45,6 +45,7 @@ services:
       # - AUTH_PROVIDER_GITHUB_TYPE=github
       # - AUTH_PROVIDER_GITHUB_CLIENT_ID=${GITHUB_CLIENT_ID}
       # - AUTH_PROVIDER_GITHUB_CLIENT_SECRET=${GITHUB_CLIENT_SECRET}
+      # - AUTH_PROVIDER_GITHUB_ALLOW_NEW_USERS=false  # default: false for all providers; set true to allow new sign-ups
       #
       # Google example:
       # - AUTH_PROVIDER_GOOGLE_TYPE=oidc
@@ -52,6 +53,7 @@ services:
       # - AUTH_PROVIDER_GOOGLE_ISSUER=https://accounts.google.com
       # - AUTH_PROVIDER_GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
       # - AUTH_PROVIDER_GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
+      # - AUTH_PROVIDER_GOOGLE_ALLOW_NEW_USERS=false  # default: false for all providers; set true to allow new sign-ups
 
       # Logging (adjust as needed)
       - RUST_LOG=fold=info,tower_http=info
