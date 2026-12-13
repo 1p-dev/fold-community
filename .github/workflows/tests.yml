@@ -1,9 +1,11 @@
 name: Tests
 
-# Dispatch-only: one test job on demand against any ref, without
-# triggering the tag-driven Docker release build. Start it with:
-#   gh workflow run Tests --ref <branch>
+# Runs on pull requests to main and on manual dispatch.
+# Dormant on pull_request while the repository is private so private repos do
+# not consume billed GitHub-hosted minutes; activates automatically once public.
 on:
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       targets:
@@ -13,22 +15,28 @@ on:
         required: false
         default: ''
 
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   test:
-    # Our build box, not a GitHub-hosted runner: tests need no secret. Each
-    # job is a fresh Ubuntu 24.04 container with no Rust and none of the
-    # hosted image's libraries, so the toolchain and the native build
-    # dependencies are installed below.
-    # On our build box: if this workflow ever gains a pull_request trigger, this job needs the own-branch guard (if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository).
-    runs-on: [hosted, ubuntu-24.04]
+    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # openssl-sys (native-tls, libssh2) links the system OpenSSL, and
-      # aws-lc-sys builds with CMake. The hosted image had both.
+      # aws-lc-sys builds with CMake.
       - name: Native build dependencies
         run: |
           sudo apt-get update -q
@@ -37,25 +45,29 @@ jobs:
       # Match the release image's pinned toolchain (Dockerfile: rust-1.88)
       - uses: dtolnay/rust-toolchain@1.88
 
-      # cache-on-failure: the default only saves the dependency cache on a
-      # green job, and every early run of this workflow was red — so the
-      # cache never primed and each run recompiled the workspace cold
-      # (~12 min). A red run's compiled deps are just as reusable.
+      # cache-on-failure: compiled dependencies remain reusable even when a
+      # test fails.
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
 
-      # --no-fail-fast: without it a failing target hides every target
-      # after it alphabetically — db_integration never ran in CI until
-      # #46 made api_integration pass, masking a three-month-stale test.
-      # With `targets`, only those fold-core integration targets run —
-      # a lane check in minutes instead of the full workspace sequence.
+      # --no-fail-fast ensures an early target failure does not hide later
+      # integration targets. Input targets are passed via env and validated
+      # strictly to prevent shell injection.
       - name: Run test suites
+        env:
+          TEST_TARGETS: ${{ inputs.targets }}
         run: |
-          if [ -n "${{ inputs.targets }}" ]; then
-            args=""
-            for t in ${{ inputs.targets }}; do args="$args --test $t"; done
-            cargo test -p fold-core $args --no-fail-fast
+          if [ -n "$TEST_TARGETS" ]; then
+            args=()
+            for t in $TEST_TARGETS; do
+              if ! [[ "$t" =~ ^[A-Za-z0-9_-]+$ ]]; then
+                echo "::error::Invalid test target name: $t"
+                exit 1
+              fi
+              args+=(--test "$t")
+            done
+            cargo test -p fold-core "${args[@]}" --no-fail-fast
           else
             cargo test --workspace --no-fail-fast
           fi

@@ -268,7 +268,13 @@
     }
   ],
   "allowlist": {
-    "files": [],
+    "files": [
+      {
+        "glob": ".github/CODEOWNERS",
+        "rules": ["private-operator-username"],
+        "reason": "GitHub CODEOWNERS names the repository maintainer's public GitHub handle (matching 1p-dev/arc, Fold lead decision 13 Dec 2026)."
+      }
+    ],
     "strings": [
       {
         "value": "172.17.0.1",

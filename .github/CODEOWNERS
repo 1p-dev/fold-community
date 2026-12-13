@@ -1,0 +1,5 @@
+# Code owners for Fold Community.
+# Advisory until branch protection enables "Require review from Code Owners"
+# on the public repository (configured by Ops during cutover).
+
+* @hitchhiker
