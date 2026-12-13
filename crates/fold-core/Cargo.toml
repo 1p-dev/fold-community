@@ -3,9 +3,9 @@ name = "fold-core"
 version.workspace = true
 edition = "2021"
 description = "Holographic memory system for development teams"
-license = "MIT"
-authors = ["Generation One Malta Limited (Player One)"]
-repository = "https://github.com/1p-dev/fold"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 # Web framework

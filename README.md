@@ -273,7 +273,7 @@ Fold applies this principle: search for a file path and get the commits that mod
 
 ## Licence
 
-MIT
+Licensed under the [Apache License, Version 2.0](./LICENSE). See [NOTICE](./NOTICE) for attribution details.
 
 ---
 

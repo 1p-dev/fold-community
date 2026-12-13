@@ -3,9 +3,9 @@ name = "fold-qdrant"
 version.workspace = true
 edition.workspace = true
 description = "Qdrant vector storage service for Fold"
-license = "MIT"
-authors = ["Generation One Malta Limited (Player One)"]
-repository = "https://github.com/1p-dev/fold"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [features]
 test-utils = []

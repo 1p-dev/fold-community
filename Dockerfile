@@ -40,6 +40,12 @@ RUN cargo build --release --bin fold-core
 # ============================================================================
 FROM debian:bookworm-slim
 
+LABEL org.opencontainers.image.source="https://github.com/1p-dev/fold-community" \
+    org.opencontainers.image.url="https://1p.dev" \
+    org.opencontainers.image.licenses="Apache-2.0" \
+    org.opencontainers.image.title="Fold Community" \
+    org.opencontainers.image.description="Fold Community semantic memory server"
+
 RUN apt-get update && apt-get install -y \
     ca-certificates \
     curl \

@@ -3,7 +3,9 @@ name = "fold-git"
 version = "0.1.0"
 edition = "2021"
 description = "Git operations for Fold - cloning, pulling, and repository management"
-license = "MIT"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 git2 = "0.20"

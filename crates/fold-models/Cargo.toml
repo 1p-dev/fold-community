@@ -3,9 +3,9 @@ name = "fold-models"
 version.workspace = true
 edition.workspace = true
 description = "Data models for Fold semantic memory system"
-license = "MIT"
-authors = ["Generation One Malta Limited (Player One)"]
-repository = "https://github.com/1p-dev/fold"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
