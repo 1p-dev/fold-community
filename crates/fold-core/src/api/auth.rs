@@ -323,19 +323,81 @@ async fn list_providers(State(_state): State<AppState>) -> Result<Json<Providers
     Ok(Json(ProvidersResponse { providers }))
 }
 
+const OAUTH_STATE_COOKIE_PREFIX: &str = "fold_oauth_state_";
+const OAUTH_STATE_TTL_MINUTES: i64 = 10;
+
+/// Compute the lowercase hex SHA-256 digest stored in the OAuth state binding cookie.
+pub fn oauth_state_cookie_value(state: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(state.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Per-flow cookie name (`fold_oauth_state_<first 8 hex chars of sha256(state)>`)
+/// so concurrent login and connect flows in the same browser do not overwrite each other.
+pub fn oauth_state_cookie_name(state: &str) -> String {
+    let digest = oauth_state_cookie_value(state);
+    format!("{}{}", OAUTH_STATE_COOKIE_PREFIX, &digest[..8])
+}
+
+/// Constant-time byte-slice equality check for comparing state cookie digests.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    diff == 0
+}
+
+fn build_oauth_state_cookie(state: &str, config: &crate::config::Config) -> Cookie<'static> {
+    Cookie::build((
+        oauth_state_cookie_name(state),
+        oauth_state_cookie_value(state),
+    ))
+    .path("/auth/callback")
+    .http_only(true)
+    .secure(config.server.public_url.starts_with("https"))
+    .same_site(SameSite::Lax)
+    .max_age(time::Duration::minutes(OAUTH_STATE_TTL_MINUTES))
+    .build()
+}
+
+fn clear_oauth_state_cookie(state: &str, config: &crate::config::Config) -> Cookie<'static> {
+    Cookie::build((oauth_state_cookie_name(state), String::new()))
+        .path("/auth/callback")
+        .http_only(true)
+        .secure(config.server.public_url.starts_with("https"))
+        .same_site(SameSite::Lax)
+        .max_age(time::Duration::seconds(0))
+        .build()
+}
+
 /// Redirect to OAuth provider login page.
 ///
 /// GET /auth/login/:provider
 ///
 /// Initiates the OAuth flow by redirecting the user to the provider's
-/// authorization endpoint. Stores state in session for CSRF protection.
+/// authorization endpoint. Stores state in the database and binds it to the
+/// originating browser via an HttpOnly SameSite=Lax cookie.
 #[axum::debug_handler]
 async fn login_redirect(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
+    jar: CookieJar,
     Path(provider): Path<String>,
 ) -> Result<Response> {
-    let config = crate::config();
+    login_redirect_with_config(state, jar, provider, crate::config()).await
+}
 
+/// Core login redirect handler parameterized by config for offline testing.
+pub async fn login_redirect_with_config(
+    app_state: AppState,
+    jar: CookieJar,
+    provider: String,
+    config: &crate::config::Config,
+) -> Result<Response> {
     let provider_config = config
         .auth
         .providers
@@ -347,7 +409,7 @@ async fn login_redirect(
     }
 
     // Generate state for CSRF protection
-    let state = nanoid::nanoid!(32);
+    let csrf_state = nanoid::nanoid!(32);
 
     // Build authorization URL based on provider type
     let auth_url = match provider_config.provider_type {
@@ -356,7 +418,7 @@ async fn login_redirect(
                 // GitHub App: redirect to installation page (combined install + auth)
                 format!(
                     "https://github.com/apps/{}/installations/new?state={}",
-                    app_slug, state
+                    app_slug, csrf_state
                 )
             } else {
                 // Legacy OAuth App fallback
@@ -366,7 +428,7 @@ async fn login_redirect(
                     config.server.public_url,
                     provider,
                     provider_config.scopes.join(" "),
-                    state
+                    csrf_state
                 )
             }
         }
@@ -382,7 +444,7 @@ async fn login_redirect(
                 config.server.public_url,
                 provider,
                 provider_config.scopes.join(" "),
-                state
+                csrf_state
             )
         }
         crate::config::AuthProviderType::Oidc => {
@@ -401,7 +463,7 @@ async fn login_redirect(
                 config.server.public_url,
                 provider,
                 provider_config.scopes.join(" "),
-                state
+                csrf_state
             )
         }
     };
@@ -409,7 +471,7 @@ async fn login_redirect(
     // Store state in database for CSRF verification
     let state_id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now();
-    let expires = now + chrono::Duration::minutes(10);
+    let expires = now + chrono::Duration::minutes(OAUTH_STATE_TTL_MINUTES);
 
     sqlx::query(
         r#"
@@ -418,14 +480,15 @@ async fn login_redirect(
         "#,
     )
     .bind(&state_id)
-    .bind(&state)
+    .bind(&csrf_state)
     .bind(&provider)
     .bind(now.to_rfc3339())
     .bind(expires.to_rfc3339())
-    .execute(&_state.db)
+    .execute(&app_state.db)
     .await?;
 
-    Ok(Redirect::temporary(&auth_url).into_response())
+    let jar = jar.add(build_oauth_state_cookie(&csrf_state, config));
+    Ok((jar, Redirect::temporary(&auth_url)).into_response())
 }
 
 /// Optional endpoint overrides used by integration tests to point OAuth calls
@@ -472,14 +535,14 @@ pub async fn oauth_callback_with_config(
         .code
         .ok_or_else(|| Error::InvalidInput("Missing authorization code".into()))?;
 
-    let _state_param = query
+    let state_param = query
         .state
         .ok_or_else(|| Error::InvalidInput("Missing state parameter".into()))?;
 
     // Verify state from database
     let oauth_state: Option<OAuthState> =
         sqlx::query_as("SELECT * FROM oauth_states WHERE state = ?")
-            .bind(&_state_param)
+            .bind(&state_param)
             .fetch_optional(&state.db)
             .await?;
 
@@ -527,6 +590,29 @@ pub async fn oauth_callback_with_config(
         )));
     }
 
+    // Bind the OAuth state to the browser that started the login/connect flow.
+    let expected_cookie_name = oauth_state_cookie_name(&state_param);
+    let expected_cookie_value = oauth_state_cookie_value(&state_param);
+    let state_cookie_matches = jar
+        .get(&expected_cookie_name)
+        .map(|cookie| constant_time_eq(cookie.value().as_bytes(), expected_cookie_value.as_bytes()))
+        .unwrap_or(false);
+
+    if !state_cookie_matches {
+        let _ = sqlx::query("DELETE FROM oauth_states WHERE id = ?")
+            .bind(&oauth_state.id)
+            .execute(&state.db)
+            .await;
+        tracing::warn!(
+            provider = %provider,
+            "OAuth callback rejected: state cookie missing or mismatched"
+        );
+        return Err(Error::PermissionDenied(
+            "OAuth state verification failed; please restart sign-in from the same browser."
+                .into(),
+        ));
+    }
+
     // Exchange code for tokens
     let token_result = exchange_code_for_tokens(
         provider_config,
@@ -549,6 +635,9 @@ pub async fn oauth_callback_with_config(
         .bind(&oauth_state.id)
         .execute(&state.db)
         .await?;
+
+    // Clear the one-time browser state-binding cookie on every completed outcome
+    let jar = jar.add(clear_oauth_state_cookie(&state_param, config));
 
     // Check if this is a "connect account" flow (user already logged in, linking a provider)
     if let Some(ref target_user_id) = connect_user_id {
@@ -574,7 +663,7 @@ pub async fn oauth_callback_with_config(
 <script>window.close()</script>
 </div>
 </body></html>"#.to_string();
-        return Ok(axum::response::Html(html).into_response());
+        return Ok((jar, axum::response::Html(html)).into_response());
     }
 
     // Standard login flow: find existing user or create one if allowed
@@ -1332,9 +1421,9 @@ async fn list_connection_repo_branches(
 
 /// Query parameters for the connect endpoint.
 #[derive(Debug, Deserialize)]
-struct ConnectQuery {
+pub struct ConnectQuery {
     /// API token for authentication (used when navigating from the browser).
-    token: Option<String>,
+    pub token: Option<String>,
 }
 
 /// Resolve the authenticated user for the connect endpoint.
@@ -1402,9 +1491,19 @@ async fn connect_redirect(
     Path(provider): Path<String>,
     Query(query): Query<ConnectQuery>,
 ) -> Result<Response> {
+    connect_redirect_with_config(app_state, jar, provider, query, crate::config()).await
+}
+
+/// Core connect redirect handler parameterized by config for offline testing.
+pub async fn connect_redirect_with_config(
+    app_state: AppState,
+    jar: CookieJar,
+    provider: String,
+    query: ConnectQuery,
+    config: &crate::config::Config,
+) -> Result<Response> {
     // Authenticate: try query ?token=, then session cookie
     let user = resolve_connect_user(&app_state, &jar, query.token.as_deref()).await?;
-    let config = crate::config();
 
     let provider_config = config
         .auth
@@ -1457,7 +1556,7 @@ async fn connect_redirect(
     // Store state with connect_user_id to flag this as a connect flow
     let state_id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now();
-    let expires = now + chrono::Duration::minutes(10);
+    let expires = now + chrono::Duration::minutes(OAUTH_STATE_TTL_MINUTES);
 
     sqlx::query(
         r#"
@@ -1474,7 +1573,8 @@ async fn connect_redirect(
     .execute(&app_state.db)
     .await?;
 
-    Ok(Redirect::temporary(&auth_url).into_response())
+    let jar = jar.add(build_oauth_state_cookie(&csrf_state, config));
+    Ok((jar, Redirect::temporary(&auth_url)).into_response())
 }
 
 /// Store a connected account after OAuth callback.
