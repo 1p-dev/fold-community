@@ -1,0 +1,32 @@
+#!/bin/sh
+# Pre-commit gate: runs scripts/identity-scan.mjs on staged added lines to block
+# internal hosts, machine paths, private IDs, and legacy private package refs.
+#
+# Uses Fold's own untracked private rules file (~/.config/fold/identity-scan-rules.json,
+# .local/identity-scan-rules.json, or IDENTITY_SCAN_RULES) explicitly via --rules.
+#
+# Install once per clone:
+#   sh scripts/install-git-hooks.sh
+#
+# Emergency bypass (avoid):
+#   IDENTITY_SCAN_DISABLE=1 git commit ...  or  git commit --no-verify
+
+ROOT="$(git rev-parse --show-toplevel)"
+
+if [ "$IDENTITY_SCAN_DISABLE" != "1" ] && [ -f "$ROOT/scripts/identity-scan.mjs" ]; then
+  if command -v node >/dev/null 2>&1; then
+    if [ -n "$IDENTITY_SCAN_RULES" ]; then
+      node "$ROOT/scripts/identity-scan.mjs" --staged --public-only --no-default-private-rules --rules "$IDENTITY_SCAN_RULES" || exit $?
+    elif [ -f "$ROOT/.local/identity-scan-rules.json" ]; then
+      node "$ROOT/scripts/identity-scan.mjs" --staged --public-only --no-default-private-rules --rules "$ROOT/.local/identity-scan-rules.json" || exit $?
+    elif [ -n "$HOME" ] && [ -f "$HOME/.config/fold/identity-scan-rules.json" ]; then
+      node "$ROOT/scripts/identity-scan.mjs" --staged --public-only --no-default-private-rules --rules "$HOME/.config/fold/identity-scan-rules.json" || exit $?
+    else
+      node "$ROOT/scripts/identity-scan.mjs" --staged --public-only --no-default-private-rules || exit $?
+    fi
+  else
+    echo "identity-scan: node not found on PATH; skipping scan" >&2
+  fi
+fi
+
+exit 0

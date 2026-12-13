@@ -1,0 +1,281 @@
+{
+  "_note": "Public configuration for scripts/identity-scan.mjs. Contains only structural patterns, public-boundary path exclusions, and reason-bearing allowlist entries — never private hostnames, server IPs, emails, surnames, or customer names. Exact private literals live in an untracked external rules file (--rules / IDENTITY_SCAN_RULES / .local/identity-scan-rules.json / ~/.config/fold/identity-scan-rules.json).",
+  "version": 1,
+  "skipFiles": [],
+  "privatePaths": [
+    {
+      "glob": "engram/**",
+      "reason": "Internal agent memory directory dropped before public cut and archived in fold-private-archive."
+    },
+    {
+      "glob": ".fold/**",
+      "reason": "Legacy auto-generated metadata directory dropped before public cut."
+    },
+    {
+      "glob": "build-chat/**",
+      "reason": "Internal build transcripts and notes dropped before public cut."
+    },
+    {
+      "glob": ".claude/**",
+      "reason": "Internal Claude agent configuration dropped before public cut."
+    },
+    {
+      "glob": "dev-skills/**",
+      "reason": "Internal developer skills dropped before public cut."
+    },
+    {
+      "glob": "certs/**",
+      "reason": "Local dev self-signed certificates dropped before public cut."
+    },
+    {
+      "glob": "CLAUDE.md",
+      "reason": "Internal Claude harness redirect dropped before public cut."
+    },
+    {
+      "glob": "GEMINI.md",
+      "reason": "Internal Gemini harness redirect dropped before public cut."
+    },
+    {
+      "glob": "clippy_output.txt",
+      "reason": "Stray local compiler output file dropped before public cut."
+    }
+  ],
+  "rules": [
+    {
+      "id": "linux-home-path",
+      "category": "machine-paths",
+      "label": "non-placeholder Linux /home/<user> path",
+      "pattern": "/home/([a-z][a-z0-9._-]{1,31})(?=/|$|[^a-zA-Z0-9._-])",
+      "flags": "g",
+      "group": 1,
+      "excludeValues": [
+        "operator",
+        "user",
+        "node",
+        "runner",
+        "ubuntu",
+        "debian",
+        "alice",
+        "bob",
+        "developer",
+        "dev",
+        "sandbox",
+        "vscode",
+        "arc",
+        "fold",
+        "test",
+        "testuser",
+        "app",
+        "appuser",
+        "admin",
+        "root",
+        "agent",
+        "worker",
+        "guest",
+        "nobody",
+        "ci",
+        "bot",
+        "example",
+        "me",
+        "you",
+        "your-user",
+        "username",
+        "player-one",
+        "openclaw",
+        "linuxbrew",
+        "coder",
+        "builder",
+        "deploy",
+        "service",
+        "www",
+        "git",
+        "postgres",
+        "redis",
+        "nginx"
+      ],
+      "matchCommitMessages": true,
+      "mask": true
+    },
+    {
+      "id": "macos-home-path",
+      "category": "machine-paths",
+      "label": "non-placeholder macOS /Users/<user> path",
+      "pattern": "/Users/([A-Za-z][A-Za-z0-9._-]{1,31})(?=/|$|[^a-zA-Z0-9._-])",
+      "flags": "g",
+      "group": 1,
+      "excludeValues": [
+        "operator",
+        "user",
+        "test",
+        "testuser",
+        "demo",
+        "me",
+        "alice",
+        "bob",
+        "work",
+        "service",
+        "developer",
+        "dev",
+        "runner",
+        "sandbox",
+        "example",
+        "admin",
+        "root",
+        "guest",
+        "username",
+        "default"
+      ],
+      "matchCommitMessages": true,
+      "mask": true
+    },
+    {
+      "id": "windows-home-path",
+      "category": "machine-paths",
+      "label": "non-placeholder Windows C:\\Users\\<user> path",
+      "pattern": "C:\\\\{1,2}Users\\\\{1,2}([A-Za-z][A-Za-z0-9._-]{1,31})(?=\\\\|$|[^a-zA-Z0-9._-])",
+      "flags": "g",
+      "group": 1,
+      "excludeValues": [
+        "operator",
+        "user",
+        "test",
+        "testuser",
+        "alice",
+        "bob",
+        "dev",
+        "developer",
+        "me",
+        "ci-user",
+        "node",
+        "name",
+        "public",
+        "default",
+        "administrator",
+        "example",
+        "runner",
+        "sandbox",
+        "username"
+      ],
+      "matchCommitMessages": true,
+      "mask": true
+    },
+    {
+      "id": "wsl-windows-home-path",
+      "category": "machine-paths",
+      "label": "non-placeholder WSL /mnt/c/Users/<user> path",
+      "pattern": "/mnt/[a-z]/Users/([A-Za-z][A-Za-z0-9._-]{1,31})(?=/|$|[^a-zA-Z0-9._-])",
+      "flags": "gi",
+      "group": 1,
+      "excludeValues": [
+        "operator",
+        "user",
+        "test",
+        "testuser",
+        "alice",
+        "bob",
+        "dev",
+        "developer",
+        "example",
+        "username"
+      ],
+      "matchCommitMessages": true,
+      "mask": true
+    },
+    {
+      "id": "operator-git-checkout-path",
+      "category": "machine-paths",
+      "label": "personal ~/git/<repo> checkout path",
+      "pattern": "~/git/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?",
+      "flags": "g",
+      "matchCommitMessages": true,
+      "mask": true
+    },
+    {
+      "id": "stale-engram-path",
+      "category": "stale-engram-refs",
+      "label": "reference to removed repository engram/ directory",
+      "pattern": "\\b(?:srv/|ui/)?engram/(?:concepts|events|inbox|memory\\.md|README\\.md|index\\.md)\\b",
+      "flags": "g",
+      "matchCommitMessages": false,
+      "mask": false
+    },
+    {
+      "id": "arc-division-id",
+      "category": "private-ids",
+      "label": "private Arc or Fold division identifier",
+      "pattern": "\\b(?:arc|ops|fold|fold-community|fold-spaces|fold-obsidian|meme|vouch|platform|company)-[0-9a-f]{12}\\b",
+      "flags": "g",
+      "excludeValues": [
+        "arc-000000000000",
+        "arc-abcdef012345",
+        "fold-000000000000",
+        "fold-abcdef012345"
+      ],
+      "matchCommitMessages": true,
+      "mask": true
+    },
+    {
+      "id": "fold-legacy-org",
+      "category": "legacy-org",
+      "label": "legacy Generation-One GitHub org or package reference",
+      "pattern": "\\bGeneration-One\\b|\\bgenerationone\\b",
+      "flags": "gi",
+      "matchCommitMessages": true,
+      "mask": false
+    },
+    {
+      "id": "fold-legacy-ghcr-package",
+      "category": "legacy-packages",
+      "label": "legacy private ghcr.io/1p-dev/fold or fold-ui container package",
+      "pattern": "ghcr\\.io/1p-dev/fold(?:-ui)?(?=$|[:/\\s\"'`)])",
+      "flags": "gi",
+      "matchCommitMessages": true,
+      "mask": false
+    },
+    {
+      "id": "fold-private-agency-agent",
+      "category": "private-repos",
+      "label": "private agency-agent repository reference",
+      "pattern": "\\bagency-agent\\b",
+      "flags": "gi",
+      "matchCommitMessages": true,
+      "mask": false
+    },
+    {
+      "id": "fold-self-hosted-runner",
+      "category": "internal-runners",
+      "label": "self-hosted or build-box runner reference in GitHub Actions workflow",
+      "pattern": "\\bself-hosted\\b|\\bbuild-box(?:-docker)?\\b",
+      "flags": "gi",
+      "paths": [
+        ".github/workflows/**"
+      ],
+      "matchCommitMessages": false,
+      "mask": false
+    },
+    {
+      "id": "operator-first-name-shipped",
+      "category": "shipped-operator-name",
+      "label": "operator first name in shipped skill or agent guide",
+      "pattern": "\\bFrank\\b",
+      "flags": "g",
+      "paths": [
+        "skills/**",
+        "agents/**"
+      ],
+      "matchCommitMessages": false,
+      "mask": false
+    }
+  ],
+  "allowlist": {
+    "files": [],
+    "strings": [
+      {
+        "value": "172.17.0.1",
+        "reason": "Docker default Linux bridge gateway IP documented in docs/deployment.md and agents/OPENCLAW.md, not an internal server IP."
+      }
+    ],
+    "patterns": [],
+    "fingerprints": []
+  }
+}

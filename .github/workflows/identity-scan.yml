@@ -1,0 +1,80 @@
+# Identity / public-boundary scan on pull requests.
+#
+# Runs on GitHub-hosted ubuntu-24.04 with read-only contents permission,
+# persist-credentials disabled, and no package install (pure Node.js, zero
+# dependencies) so public fork PRs never touch private runners and runs
+# stay well under a minute.
+#
+# Dormant on pull_request while the repository is private: GitHub-hosted runs
+# on a private repo consume billed minutes. While private, the local pre-commit
+# hook and mirror audit enforce the rules; pull_request scanning activates
+# automatically once the repo is public, and workflow_dispatch remains runnable
+# by hand at any time.
+#
+# On pull_request, extracts scripts/identity-scan.mjs and .identity-scan.json
+# from the base commit so a PR cannot weaken the scanner or allowlist to hide
+# its own findings (falls back to HEAD only when the base predates the scanner).
+name: Identity scan
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Scan mode (range against main, or whole public tree)
+        type: choice
+        default: all
+        options:
+          - all
+          - range
+
+permissions:
+  contents: read
+
+concurrency:
+  group: identity-scan-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  identity-scan:
+    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full blobs (no filter: blob:none) so git log -p never needs a
+          # promisor fetch after persist-credentials: false strips the token.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run identity scan (PR range)
+        if: github.event_name == 'pull_request' || inputs.mode == 'range'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            # Default pull_request checkout is refs/pull/<n>/merge for both same-repo and fork PRs:
+            # HEAD^1 is the base commit and HEAD^2 is the exact PR head commit.
+            BASE="$(git rev-parse HEAD^1)"
+            HEAD="$(git rev-parse HEAD^2)"
+            SCAN_SCRIPT="$RUNNER_TEMP/identity-scan.mjs"
+            SCAN_CONFIG="$RUNNER_TEMP/identity-scan.json"
+            if git cat-file -e "${BASE}:scripts/identity-scan.mjs" 2>/dev/null \
+              && git cat-file -e "${BASE}:.identity-scan.json" 2>/dev/null; then
+              git show "${BASE}:scripts/identity-scan.mjs" > "$SCAN_SCRIPT"
+              git show "${BASE}:.identity-scan.json" > "$SCAN_CONFIG"
+            else
+              cp scripts/identity-scan.mjs "$SCAN_SCRIPT"
+              cp .identity-scan.json "$SCAN_CONFIG"
+            fi
+            node "$SCAN_SCRIPT" --config "$SCAN_CONFIG" --range "${BASE}..${HEAD}" --public-only
+          else
+            BASE="$(git merge-base origin/main HEAD)"
+            node scripts/identity-scan.mjs --range "${BASE}..HEAD" --public-only
+          fi
+
+      - name: Run identity scan (whole public tree)
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'all'
+        run: node scripts/identity-scan.mjs --all --public-only
