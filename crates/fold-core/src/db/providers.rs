@@ -219,6 +219,7 @@ pub struct ProviderOAuthStateRow {
     pub provider_name: String,
     pub pkce_verifier: Option<String>,
     pub redirect_uri: Option<String>,
+    pub user_id: Option<String>,
     pub created_at: String,
     pub expires_at: String,
 }
@@ -242,6 +243,7 @@ pub struct CreateProviderOAuthState {
     pub provider_name: String,
     pub pkce_verifier: Option<String>,
     pub redirect_uri: Option<String>,
+    pub user_id: Option<String>,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -731,8 +733,8 @@ pub async fn create_provider_oauth_state(
 ) -> Result<ProviderOAuthStateRow> {
     sqlx::query_as::<_, ProviderOAuthStateRow>(
         r#"
-        INSERT INTO provider_oauth_states (id, state, provider_type, provider_name, pkce_verifier, redirect_uri, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO provider_oauth_states (id, state, provider_type, provider_name, pkce_verifier, redirect_uri, user_id, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         RETURNING *
         "#,
     )
@@ -742,6 +744,7 @@ pub async fn create_provider_oauth_state(
     .bind(&input.provider_name)
     .bind(&input.pkce_verifier)
     .bind(&input.redirect_uri)
+    .bind(&input.user_id)
     .bind(input.expires_at.to_rfc3339())
     .fetch_one(pool)
     .await
@@ -1324,6 +1327,7 @@ mod tests {
             provider_name: "anthropic".to_string(),
             pkce_verifier: Some("verifier-123".to_string()),
             redirect_uri: Some("http://localhost:8765/callback".to_string()),
+            user_id: None,
             expires_at: Utc::now() + chrono::Duration::minutes(10),
         };
 

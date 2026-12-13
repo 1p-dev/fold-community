@@ -65,9 +65,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .nest("/webhooks", webhooks::routes())
         // MCP endpoint (token auth)
         .nest("/mcp", mcp::routes(state.clone()))
-        // Provider OAuth routes (public - initiates OAuth flows)
-        .nest("/providers", providers::oauth_routes())
-        // Provider management (token auth for admin API)
+        // Provider management & admin-gated provider OAuth authorize
         .nest("/providers", admin_routes(state.clone()))
         // Global memories route (token auth)
         .nest("/memories", global_memories_routes(state.clone()))
@@ -107,13 +105,19 @@ fn protected_routes(state: AppState) -> Router<AppState> {
 /// configurations -- a serious credential-leak and traffic-hijack vector.
 pub fn admin_routes(state: AppState) -> Router<AppState> {
     use crate::middleware::{require_admin, require_auth};
-    Router::<AppState>::new()
+    let standard_admin = Router::<AppState>::new()
         // Provider management (LLM and embedding providers)
         .merge(providers::routes())
         // Inner: enforce admin role (reads AuthUser set by require_auth)
         .layer(axum::middleware::from_fn(require_admin))
         // Outer: unified session/token auth that injects AuthUser
-        .layer(axum::middleware::from_fn_with_state(state, require_auth))
+        .layer(axum::middleware::from_fn_with_state(state, require_auth));
+
+    // Provider OAuth authorize is also admin-only, and additionally accepts
+    // the query-parameter API key for browser-navigation redirects (matching
+    // /auth/connect/:provider). The unused public /providers/oauth/callback
+    // route has been removed (T-a3948ac0333c).
+    standard_admin.merge(providers::oauth_authorize_routes())
 }
 
 /// Global memories routes (cross-project).

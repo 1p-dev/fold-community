@@ -686,6 +686,7 @@ CREATE TABLE IF NOT EXISTS provider_oauth_states (
     provider_name TEXT NOT NULL,
     pkce_verifier TEXT,
     redirect_uri TEXT,
+    user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     expires_at TEXT NOT NULL
 );

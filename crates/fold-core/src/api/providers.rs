@@ -18,18 +18,19 @@
 //! - DELETE /providers/embedding/:id - Delete embedding provider
 //! - POST /providers/embedding/:id/test - Test embedding provider connection
 //!
-//! OAuth routes:
-//! - GET /providers/:type/:name/oauth/authorize - Start OAuth flow
-//! - GET /providers/oauth/callback - OAuth callback handler
+//! OAuth routes (admin-only):
+//! - GET /providers/:type/:name/oauth/authorize - Start OAuth flow (admin auth via header, query param, or session)
 
 use std::time::Instant;
 
 use axum::{
     extract::{Path, Query, State},
+    http::{header::AUTHORIZATION, HeaderMap},
     response::Redirect,
     routing::{get, post},
     Json, Router,
 };
+use axum_extra::extract::CookieJar;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
@@ -38,13 +39,13 @@ use tracing::{info, warn};
 
 use crate::db::{
     create_embedding_provider, create_llm_provider, create_provider_oauth_state,
-    delete_embedding_provider, delete_llm_provider, delete_provider_oauth_state,
-    get_embedding_provider, get_embedding_provider_by_name, get_llm_provider,
-    get_llm_provider_by_name, get_valid_provider_oauth_state, list_embedding_providers,
-    list_llm_providers, seed_claudecode_provider_async, update_embedding_provider,
-    update_llm_provider, CreateEmbeddingProvider, CreateLlmProvider, CreateProviderOAuthState,
-    LlmProviderRow, UpdateEmbeddingProvider, UpdateLlmProvider,
+    delete_embedding_provider, delete_llm_provider, get_embedding_provider, get_llm_provider,
+    get_llm_provider_by_name, list_embedding_providers, list_llm_providers,
+    seed_claudecode_provider_async, update_embedding_provider, update_llm_provider,
+    CreateEmbeddingProvider, CreateLlmProvider, CreateProviderOAuthState, LlmProviderRow,
+    UpdateEmbeddingProvider, UpdateLlmProvider,
 };
+use crate::middleware::AuthUser;
 use crate::services::{ClaudeCodeInfo, ClaudeCodeService};
 use crate::{AppState, Error, Result};
 
@@ -63,9 +64,6 @@ const ANTHROPIC_AUTH_URL_MAX: &str = "https://claude.ai/oauth/authorize";
 
 /// Anthropic OAuth authorization endpoint (Console/API key creation)
 const ANTHROPIC_AUTH_URL_CONSOLE: &str = "https://console.anthropic.com/oauth/authorize";
-
-/// Anthropic OAuth token endpoint
-const ANTHROPIC_TOKEN_URL: &str = "https://console.anthropic.com/v1/oauth/token";
 
 /// OAuth scopes for Anthropic
 const ANTHROPIC_SCOPES: &[&str] = &["org:create_api_key", "user:profile", "user:inference"];
@@ -99,15 +97,18 @@ pub fn routes() -> Router<AppState> {
         .route("/embedding/:id/test", post(test_embedding))
 }
 
-/// Build OAuth routes (public, no authentication required).
-/// These routes initiate OAuth flows and handle callbacks.
-pub fn oauth_routes() -> Router<AppState> {
-    Router::new()
-        .route(
-            "/:provider_type/:provider_name/oauth/authorize",
-            get(oauth_authorize),
-        )
-        .route("/oauth/callback", get(oauth_callback))
+/// Build admin-only provider OAuth authorize routes.
+///
+/// The authorize handler enforces global admin authentication directly so it can
+/// accept the query-parameter API key for browser-navigation redirects in addition
+/// to `Authorization: Bearer` headers and the `fold_session` cookie (matching
+/// `/auth/connect/:provider`). The unused public `/providers/oauth/callback`
+/// route was removed in T-a3948ac0333c.
+pub fn oauth_authorize_routes() -> Router<AppState> {
+    Router::new().route(
+        "/:provider_type/:provider_name/oauth/authorize",
+        get(oauth_authorize),
+    )
 }
 
 // ============================================================================
@@ -279,24 +280,14 @@ pub struct OAuthAuthorizeQuery {
     /// OAuth mode: "max" (Claude Pro/Max) or "console" (API key creation)
     #[serde(default = "default_oauth_mode")]
     pub mode: String,
-    /// Redirect URI after OAuth completes (for local callback server)
+    /// Optional redirect URI; only the fixed Anthropic console callback URI is permitted.
     pub redirect_uri: Option<String>,
+    /// API token for browser-navigation authentication (matching /auth/connect/:provider).
+    pub token: Option<String>,
 }
 
 fn default_oauth_mode() -> String {
     "max".to_string()
-}
-
-/// OAuth callback query parameters.
-#[derive(Debug, Deserialize)]
-pub struct OAuthCallbackQuery {
-    /// Authorization code (Anthropic uses code#state format)
-    pub code: Option<String>,
-    /// State token for CSRF verification
-    pub state: Option<String>,
-    /// Error from provider
-    pub error: Option<String>,
-    pub error_description: Option<String>,
 }
 
 // ============================================================================
@@ -1538,13 +1529,117 @@ fn base64_url_encode(data: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(data)
 }
 
-/// Start OAuth authorization flow.
+/// Resolve an authenticated global admin for the provider OAuth authorize route.
+///
+/// Mirrors `require_auth` + `require_admin`, with the same query-parameter API
+/// key fallback used by `/auth/connect/:provider` for browser redirects:
+/// 1. Explicit `Authorization` header (authoritative -- never silently falls back)
+/// 2. Explicit `?token=` query parameter (authoritative -- never silently falls back)
+/// 3. `fold_session` cookie
+///
+/// Project-scoped API tokens and non-admin users are rejected with 403 Forbidden.
+async fn resolve_admin_user(
+    state: &AppState,
+    headers: &HeaderMap,
+    jar: &CookieJar,
+    query_token: Option<&str>,
+) -> Result<AuthUser> {
+    if let Some(auth_header) = headers.get(AUTHORIZATION) {
+        let auth_str = auth_header.to_str().map_err(|_| Error::Unauthenticated)?;
+        let token = auth_str
+            .strip_prefix("Bearer ")
+            .ok_or(Error::Unauthenticated)?;
+        let ctx = crate::middleware::validate_token_public(state, token).await?;
+        if ctx.is_project_scoped() {
+            return Err(Error::Forbidden);
+        }
+        let user = crate::db::get_user(&state.db, &ctx.user_id)
+            .await
+            .map_err(|_| Error::Unauthenticated)?;
+        let auth_user = AuthUser {
+            user_id: user.id,
+            email: user.email,
+            name: user.display_name,
+            role: user.role,
+        };
+        if !auth_user.is_admin() {
+            return Err(Error::Forbidden);
+        }
+        return Ok(auth_user);
+    }
+
+    if let Some(token) = query_token {
+        let ctx = crate::middleware::validate_token_public(state, token).await?;
+        if ctx.is_project_scoped() {
+            return Err(Error::Forbidden);
+        }
+        let user = crate::db::get_user(&state.db, &ctx.user_id)
+            .await
+            .map_err(|_| Error::Unauthenticated)?;
+        let auth_user = AuthUser {
+            user_id: user.id,
+            email: user.email,
+            name: user.display_name,
+            role: user.role,
+        };
+        if !auth_user.is_admin() {
+            return Err(Error::Forbidden);
+        }
+        return Ok(auth_user);
+    }
+
+    if let Some(session_cookie) = jar.get(crate::middleware::SESSION_COOKIE_NAME) {
+        #[derive(sqlx::FromRow)]
+        struct SessionRow {
+            user_id: String,
+            expires_at: chrono::DateTime<Utc>,
+        }
+
+        let session: Option<SessionRow> =
+            sqlx::query_as("SELECT user_id, expires_at FROM sessions WHERE id = ?")
+                .bind(session_cookie.value())
+                .fetch_optional(&state.db)
+                .await?;
+
+        if let Some(session) = session {
+            if session.expires_at > Utc::now() {
+                if let Ok(user) = crate::db::get_user(&state.db, &session.user_id).await {
+                    let auth_user = AuthUser {
+                        user_id: user.id,
+                        email: user.email,
+                        name: user.display_name,
+                        role: user.role,
+                    };
+                    if !auth_user.is_admin() {
+                        return Err(Error::Forbidden);
+                    }
+                    return Ok(auth_user);
+                }
+            }
+        }
+    }
+
+    Err(Error::Unauthenticated)
+}
+
+/// Start OAuth authorization flow (admin-only).
 #[axum::debug_handler]
 async fn oauth_authorize(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    jar: CookieJar,
     Path((provider_type, provider_name)): Path<(String, String)>,
     Query(query): Query<OAuthAuthorizeQuery>,
 ) -> Result<Redirect> {
+    let admin = resolve_admin_user(&state, &headers, &jar, query.token.as_deref()).await?;
+
+    if provider_type != "llm" && provider_type != "embedding" {
+        return Err(Error::Validation(format!(
+            "Unsupported provider type '{}'",
+            provider_type
+        )));
+    }
+
     // Currently only Anthropic supports OAuth
     if provider_name != "anthropic" {
         return Err(Error::Validation(format!(
@@ -1553,13 +1648,27 @@ async fn oauth_authorize(
         )));
     }
 
+    if query.mode != "console" && query.mode != "max" {
+        return Err(Error::Validation(format!(
+            "Unsupported OAuth mode '{}'",
+            query.mode
+        )));
+    }
+
+    // Drop arbitrary caller-controlled redirect URIs: allow only the fixed Anthropic callback URI.
+    if let Some(ref requested_uri) = query.redirect_uri {
+        if requested_uri != ANTHROPIC_REDIRECT_URI {
+            return Err(Error::Validation("Unsupported redirect_uri".to_string()));
+        }
+    }
+
     // Generate PKCE verifier and challenge
     let (pkce_verifier, pkce_challenge) = generate_pkce();
 
     // Generate state token for CSRF protection
     let state_token = nanoid::nanoid!(32);
 
-    // Store OAuth state in database
+    // Store OAuth state in database, recording which admin started the flow
     create_provider_oauth_state(
         &state.db,
         CreateProviderOAuthState {
@@ -1568,7 +1677,8 @@ async fn oauth_authorize(
             provider_type: provider_type.clone(),
             provider_name: provider_name.clone(),
             pkce_verifier: Some(pkce_verifier),
-            redirect_uri: query.redirect_uri.clone(),
+            redirect_uri: Some(ANTHROPIC_REDIRECT_URI.to_string()),
+            user_id: Some(admin.user_id.clone()),
             expires_at: Utc::now() + chrono::Duration::minutes(10),
         },
     )
@@ -1581,182 +1691,26 @@ async fn oauth_authorize(
         ANTHROPIC_AUTH_URL_MAX
     };
 
-    // Build authorization URL
+    // Build authorization URL with the fixed Anthropic redirect URI
     let scopes = ANTHROPIC_SCOPES.join(" ");
-    let redirect_uri = query
-        .redirect_uri
-        .as_deref()
-        .unwrap_or(ANTHROPIC_REDIRECT_URI);
-
     let authorize_url = format!(
         "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
         auth_url,
         ANTHROPIC_CLIENT_ID,
-        urlencoding::encode(redirect_uri),
+        urlencoding::encode(ANTHROPIC_REDIRECT_URI),
         urlencoding::encode(&scopes),
         state_token,
         pkce_challenge
     );
 
     info!(
+        admin_user_id = %admin.user_id,
         provider = %provider_name,
         mode = %query.mode,
-        "Starting OAuth flow"
+        "Starting admin provider OAuth flow"
     );
 
     Ok(Redirect::to(&authorize_url))
-}
-
-/// Handle OAuth callback.
-#[axum::debug_handler]
-async fn oauth_callback(
-    State(state): State<AppState>,
-    Query(query): Query<OAuthCallbackQuery>,
-) -> Result<Json<JsonValue>> {
-    // Check for errors
-    if let Some(error) = query.error {
-        return Err(Error::Validation(format!(
-            "OAuth error: {} - {}",
-            error,
-            query.error_description.unwrap_or_default()
-        )));
-    }
-
-    // Anthropic returns code#state format
-    let (code, state_token) = if let Some(code_with_state) = &query.code {
-        if let Some(hash_pos) = code_with_state.find('#') {
-            let code = &code_with_state[..hash_pos];
-            let state = &code_with_state[hash_pos + 1..];
-            (code.to_string(), state.to_string())
-        } else {
-            // Fallback to separate query params
-            (
-                code_with_state.clone(),
-                query.state.clone().unwrap_or_default(),
-            )
-        }
-    } else {
-        return Err(Error::Validation("Missing authorization code".to_string()));
-    };
-
-    // Validate state token
-    let oauth_state = get_valid_provider_oauth_state(&state.db, &state_token)
-        .await?
-        .ok_or_else(|| Error::Validation("Invalid or expired state token".to_string()))?;
-
-    // Exchange code for tokens
-    let client = reqwest::Client::new();
-    let redirect_uri = oauth_state
-        .redirect_uri
-        .as_deref()
-        .unwrap_or(ANTHROPIC_REDIRECT_URI);
-
-    let mut form_data = vec![
-        ("grant_type", "authorization_code"),
-        ("client_id", ANTHROPIC_CLIENT_ID),
-        ("code", &code),
-        ("redirect_uri", redirect_uri),
-    ];
-
-    // Add PKCE verifier if present
-    let pkce_verifier = oauth_state.pkce_verifier.clone();
-    if let Some(ref verifier) = pkce_verifier {
-        form_data.push(("code_verifier", verifier));
-    }
-
-    let token_response = client
-        .post(ANTHROPIC_TOKEN_URL)
-        .form(&form_data)
-        .send()
-        .await
-        .map_err(|e| Error::Internal(format!("Token exchange failed: {}", e)))?;
-
-    if !token_response.status().is_success() {
-        let error_text = token_response.text().await.unwrap_or_default();
-        warn!(error = %error_text, "OAuth token exchange failed");
-        return Err(Error::Validation(format!(
-            "Token exchange failed: {}",
-            error_text
-        )));
-    }
-
-    #[derive(Deserialize)]
-    struct TokenResponse {
-        access_token: String,
-        refresh_token: Option<String>,
-        expires_in: Option<i64>,
-    }
-
-    let tokens: TokenResponse = token_response
-        .json()
-        .await
-        .map_err(|e| Error::Internal(format!("Failed to parse token response: {}", e)))?;
-
-    // Calculate token expiry
-    let expires_at = tokens
-        .expires_in
-        .map(|secs| Utc::now() + chrono::Duration::seconds(secs));
-
-    // Update provider with OAuth tokens
-    if oauth_state.provider_type == "llm" {
-        if let Some(provider) =
-            get_llm_provider_by_name(&state.db, &oauth_state.provider_name).await?
-        {
-            update_llm_provider(
-                &state.db,
-                &provider.id,
-                UpdateLlmProvider {
-                    oauth_access_token: Some(tokens.access_token.clone()),
-                    oauth_refresh_token: tokens.refresh_token.clone(),
-                    oauth_token_expires_at: expires_at,
-                    ..Default::default()
-                },
-            )
-            .await?;
-
-            // Refresh in-memory provider cache with new OAuth tokens
-            if let Err(e) = state.llm.refresh_providers().await {
-                warn!(error = %e, "Failed to refresh LLM provider cache after OAuth");
-            }
-        }
-    } else if oauth_state.provider_type == "embedding" {
-        if let Some(provider) =
-            get_embedding_provider_by_name(&state.db, &oauth_state.provider_name).await?
-        {
-            update_embedding_provider(
-                &state.db,
-                &provider.id,
-                UpdateEmbeddingProvider {
-                    oauth_access_token: Some(tokens.access_token.clone()),
-                    oauth_refresh_token: tokens.refresh_token.clone(),
-                    oauth_token_expires_at: expires_at,
-                    ..Default::default()
-                },
-            )
-            .await?;
-
-            // Refresh in-memory provider cache with new OAuth tokens
-            if let Err(e) = state.embeddings.refresh_providers().await {
-                warn!(error = %e, "Failed to refresh embedding provider cache after OAuth");
-            }
-        }
-    }
-
-    // Clean up OAuth state
-    delete_provider_oauth_state(&state.db, &state_token).await?;
-
-    info!(
-        provider = %oauth_state.provider_name,
-        provider_type = %oauth_state.provider_type,
-        "OAuth authentication successful"
-    );
-
-    Ok(Json(json!({
-        "success": true,
-        "provider": oauth_state.provider_name,
-        "provider_type": oauth_state.provider_type,
-        "has_refresh_token": tokens.refresh_token.is_some(),
-    })))
 }
 
 // ============================================================================
