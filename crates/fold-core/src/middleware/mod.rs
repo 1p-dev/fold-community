@@ -20,6 +20,7 @@ use crate::{error::Error, AppState};
 use axum::{
     body::Body,
     extract::{Request, State},
+    http::{header, HeaderMap, Method},
     middleware::Next,
     response::Response,
 };
@@ -107,6 +108,9 @@ pub async fn require_auth(
 
     // Browser sessions are used only when the request has no bearer identity.
     if let Some(session_id) = jar.get(SESSION_COOKIE_NAME).map(|c| c.value().to_string()) {
+        if requires_same_origin_check(req.method()) {
+            verify_same_origin(req.headers(), &crate::config::config().server.public_url)?;
+        }
         if let Ok(session_user) = validate_session_internal(&state, &session_id).await {
             let auth_user: AuthUser = session_user.into();
             req.extensions_mut().insert(auth_user);
@@ -115,6 +119,90 @@ pub async fn require_auth(
     }
 
     Err(Error::Unauthenticated)
+}
+
+fn requires_same_origin_check(method: &Method) -> bool {
+    !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+fn verify_same_origin(headers: &HeaderMap, public_url: &str) -> Result<(), Error> {
+    let reject = || Error::PermissionDenied("Cross-origin cookie request rejected".into());
+    let expected = parse_url_origin(public_url).ok_or_else(reject)?;
+
+    // Check Origin first; when present it is authoritative and must not fall
+    // back to Referer on mismatch, parse failure, or duplicate headers.
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    if let Some(first) = origins.next() {
+        if origins.next().is_some() {
+            return Err(reject());
+        }
+        let actual = first
+            .to_str()
+            .ok()
+            .and_then(parse_origin_header)
+            .ok_or_else(reject)?;
+        return if actual == expected {
+            Ok(())
+        } else {
+            Err(reject())
+        };
+    }
+
+    // Fall back to Referer only when Origin is absent.
+    let mut referers = headers.get_all(header::REFERER).iter();
+    if let Some(first) = referers.next() {
+        if referers.next().is_some() {
+            return Err(reject());
+        }
+        let actual = first
+            .to_str()
+            .ok()
+            .and_then(parse_url_origin)
+            .ok_or_else(reject)?;
+        return if actual == expected {
+            Ok(())
+        } else {
+            Err(reject())
+        };
+    }
+
+    Err(reject())
+}
+
+fn parse_url_origin(raw: &str) -> Option<url::Origin> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    match parsed.origin() {
+        origin @ url::Origin::Tuple(_, _, _) => Some(origin),
+        url::Origin::Opaque(_) => None,
+    }
+}
+
+fn parse_origin_header(raw: &str) -> Option<url::Origin> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+        || trimmed.ends_with('/')
+    {
+        return None;
+    }
+    match parsed.origin() {
+        origin @ url::Origin::Tuple(_, _, _) => Some(origin),
+        url::Origin::Opaque(_) => None,
+    }
 }
 
 async fn auth_user_for_token(state: &AppState, auth: &AuthContext) -> Result<AuthUser, Error> {
@@ -209,4 +297,127 @@ async fn validate_session_internal(
         name: user.display_name,
         role: user.role,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn requires_same_origin_check_covers_unsafe_methods_only() {
+        assert!(!requires_same_origin_check(&Method::GET));
+        assert!(!requires_same_origin_check(&Method::HEAD));
+        assert!(!requires_same_origin_check(&Method::OPTIONS));
+
+        assert!(requires_same_origin_check(&Method::POST));
+        assert!(requires_same_origin_check(&Method::PUT));
+        assert!(requires_same_origin_check(&Method::PATCH));
+        assert!(requires_same_origin_check(&Method::DELETE));
+    }
+
+    #[test]
+    fn verify_same_origin_allows_matching_origin_and_referer_fallback() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://fold.example.com"),
+        );
+        assert!(verify_same_origin(&h, "https://fold.example.com").is_ok());
+        assert!(verify_same_origin(&h, "https://fold.example.com/subpath").is_ok());
+
+        let mut default_port = HeaderMap::new();
+        default_port.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("HTTPS://FOLD.EXAMPLE.COM:443"),
+        );
+        assert!(verify_same_origin(&default_port, "https://fold.example.com").is_ok());
+
+        let mut referer_only = HeaderMap::new();
+        referer_only.insert(
+            header::REFERER,
+            HeaderValue::from_static("https://fold.example.com/settings/tokens?tab=1"),
+        );
+        assert!(verify_same_origin(&referer_only, "https://fold.example.com").is_ok());
+    }
+
+    #[test]
+    fn verify_same_origin_refuses_cross_origin_missing_malformed_and_duplicate() {
+        let public_url = "https://fold.example.com";
+
+        for bad_origin in [
+            "https://evil.example.com",
+            "https://sub.fold.example.com",
+            "https://fold.example.com.evil.com",
+            "http://fold.example.com",
+            "https://fold.example.com:8443",
+            "null",
+            "file:///etc/passwd",
+            "https://fold.example.com/path",
+            "https://fold.example.com/",
+            "https://user@fold.example.com",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(header::ORIGIN, HeaderValue::from_str(bad_origin).unwrap());
+            assert!(
+                verify_same_origin(&h, public_url).is_err(),
+                "expected Origin {bad_origin:?} to be refused"
+            );
+        }
+
+        // Mismatched or null Origin must not fall back to a matching Referer.
+        for bad_origin in ["https://evil.example.com", "null"] {
+            let mut h = HeaderMap::new();
+            h.insert(header::ORIGIN, HeaderValue::from_str(bad_origin).unwrap());
+            h.insert(
+                header::REFERER,
+                HeaderValue::from_static("https://fold.example.com/page"),
+            );
+            assert!(verify_same_origin(&h, public_url).is_err());
+        }
+
+        // Duplicate Origin headers are refused even if the first matches.
+        let mut dup_origin = HeaderMap::new();
+        dup_origin.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://fold.example.com"),
+        );
+        dup_origin.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example.com"),
+        );
+        assert!(verify_same_origin(&dup_origin, public_url).is_err());
+
+        // Cross-origin Referer without Origin is refused.
+        let mut bad_referer = HeaderMap::new();
+        bad_referer.insert(
+            header::REFERER,
+            HeaderValue::from_static("https://evil.example.com/https://fold.example.com"),
+        );
+        assert!(verify_same_origin(&bad_referer, public_url).is_err());
+
+        // Duplicate Referer headers are refused.
+        let mut dup_referer = HeaderMap::new();
+        dup_referer.append(
+            header::REFERER,
+            HeaderValue::from_static("https://fold.example.com/a"),
+        );
+        dup_referer.append(
+            header::REFERER,
+            HeaderValue::from_static("https://evil.example.com/b"),
+        );
+        assert!(verify_same_origin(&dup_referer, public_url).is_err());
+
+        // Missing both Origin and Referer is refused.
+        assert!(verify_same_origin(&HeaderMap::new(), public_url).is_err());
+
+        // Malformed PUBLIC_URL fails closed.
+        let mut valid_origin = HeaderMap::new();
+        valid_origin.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://fold.example.com"),
+        );
+        assert!(verify_same_origin(&valid_origin, "not-a-url").is_err());
+        assert!(verify_same_origin(&valid_origin, "").is_err());
+    }
 }

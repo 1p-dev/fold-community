@@ -8,10 +8,17 @@
 
 mod common;
 
-use axum::http::header::{COOKIE, SET_COOKIE};
+use axum::http::header::{AUTHORIZATION, COOKIE, ORIGIN, REFERER, SET_COOKIE};
 use axum::http::{HeaderValue, StatusCode};
 use chrono::{Duration, Utc};
-use serde_json::Value;
+use serde_json::{json, Value};
+
+fn expected_public_origin() -> String {
+    url::Url::parse(&fold_core::config::config().server.public_url)
+        .expect("valid PUBLIC_URL")
+        .origin()
+        .ascii_serialization()
+}
 
 async fn insert_session(pool: &fold_core::db::DbPool, session_id: &str, user_id: &str, expires_in: Duration) {
     let expires = (Utc::now() + expires_in).to_rfc3339();
@@ -174,4 +181,173 @@ async fn cookie_only_expired_and_unknown_sessions_refused() {
             .status_code(),
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn cross_origin_cookie_writes_refused() {
+    let (server, pool) = common::build_test_app().await;
+    insert_session(&pool, "sess-csrf-admin", "test-user", Duration::days(1)).await;
+    let cookie = HeaderValue::from_static("fold_session=sess-csrf-admin");
+    let matching_referer =
+        HeaderValue::from_str(&format!("{}/settings/tokens", expected_public_origin())).unwrap();
+
+    // Cross-origin Origin on POST
+    let resp = server
+        .post("/auth/tokens")
+        .add_header(COOKIE, cookie.clone())
+        .add_header(ORIGIN, HeaderValue::from_static("https://evil.example.com"))
+        .json(&json!({ "name": "csrf-token" }))
+        .await;
+    assert_eq!(resp.status_code(), StatusCode::FORBIDDEN);
+
+    // Different port on same host
+    let resp = server
+        .post("/auth/tokens")
+        .add_header(COOKIE, cookie.clone())
+        .add_header(ORIGIN, HeaderValue::from_static("http://localhost:9999"))
+        .json(&json!({ "name": "csrf-port" }))
+        .await;
+    assert_eq!(resp.status_code(), StatusCode::FORBIDDEN);
+
+    // Origin: null
+    let resp = server
+        .post("/auth/tokens")
+        .add_header(COOKIE, cookie.clone())
+        .add_header(ORIGIN, HeaderValue::from_static("null"))
+        .json(&json!({ "name": "csrf-null" }))
+        .await;
+    assert_eq!(resp.status_code(), StatusCode::FORBIDDEN);
+
+    // Cross-origin Origin must not fall back to a matching Referer
+    let resp = server
+        .post("/auth/tokens")
+        .add_header(COOKIE, cookie.clone())
+        .add_header(ORIGIN, HeaderValue::from_static("https://evil.example.com"))
+        .add_header(REFERER, matching_referer)
+        .json(&json!({ "name": "csrf-referer-fallback" }))
+        .await;
+    assert_eq!(resp.status_code(), StatusCode::FORBIDDEN);
+
+    // Missing both Origin and Referer
+    let resp = server
+        .post("/auth/tokens")
+        .add_header(COOKIE, cookie.clone())
+        .json(&json!({ "name": "csrf-no-headers" }))
+        .await;
+    assert_eq!(resp.status_code(), StatusCode::FORBIDDEN);
+
+    // Cross-origin Referer with no Origin
+    let resp = server
+        .post("/auth/tokens")
+        .add_header(COOKIE, cookie.clone())
+        .add_header(
+            REFERER,
+            HeaderValue::from_static("https://evil.example.com/attack"),
+        )
+        .json(&json!({ "name": "csrf-bad-referer" }))
+        .await;
+    assert_eq!(resp.status_code(), StatusCode::FORBIDDEN);
+
+    // Confirm none of the rejected POSTs created a token
+    let (token_count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM api_tokens WHERE user_id = 'test-user'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(token_count, 0);
+
+    // PUT, PATCH, and DELETE are also refused by require_auth (403 before handler's 404)
+    let put_resp = server
+        .put("/providers/llm/nonexistent")
+        .add_header(COOKIE, cookie.clone())
+        .add_header(ORIGIN, HeaderValue::from_static("https://evil.example.com"))
+        .json(&json!({}))
+        .await;
+    assert_eq!(put_resp.status_code(), StatusCode::FORBIDDEN);
+
+    let patch_resp = server
+        .patch("/users/nonexistent")
+        .add_header(COOKIE, cookie.clone())
+        .add_header(ORIGIN, HeaderValue::from_static("https://evil.example.com"))
+        .json(&json!({}))
+        .await;
+    assert_eq!(patch_resp.status_code(), StatusCode::FORBIDDEN);
+
+    let delete_resp = server
+        .delete("/auth/tokens/nonexistent")
+        .add_header(COOKIE, cookie.clone())
+        .add_header(ORIGIN, HeaderValue::from_static("https://evil.example.com"))
+        .await;
+    assert_eq!(delete_resp.status_code(), StatusCode::FORBIDDEN);
+
+    // Safe GET with a cross-origin Origin header remains allowed
+    let get_resp = server
+        .get("/auth/me")
+        .add_header(COOKIE, cookie)
+        .add_header(ORIGIN, HeaderValue::from_static("https://evil.example.com"))
+        .await;
+    assert_eq!(get_resp.status_code(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn same_origin_cookie_writes_allowed() {
+    let (server, pool) = common::build_test_app().await;
+    insert_session(&pool, "sess-csrf-ok", "test-user", Duration::days(1)).await;
+    let cookie = HeaderValue::from_static("fold_session=sess-csrf-ok");
+    let same_origin = expected_public_origin();
+
+    // POST with matching Origin succeeds
+    let create_resp = server
+        .post("/auth/tokens")
+        .add_header(COOKIE, cookie.clone())
+        .add_header(ORIGIN, HeaderValue::from_str(&same_origin).unwrap())
+        .json(&json!({ "name": "same-origin-token" }))
+        .await;
+    assert_eq!(create_resp.status_code(), StatusCode::OK);
+    let created: Value = create_resp.json();
+    let token_id = created["id"].as_str().expect("created token id");
+
+    // DELETE with no Origin and matching Referer succeeds
+    let referer = HeaderValue::from_str(&format!("{same_origin}/settings/tokens")).unwrap();
+    let delete_resp = server
+        .delete(&format!("/auth/tokens/{token_id}"))
+        .add_header(COOKIE, cookie)
+        .add_header(REFERER, referer)
+        .await;
+    assert_eq!(delete_resp.status_code(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn bearer_writes_allowed_from_any_origin() {
+    let (server, pool) = common::build_test_app().await;
+    let token = common::create_test_token(&pool, "test-user", None).await;
+    let auth = common::bearer_auth(&token);
+
+    // Bearer POST from an arbitrary cross-origin Origin is allowed
+    let resp = server
+        .post("/auth/tokens")
+        .add_header(AUTHORIZATION, auth.clone())
+        .add_header(ORIGIN, HeaderValue::from_static("https://evil.example.com"))
+        .json(&json!({ "name": "bearer-cross-origin" }))
+        .await;
+    assert_eq!(resp.status_code(), StatusCode::OK);
+
+    // Bearer POST with no Origin or Referer is allowed
+    let resp = server
+        .post("/auth/tokens")
+        .add_header(AUTHORIZATION, auth.clone())
+        .json(&json!({ "name": "bearer-no-origin" }))
+        .await;
+    assert_eq!(resp.status_code(), StatusCode::OK);
+
+    // Bearer POST with a session cookie also present still follows the Bearer path
+    insert_session(&pool, "sess-csrf-bearer", "test-user", Duration::days(1)).await;
+    let resp = server
+        .post("/auth/tokens")
+        .add_header(AUTHORIZATION, auth)
+        .add_header(COOKIE, HeaderValue::from_static("fold_session=sess-csrf-bearer"))
+        .add_header(ORIGIN, HeaderValue::from_static("https://evil.example.com"))
+        .json(&json!({ "name": "bearer-plus-cookie" }))
+        .await;
+    assert_eq!(resp.status_code(), StatusCode::OK);
 }
