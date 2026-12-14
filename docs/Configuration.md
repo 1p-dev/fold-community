@@ -185,6 +185,11 @@ EMBEDDING_DIMENSION=768          # Default: 768 dimensions for all providers
 # Use Gemini for embeddings
 GOOGLE_API_KEY=your-gemini-api-key
 GEMINI_EMBEDDING_MODEL=gemini-embedding-001   # Default
+# Optional: custom Gemini embedding base URL (e.g. a model proxy; https required,
+# http allowed only for loopback). Unset or empty uses
+# https://generativelanguage.googleapis.com/v1beta. Reconciled on startup
+# alongside GOOGLE_API_KEY.
+# GEMINI_EMBEDDING_BASE_URL=https://generativelanguage.googleapis.com/v1beta
 ```
 
 **Characteristics:**

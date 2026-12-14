@@ -1223,7 +1223,14 @@ async fn test_embedding(
 
     // Test based on provider type
     let result = match provider.name.as_str() {
-        "gemini" => test_gemini_embedding(&client, api_key, &model).await,
+        "gemini" => {
+            let base_url = provider
+                .endpoint()
+                .map(|e| e.trim().trim_end_matches('/').to_string())
+                .filter(|e| !e.is_empty())
+                .unwrap_or_else(|| crate::config::DEFAULT_GEMINI_EMBEDDING_BASE_URL.to_string());
+            test_gemini_embedding(&client, &base_url, api_key, &model).await
+        }
         "openai" => test_openai_embedding(&client, api_key, &model).await,
         "openrouter" => test_openrouter_embedding(&client, api_key, &model).await,
         "ollama" => {
@@ -1294,12 +1301,15 @@ async fn test_embedding(
 /// Test Gemini Embedding API.
 async fn test_gemini_embedding(
     client: &reqwest::Client,
+    base_url: &str,
     api_key: &str,
     model: &str,
 ) -> std::result::Result<(usize, ProviderTestUsage), (String, String)> {
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:embedContent?key={}",
-        model, api_key
+        "{}/models/{}:embedContent?key={}",
+        base_url.trim_end_matches('/'),
+        model,
+        api_key
     );
 
     let body = json!({
@@ -1860,5 +1870,54 @@ fn build_llm_provider_response(provider: LlmProviderRow) -> LlmProviderResponse 
         created_at: provider.created_at,
         updated_at: provider.updated_at,
         last_used_at: provider.last_used_at,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{extract::Query, http::Uri, routing::post, Router};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn test_gemini_embedding_uses_configured_base_url() {
+        let seen: Arc<Mutex<Option<(String, Option<String>)>>> = Arc::new(Mutex::new(None));
+        let app = Router::new().fallback(post({
+            let seen = seen.clone();
+            move |uri: Uri, Query(q): Query<HashMap<String, String>>| {
+                let seen = seen.clone();
+                async move {
+                    *seen.lock().unwrap() = Some((uri.path().to_string(), q.get("key").cloned()));
+                    Json(json!({
+                        "embedding": { "values": vec![0.25_f32; 768] }
+                    }))
+                }
+            }
+        }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let base_url = format!("http://{addr}/gemini/v1beta/");
+        let (dim, _usage) =
+            test_gemini_embedding(&client, &base_url, "p1m_probe_key", "gemini-embedding-001")
+                .await
+                .unwrap();
+
+        assert_eq!(dim, 768);
+        assert_eq!(
+            seen.lock().unwrap().as_ref(),
+            Some(&(
+                "/gemini/v1beta/models/gemini-embedding-001:embedContent".to_string(),
+                Some("p1m_probe_key".to_string())
+            ))
+        );
+
+        handle.abort();
     }
 }

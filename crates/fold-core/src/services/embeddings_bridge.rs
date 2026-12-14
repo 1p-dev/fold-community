@@ -113,6 +113,8 @@ fn row_to_runtime_provider(row: EmbeddingProviderRow) -> RuntimeEmbeddingProvide
         base_url: config
             .get("endpoint")
             .and_then(|e| e.as_str())
+            .map(|e| e.trim().trim_end_matches('/'))
+            .filter(|e| !e.is_empty())
             .map(String::from)
             .unwrap_or_else(|| default_endpoint(&row.name)),
         model: config
@@ -150,18 +152,19 @@ impl EmbeddingService {
     ///
     /// On first run, seeds providers from environment variables.
     pub async fn new(db: DbPool, config: &EmbeddingConfig) -> Result<Self> {
-        // Reconcile stored API keys with the environment on every startup.
-        // Seeding only runs when the table is empty, so a rotated env secret
-        // otherwise never reaches the stored row and fold keeps presenting
-        // the revoked key forever (issue #40). Only the credential is
-        // reconciled — enabled/priority/model set via the API are preserved.
+        // Reconcile stored API keys and endpoints with the environment on every
+        // startup. Seeding only runs when the table is empty, so a rotated env
+        // secret or changed base URL (GEMINI_EMBEDDING_BASE_URL) otherwise
+        // never reaches the stored row (issue #40). Only the credential and
+        // endpoint are reconciled — enabled/priority/model set via the API are
+        // preserved.
         match reconcile_embedding_provider_keys_from_env(&db, &config.providers).await {
             Ok(0) => {}
             Ok(n) => info!(
                 reconciled = n,
-                "Embedding provider API keys updated from environment"
+                "Embedding provider credentials/endpoints updated from environment"
             ),
-            Err(e) => warn!(error = %e, "Failed to reconcile embedding provider keys from env"),
+            Err(e) => warn!(error = %e, "Failed to reconcile embedding providers from env"),
         }
 
         // Try to load providers from database
@@ -716,5 +719,140 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(error, Error::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn startup_reconcile_moves_gemini_endpoint_to_proxy_and_back_and_routes_calls() {
+        use axum::{
+            extract::{Query, State},
+            http::Uri,
+            routing::post,
+            Json, Router,
+        };
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let captured: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+        // Use fallback on Uri::path() because Axum 0.7 treats `:suffix` segments as path params.
+        let app = Router::new()
+            .fallback(post(
+                |State(log): State<Arc<Mutex<Vec<(String, Option<String>)>>>>,
+                 uri: Uri,
+                 Query(q): Query<HashMap<String, String>>| async move {
+                    let path = uri.path().to_string();
+                    log.lock().unwrap().push((path.clone(), q.get("key").cloned()));
+                    if path == "/gemini/v1beta/models/gemini-embedding-001:embedContent" {
+                        Json(serde_json::json!({
+                            "embedding": { "values": vec![0.1_f32; 768] }
+                        }))
+                    } else if path == "/gemini/v1beta/models/gemini-embedding-001:batchEmbedContents" {
+                        Json(serde_json::json!({
+                            "embeddings": [
+                                { "values": vec![0.1_f32; 768] },
+                                { "values": vec![0.2_f32; 768] }
+                            ]
+                        }))
+                    } else {
+                        panic!("unexpected proxy path: {path}");
+                    }
+                },
+            ))
+            .with_state(captured.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        crate::db::migrate(&pool).await.unwrap();
+
+        // 1. Initial boot without GEMINI_EMBEDDING_BASE_URL seeds the default endpoint.
+        let initial_env = HashMap::from([("GOOGLE_API_KEY", "shared-google-key")]);
+        let initial_cfg = crate::config::Config::parse_embedding_config_from_lookup(|k| {
+            initial_env.get(k).map(ToString::to_string)
+        });
+        let _svc1 = EmbeddingService::new(pool.clone(), &initial_cfg)
+            .await
+            .unwrap();
+        let row = crate::db::get_embedding_provider_by_name(&pool, "gemini")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.api_key.as_deref(), Some("shared-google-key"));
+        assert_eq!(
+            row.endpoint().as_deref(),
+            Some(crate::config::DEFAULT_GEMINI_EMBEDDING_BASE_URL)
+        );
+
+        // 2. Restart with GEMINI_EMBEDDING_BASE_URL pointing at the proxy + derived key.
+        let proxy_base = format!("http://{addr}/gemini/v1beta");
+        let proxy_env = HashMap::from([
+            ("GOOGLE_API_KEY", "p1m_derived_tenant_key"),
+            ("GEMINI_EMBEDDING_BASE_URL", proxy_base.as_str()),
+        ]);
+        let proxy_cfg = crate::config::Config::parse_embedding_config_from_lookup(|k| {
+            proxy_env.get(k).map(ToString::to_string)
+        });
+        let svc2 = EmbeddingService::new(pool.clone(), &proxy_cfg)
+            .await
+            .unwrap();
+        let row = crate::db::get_embedding_provider_by_name(&pool, "gemini")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.api_key.as_deref(), Some("p1m_derived_tenant_key"));
+        assert_eq!(row.endpoint().as_deref(), Some(proxy_base.as_str()));
+
+        // Live single + batch calls must hit the proxy with ?key=p1m_derived_tenant_key.
+        let single = svc2.embed_single("hello").await.unwrap();
+        assert_eq!(single.len(), 768);
+        let batch = svc2
+            .embed(vec!["one".to_string(), "two".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(batch.len(), 2);
+        {
+            let calls = captured.lock().unwrap();
+            assert_eq!(
+                calls.as_slice(),
+                &[
+                    (
+                        "/gemini/v1beta/models/gemini-embedding-001:embedContent".to_string(),
+                        Some("p1m_derived_tenant_key".to_string())
+                    ),
+                    (
+                        "/gemini/v1beta/models/gemini-embedding-001:batchEmbedContents".to_string(),
+                        Some("p1m_derived_tenant_key".to_string())
+                    ),
+                ]
+            );
+        }
+
+        // 3. Restart with GEMINI_EMBEDDING_BASE_URL unset moves the stored row back to default.
+        let reverted_env = HashMap::from([("GOOGLE_API_KEY", "shared-google-key")]);
+        let reverted_cfg = crate::config::Config::parse_embedding_config_from_lookup(|k| {
+            reverted_env.get(k).map(ToString::to_string)
+        });
+        let _svc3 = EmbeddingService::new(pool.clone(), &reverted_cfg)
+            .await
+            .unwrap();
+        let row = crate::db::get_embedding_provider_by_name(&pool, "gemini")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.api_key.as_deref(), Some("shared-google-key"));
+        assert_eq!(
+            row.endpoint().as_deref(),
+            Some(crate::config::DEFAULT_GEMINI_EMBEDDING_BASE_URL)
+        );
+        let runtime = row_to_runtime_provider(row);
+        assert_eq!(
+            runtime.base_url,
+            crate::config::DEFAULT_GEMINI_EMBEDDING_BASE_URL
+        );
+
+        server_handle.abort();
     }
 }

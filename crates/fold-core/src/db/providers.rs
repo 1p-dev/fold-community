@@ -875,16 +875,22 @@ pub async fn seed_embedding_providers_from_env(
     Ok(results)
 }
 
-/// Reconcile stored embedding provider API keys with the environment.
+/// Reconcile stored embedding provider API keys (and Gemini's endpoint) with the environment.
 ///
-/// Seeding only runs when the table is empty, so a rotated env secret never
-/// reaches an existing row — fold keeps presenting the revoked key until an
-/// operator PUTs the provider by hand (issue #40). In env-seeded
-/// deployments the environment is the operator's source of truth for the
-/// credential, so a differing non-empty env key overwrites the stored one.
-/// Nothing else is touched: enabled, priority, and config set via the API
-/// are preserved, and OAuth providers (`auth_type != 'api_key'`) are never
-/// altered. Returns the number of rows updated; each update is logged.
+/// Seeding only runs when the table is empty, so a rotated env secret or a
+/// changed Gemini base URL (`GEMINI_EMBEDDING_BASE_URL`) otherwise never
+/// reaches an existing row — fold would keep presenting the old key or
+/// endpoint until an operator PUTs the provider by hand (issue #40). In
+/// env-seeded deployments the environment is the operator's source of truth
+/// for the credential, and for `gemini` it is also the source of truth for
+/// `config.endpoint` (in both directions: default to proxy and back). Other
+/// providers (`openai`, `openrouter`) have no env base-URL setting, so any
+/// API-configured custom endpoint on those rows is preserved. Nothing else is
+/// touched: enabled, priority, model, dimension, search_priority, and other
+/// config keys set via the API are preserved, OAuth providers
+/// (`auth_type != 'api_key'`) are never altered, and an empty env key skips
+/// reconciliation for that provider. Returns the number of rows updated; each
+/// update is logged.
 pub async fn reconcile_embedding_provider_keys_from_env(
     pool: &DbPool,
     providers: &[crate::config::EmbeddingProvider],
@@ -894,25 +900,82 @@ pub async fn reconcile_embedding_provider_keys_from_env(
         if provider.api_key.trim().is_empty() {
             continue;
         }
-        let result = sqlx::query(
+        // Only Gemini has an env base-URL setting (GEMINI_EMBEDDING_BASE_URL);
+        // openai/openrouter use fixed defaults in config.rs, so resetting their
+        // stored endpoint would overwrite an operator's API-set custom proxy.
+        let reconcile_endpoint = provider.name == "gemini";
+        let env_base_url = provider.base_url.trim().trim_end_matches('/');
+
+        let rows: Vec<(String, Option<String>, String)> = sqlx::query_as(
             r#"
-            UPDATE embedding_providers
-            SET api_key = ?, updated_at = datetime('now')
+            SELECT id, api_key, config
+            FROM embedding_providers
             WHERE name = ? AND auth_type = 'api_key'
-              AND (api_key IS NULL OR api_key != ?)
             "#,
         )
-        .bind(&provider.api_key)
         .bind(&provider.name)
-        .bind(&provider.api_key)
-        .execute(pool)
+        .fetch_all(pool)
         .await?;
-        if result.rows_affected() > 0 {
-            tracing::warn!(
-                provider = %provider.name,
-                "Stored embedding provider API key differed from environment; updated to the env value"
-            );
-            updated += result.rows_affected() as u32;
+
+        for (id, stored_key, stored_config) in rows {
+            let key_differs = stored_key.as_deref() != Some(provider.api_key.as_str());
+
+            let (mut config_map, parsed_ok) =
+                match serde_json::from_str::<JsonValue>(&stored_config) {
+                    Ok(JsonValue::Object(map)) => (map, true),
+                    _ => (serde_json::Map::new(), false),
+                };
+
+            let current_endpoint = config_map
+                .get("endpoint")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim());
+            let endpoint_differs = reconcile_endpoint
+                && !env_base_url.is_empty()
+                && current_endpoint != Some(env_base_url);
+
+            if !key_differs && !endpoint_differs {
+                continue;
+            }
+
+            let new_config = if endpoint_differs {
+                if !parsed_ok && !stored_config.trim().is_empty() {
+                    tracing::warn!(
+                        provider = %provider.name,
+                        "Stored embedding provider config was not a JSON object; replacing with endpoint object"
+                    );
+                }
+                config_map.insert(
+                    "endpoint".to_string(),
+                    JsonValue::String(env_base_url.to_string()),
+                );
+                serde_json::to_string(&JsonValue::Object(config_map))?
+            } else {
+                stored_config
+            };
+
+            let result = sqlx::query(
+                r#"
+                UPDATE embedding_providers
+                SET api_key = ?, config = ?, updated_at = datetime('now')
+                WHERE id = ? AND auth_type = 'api_key'
+                "#,
+            )
+            .bind(&provider.api_key)
+            .bind(&new_config)
+            .bind(&id)
+            .execute(pool)
+            .await?;
+
+            if result.rows_affected() > 0 {
+                tracing::warn!(
+                    provider = %provider.name,
+                    key_updated = key_differs,
+                    endpoint_updated = endpoint_differs,
+                    "Stored embedding provider differed from environment; updated to the env value"
+                );
+                updated += result.rows_affected() as u32;
+            }
         }
     }
     Ok(updated)
@@ -1214,6 +1277,238 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(updated, 0);
+    }
+
+    #[tokio::test]
+    async fn reconcile_moves_stored_endpoint_to_proxy_and_back_preserving_other_config() {
+        let pool = setup_test_db().await;
+        let default_url = crate::config::DEFAULT_GEMINI_EMBEDDING_BASE_URL;
+        let proxy_url = "https://proxy.example.com/gemini/v1beta";
+
+        // Seeded row with default endpoint, custom model/dimension/search_priority, and API-set priority.
+        upsert_embedding_provider(
+            &pool,
+            CreateEmbeddingProvider {
+                name: "gemini".to_string(),
+                enabled: false,
+                priority: 7,
+                search_priority: Some(3),
+                auth_type: "api_key".to_string(),
+                api_key: Some("shared-key".to_string()),
+                config: serde_json::json!({
+                    "model": "gemini-embedding-001",
+                    "dimension": 768,
+                    "endpoint": default_url
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1. Move to proxy with both key and endpoint changing (trailing slash normalized).
+        let to_proxy = vec![crate::config::EmbeddingProvider {
+            name: "gemini".to_string(),
+            base_url: format!("{proxy_url}/"),
+            model: "different-model-should-not-overwrite".to_string(),
+            api_key: "p1m_tenant_key".to_string(),
+            priority: 1,
+            search_priority: Some(5),
+        }];
+        let updated = reconcile_embedding_provider_keys_from_env(&pool, &to_proxy)
+            .await
+            .unwrap();
+        assert_eq!(updated, 1);
+
+        let row = get_embedding_provider_by_name(&pool, "gemini")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.api_key.as_deref(), Some("p1m_tenant_key"));
+        assert_eq!(row.endpoint().as_deref(), Some(proxy_url));
+        // Non-credential/non-endpoint fields stay preserved.
+        assert!(!row.is_enabled());
+        assert_eq!(row.priority, 7);
+        assert_eq!(row.model().as_deref(), Some("gemini-embedding-001"));
+        assert_eq!(row.dimension(), Some(768));
+        assert_eq!(row.search_priority(), Some(3));
+
+        // Re-running with matching key and endpoint is a no-op.
+        let updated = reconcile_embedding_provider_keys_from_env(&pool, &to_proxy)
+            .await
+            .unwrap();
+        assert_eq!(updated, 0);
+
+        // 2. Move BACK to default with ONLY the endpoint changing (same key).
+        let back_to_default_same_key = vec![crate::config::EmbeddingProvider {
+            name: "gemini".to_string(),
+            base_url: default_url.to_string(),
+            model: "gemini-embedding-001".to_string(),
+            api_key: "p1m_tenant_key".to_string(),
+            priority: 1,
+            search_priority: Some(5),
+        }];
+        let updated = reconcile_embedding_provider_keys_from_env(&pool, &back_to_default_same_key)
+            .await
+            .unwrap();
+        assert_eq!(updated, 1);
+
+        let row = get_embedding_provider_by_name(&pool, "gemini")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.api_key.as_deref(), Some("p1m_tenant_key"));
+        assert_eq!(row.endpoint().as_deref(), Some(default_url));
+        assert_eq!(row.model().as_deref(), Some("gemini-embedding-001"));
+        assert_eq!(row.dimension(), Some(768));
+        assert_eq!(row.search_priority(), Some(3));
+
+        // 3. Move to proxy with ONLY the endpoint changing (same key).
+        let to_proxy_same_key = vec![crate::config::EmbeddingProvider {
+            name: "gemini".to_string(),
+            base_url: proxy_url.to_string(),
+            model: "gemini-embedding-001".to_string(),
+            api_key: "p1m_tenant_key".to_string(),
+            priority: 1,
+            search_priority: Some(5),
+        }];
+        let updated = reconcile_embedding_provider_keys_from_env(&pool, &to_proxy_same_key)
+            .await
+            .unwrap();
+        assert_eq!(updated, 1);
+        let row = get_embedding_provider_by_name(&pool, "gemini")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.endpoint().as_deref(), Some(proxy_url));
+
+        // 4. Empty env key skips BOTH key and endpoint reconciliation.
+        let empty_key = vec![crate::config::EmbeddingProvider {
+            name: "gemini".to_string(),
+            base_url: default_url.to_string(),
+            model: "gemini-embedding-001".to_string(),
+            api_key: "   ".to_string(),
+            priority: 1,
+            search_priority: Some(5),
+        }];
+        let updated = reconcile_embedding_provider_keys_from_env(&pool, &empty_key)
+            .await
+            .unwrap();
+        assert_eq!(updated, 0);
+        let row = get_embedding_provider_by_name(&pool, "gemini")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.api_key.as_deref(), Some("p1m_tenant_key"));
+        assert_eq!(row.endpoint().as_deref(), Some(proxy_url));
+
+        // 5. Empty base_url reconciles key without clobbering stored endpoint.
+        let empty_base_url = vec![crate::config::EmbeddingProvider {
+            name: "gemini".to_string(),
+            base_url: "  ".to_string(),
+            model: "gemini-embedding-001".to_string(),
+            api_key: "key-only-update".to_string(),
+            priority: 1,
+            search_priority: Some(5),
+        }];
+        let updated = reconcile_embedding_provider_keys_from_env(&pool, &empty_base_url)
+            .await
+            .unwrap();
+        assert_eq!(updated, 1);
+        let row = get_embedding_provider_by_name(&pool, "gemini")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.api_key.as_deref(), Some("key-only-update"));
+        assert_eq!(row.endpoint().as_deref(), Some(proxy_url));
+
+        // 6. OAuth row is never altered (neither key nor endpoint).
+        upsert_embedding_provider(
+            &pool,
+            CreateEmbeddingProvider {
+                name: "oauth-embed".to_string(),
+                enabled: true,
+                priority: 2,
+                search_priority: None,
+                auth_type: "oauth".to_string(),
+                api_key: Some("oauth-token".to_string()),
+                config: serde_json::json!({"endpoint": default_url}),
+            },
+        )
+        .await
+        .unwrap();
+        let oauth_env = vec![crate::config::EmbeddingProvider {
+            name: "oauth-embed".to_string(),
+            base_url: proxy_url.to_string(),
+            model: "gemini-embedding-001".to_string(),
+            api_key: "new-key".to_string(),
+            priority: 2,
+            search_priority: None,
+        }];
+        let updated = reconcile_embedding_provider_keys_from_env(&pool, &oauth_env)
+            .await
+            .unwrap();
+        assert_eq!(updated, 0);
+        let oauth_row = get_embedding_provider_by_name(&pool, "oauth-embed")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(oauth_row.endpoint().as_deref(), Some(default_url));
+    }
+
+    #[tokio::test]
+    async fn reconcile_preserves_custom_endpoint_for_non_gemini_providers() {
+        let pool = setup_test_db().await;
+        let custom_endpoint = "https://custom-openai.example.com/v1";
+
+        upsert_embedding_provider(
+            &pool,
+            CreateEmbeddingProvider {
+                name: "openai".to_string(),
+                enabled: true,
+                priority: 2,
+                search_priority: None,
+                auth_type: "api_key".to_string(),
+                api_key: Some("sk-old".to_string()),
+                config: serde_json::json!({
+                    "model": "text-embedding-3-small",
+                    "endpoint": custom_endpoint
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+        let env = vec![crate::config::EmbeddingProvider {
+            name: "openai".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            api_key: "sk-rotated".to_string(),
+            priority: 2,
+            search_priority: None,
+        }];
+
+        // Key is reconciled, but API-configured custom endpoint stays intact.
+        let updated = reconcile_embedding_provider_keys_from_env(&pool, &env)
+            .await
+            .unwrap();
+        assert_eq!(updated, 1);
+        let row = get_embedding_provider_by_name(&pool, "openai")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.api_key.as_deref(), Some("sk-rotated"));
+        assert_eq!(row.endpoint().as_deref(), Some(custom_endpoint));
+
+        // Second run with same key is a no-op (does not reset endpoint).
+        let updated = reconcile_embedding_provider_keys_from_env(&pool, &env)
+            .await
+            .unwrap();
+        assert_eq!(updated, 0);
+        let row = get_embedding_provider_by_name(&pool, "openai")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.endpoint().as_deref(), Some(custom_endpoint));
     }
 
     #[tokio::test]

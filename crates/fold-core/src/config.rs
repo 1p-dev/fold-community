@@ -694,26 +694,46 @@ impl Config {
     /// Parse embedding providers from environment.
     /// Supports Gemini, OpenAI, OpenRouter, and Ollama with automatic fallback ordering.
     fn parse_embedding_config() -> EmbeddingConfig {
+        Self::parse_embedding_config_from_lookup(|key| env::var(key).ok())
+    }
+
+    /// Parse embedding providers from an arbitrary key lookup (for testing).
+    pub fn parse_embedding_config_from_lookup<F>(lookup: F) -> EmbeddingConfig
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let lookup_or =
+            |key: &str, default: &str| lookup(key).unwrap_or_else(|| default.to_string());
         let mut providers = Vec::new();
 
         // Gemini embeddings (priority 1 - free tier, good quality)
-        if let Ok(api_key) = env::var("GOOGLE_API_KEY") {
-            providers.push(EmbeddingProvider {
-                name: "gemini".to_string(),
-                base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
-                model: env_or("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001"),
-                api_key,
-                priority: 1,
-                search_priority: Some(5),
-            });
+        if let Some(api_key) = lookup("GOOGLE_API_KEY") {
+            match parse_gemini_embedding_base_url(lookup("GEMINI_EMBEDDING_BASE_URL")) {
+                Ok(base_url) => {
+                    providers.push(EmbeddingProvider {
+                        name: "gemini".to_string(),
+                        base_url,
+                        model: lookup_or("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001"),
+                        api_key,
+                        priority: 1,
+                        search_priority: Some(5),
+                    });
+                }
+                Err(reason) => {
+                    tracing::error!(
+                        reason,
+                        "Invalid GEMINI_EMBEDDING_BASE_URL; skipping environment Gemini embedding provider (any existing stored gemini row remains unchanged and in use)"
+                    );
+                }
+            }
         }
 
         // OpenAI embeddings (priority 2)
-        if let Ok(api_key) = env::var("OPENAI_API_KEY") {
+        if let Some(api_key) = lookup("OPENAI_API_KEY") {
             providers.push(EmbeddingProvider {
                 name: "openai".to_string(),
                 base_url: "https://api.openai.com/v1".to_string(),
-                model: env_or("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"),
+                model: lookup_or("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"),
                 api_key,
                 priority: 2,
                 search_priority: None,
@@ -722,15 +742,15 @@ impl Config {
 
         // OpenRouter embeddings (priority 3 - OpenAI-compatible)
         // Disable with OPENROUTER_EMBEDDING_ENABLED=false
-        if let Ok(api_key) = env::var("OPENROUTER_API_KEY") {
-            let enabled = env::var("OPENROUTER_EMBEDDING_ENABLED")
+        if let Some(api_key) = lookup("OPENROUTER_API_KEY") {
+            let enabled = lookup("OPENROUTER_EMBEDDING_ENABLED")
                 .map(|v| v.to_lowercase() != "false")
                 .unwrap_or(true);
             if enabled {
                 providers.push(EmbeddingProvider {
                     name: "openrouter".to_string(),
                     base_url: "https://openrouter.ai/api/v1".to_string(),
-                    model: env_or(
+                    model: lookup_or(
                         "OPENROUTER_EMBEDDING_MODEL",
                         "openai/text-embedding-3-small",
                     ),
@@ -742,13 +762,15 @@ impl Config {
         }
 
         // Ollama embeddings - local/self-hosted (priority 10 for index, 1 for search)
-        if let Ok(ollama_url) = env::var("OLLAMA_URL") {
-            let priority = env_or("OLLAMA_PRIORITY", "10").parse().unwrap_or(10);
-            let search_priority = env_or("OLLAMA_SEARCH_PRIORITY", "1").parse().unwrap_or(1);
+        if let Some(ollama_url) = lookup("OLLAMA_URL") {
+            let priority = lookup_or("OLLAMA_PRIORITY", "10").parse().unwrap_or(10);
+            let search_priority = lookup_or("OLLAMA_SEARCH_PRIORITY", "1")
+                .parse()
+                .unwrap_or(1);
             providers.push(EmbeddingProvider {
                 name: "ollama".to_string(),
                 base_url: ollama_url,
-                model: env_or("OLLAMA_EMBEDDING_MODEL", "nomic-embed-text:latest"),
+                model: lookup_or("OLLAMA_EMBEDDING_MODEL", "nomic-embed-text:latest"),
                 api_key: String::new(), // No authentication needed
                 priority,
                 search_priority: Some(search_priority),
@@ -765,7 +787,7 @@ impl Config {
             Self::embedding_dimension(&providers[0].model)
         };
 
-        let dimension = env_or("EMBEDDING_DIMENSION", &default_dim.to_string())
+        let dimension = lookup_or("EMBEDDING_DIMENSION", &default_dim.to_string())
             .parse()
             .unwrap_or(default_dim);
 
@@ -815,6 +837,46 @@ impl Config {
             768 // Default - universal standard
         }
     }
+}
+
+pub const DEFAULT_GEMINI_EMBEDDING_BASE_URL: &str =
+    "https://generativelanguage.googleapis.com/v1beta";
+
+/// Parse and validate `GEMINI_EMBEDDING_BASE_URL`.
+///
+/// Unset or empty/whitespace falls back to [`DEFAULT_GEMINI_EMBEDDING_BASE_URL`].
+/// Any non-empty value must be an `https` URL (or `http` strictly for loopback
+/// hosts: `localhost`, `127.0.0.0/8`, `::1`) with a host and without userinfo,
+/// query parameters, or fragments; trailing slashes are stripped.
+fn parse_gemini_embedding_base_url(
+    raw: Option<String>,
+) -> std::result::Result<String, &'static str> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_GEMINI_EMBEDDING_BASE_URL.to_string());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_GEMINI_EMBEDDING_BASE_URL.to_string());
+    }
+
+    let parsed = url::Url::parse(trimmed).map_err(|_| "malformed URL")?;
+    let loopback = matches!(parsed.host(), Some(url::Host::Ipv4(a)) if a.is_loopback())
+        || matches!(parsed.host(), Some(url::Host::Ipv6(a)) if a.is_loopback())
+        || parsed.host_str().is_some_and(|h| h.eq_ignore_ascii_case("localhost"));
+    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
+        return Err("scheme must be https (http only for loopback)");
+    }
+    if parsed.host_str().is_none() {
+        return Err("missing host");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("userinfo is not allowed");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("query string and fragment are not allowed");
+    }
+
+    Ok(trimmed.trim_end_matches('/').to_string())
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -1011,5 +1073,83 @@ mod tests {
         assert!(providers["corp"].enabled);
         assert!(providers["gitlab"].allow_new_users);
         assert!(!providers["gitlab"].enabled);
+    }
+
+    #[test]
+    fn gemini_embedding_base_url_defaults_when_unset_or_blank() {
+        for raw in [None, Some(""), Some("   ")] {
+            let mut values = HashMap::from([("GOOGLE_API_KEY", "test-key")]);
+            if let Some(v) = raw {
+                values.insert("GEMINI_EMBEDDING_BASE_URL", v);
+            }
+            let cfg = Config::parse_embedding_config_from_lookup(|k| {
+                values.get(k).map(ToString::to_string)
+            });
+            assert_eq!(cfg.providers.len(), 1);
+            assert_eq!(cfg.providers[0].name, "gemini");
+            assert_eq!(cfg.providers[0].base_url, DEFAULT_GEMINI_EMBEDDING_BASE_URL);
+        }
+    }
+
+    #[test]
+    fn gemini_embedding_base_url_accepts_proxy_and_trims_slashes() {
+        for (raw, expected) in [
+            (
+                "https://proxy.example.com/gemini/v1beta",
+                "https://proxy.example.com/gemini/v1beta",
+            ),
+            (
+                "  https://proxy.example.com/gemini/v1beta///  ",
+                "https://proxy.example.com/gemini/v1beta",
+            ),
+            (
+                "http://127.0.0.1:8080/gemini/v1beta/",
+                "http://127.0.0.1:8080/gemini/v1beta",
+            ),
+            (
+                "http://localhost:8080/gemini/v1beta/",
+                "http://localhost:8080/gemini/v1beta",
+            ),
+            (
+                "http://[::1]:8080/gemini/v1beta",
+                "http://[::1]:8080/gemini/v1beta",
+            ),
+        ] {
+            let values = HashMap::from([
+                ("GOOGLE_API_KEY", "p1m_test"),
+                ("GEMINI_EMBEDDING_BASE_URL", raw),
+            ]);
+            let cfg = Config::parse_embedding_config_from_lookup(|k| {
+                values.get(k).map(ToString::to_string)
+            });
+            assert_eq!(cfg.providers.len(), 1, "raw={raw:?}");
+            assert_eq!(cfg.providers[0].base_url, expected, "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn gemini_embedding_base_url_rejects_invalid_values_without_falling_back_to_google() {
+        for bad in [
+            "proxy.example.com/gemini/v1beta",
+            "http://proxy.example.com/gemini/v1beta",
+            "http://10.0.0.5:8080/gemini/v1beta",
+            "ftp://proxy.example.com/gemini/v1beta",
+            "https://proxy.example.com/gemini/v1beta?extra=1",
+            "https://proxy.example.com/gemini/v1beta#frag",
+            "https://user:pass@proxy.example.com/gemini/v1beta",
+            "///",
+        ] {
+            let values = HashMap::from([
+                ("GOOGLE_API_KEY", "p1m_test"),
+                ("GEMINI_EMBEDDING_BASE_URL", bad),
+            ]);
+            let cfg = Config::parse_embedding_config_from_lookup(|k| {
+                values.get(k).map(ToString::to_string)
+            });
+            assert!(
+                cfg.providers.is_empty(),
+                "expected invalid GEMINI_EMBEDDING_BASE_URL {bad:?} to fail closed"
+            );
+        }
     }
 }

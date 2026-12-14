@@ -1114,7 +1114,9 @@ impl EmbeddingService {
 
         let url = format!(
             "{}/models/{}:embedContent?key={}",
-            provider.base_url, provider.model, auth_token
+            provider.base_url.trim_end_matches('/'),
+            provider.model,
+            auth_token
         );
 
         let dimension = provider
@@ -1163,7 +1165,9 @@ impl EmbeddingService {
 
         let url = format!(
             "{}/models/{}:batchEmbedContents?key={}",
-            provider.base_url, provider.model, auth_token
+            provider.base_url.trim_end_matches('/'),
+            provider.model,
+            auth_token
         );
 
         let requests: Vec<_> = texts
