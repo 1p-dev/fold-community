@@ -1,9 +1,10 @@
 name: Release
 
-# Builds and publishes the Fold Community container image to GHCR and creates
-# the GitHub Release on version tags (v*), plus a guarded workflow_dispatch
-# path for building and pushing a single versioned image tag from an ancestor
-# of origin/main (never :latest, no GitHub Release).
+# Builds and publishes multi-arch (linux/amd64 + linux/arm64) Fold Community
+# container images to GHCR on native GitHub-hosted runners and creates the
+# GitHub Release on version tags (v*), plus a guarded workflow_dispatch path
+# for building and pushing a single suffixed image tag from an ancestor of
+# origin/main (never :latest, no GitHub Release).
 # Tag pushes remain dormant while the repository is private so private repos do
 # not consume billed GitHub-hosted minutes or push to private packages before
 # cutover; workflow_dispatch is explicitly allowed while private for security
@@ -30,13 +31,23 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  build-and-release:
+  build-release:
     if: github.event_name == 'push' && !github.event.repository.private
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:
-      contents: write
+      contents: read
       packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -53,6 +64,19 @@ jobs:
           fi
           echo "Verified ${GITHUB_REF_NAME} (${GITHUB_SHA}) is on origin/main"
 
+      - name: Compute image and per-arch cache references
+        id: meta
+        env:
+          REGISTRY_HOST: ${{ env.REGISTRY }}
+          REPO_NAME: ${{ env.IMAGE_NAME }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          repo_lc="${REPO_NAME,,}"
+          {
+            echo "image_repo=${REGISTRY_HOST}/${repo_lc}"
+            echo "cache_ref=${REGISTRY_HOST}/${repo_lc}:buildcache-${ARCH}"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -60,58 +84,150 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract version and image tags
-        id: version
-        run: |
-          ver="${GITHUB_REF_NAME#v}"
-          echo "version=${ver}" >> "$GITHUB_OUTPUT"
-          {
-            echo "tags<<EOF"
-            echo "${REGISTRY}/${IMAGE_NAME}:${ver}"
-            if [[ "$GITHUB_REF_NAME" != *-* ]]; then
-              echo "${REGISTRY}/${IMAGE_NAME}:latest"
-            fi
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      # Build into the runner's Docker first and verify the image before pushing.
+      # Build into the runner's Docker first and verify the image natively
+      # before pushing its digest.
       - name: Build image for verification
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
+          platforms: ${{ matrix.platform }}
           load: true
           push: false
           tags: fold:ci
-          # Registry cache: GHA cache is ref-scoped, so tag-only builds could
-          # never restore it. The buildcache ref on GHCR is shared across tags.
-          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
+          # Per-arch registry cache: GHA cache is ref-scoped, so tag-only
+          # builds could never restore it, and sharing one tag across arches
+          # would clobber the other arch's cache on every release.
+          cache-from: type=registry,ref=${{ steps.meta.outputs.cache_ref }}
 
       # The image runs as USER fold, so any file under /app without o+r or any
       # directory without o+x would break runtime execution if a build host ever
       # regresses to a restrictive umask (e.g. 077).
       - name: Verify runtime files under /app are world-readable
         run: |
+          if ! docker run --rm --entrypoint sh fold:ci -c 'test -x /app/fold'; then
+            echo "::error::/app/fold is missing or not executable"
+            exit 1
+          fi
           unreadable="$(docker run --rm --entrypoint sh fold:ci -c 'find /app \( ! -perm -0004 -o \( -type d ! -perm -0001 \) \)')"
           if [ -n "$unreadable" ]; then
             echo "::error::paths under /app are not world-readable (need o+r, dirs o+x):"
             echo "$unreadable"
             exit 1
           fi
-          echo "every file under /app is world-readable"
+          echo "every file under /app is world-readable and /app/fold is executable"
 
-      # Same context, same Dockerfile, same cache as the build above, so this
-      # hits local BuildKit cache and pushes the verified layers.
-      - name: Build and push Docker image
+      # Same context, Dockerfile, platform, and cache as the build above, so
+      # this hits local BuildKit cache and pushes the verified layers by digest.
+      - name: Push image by digest
+        id: push
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
-          push: true
-          tags: ${{ steps.version.outputs.tags }}
-          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
-          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache,mode=max
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.meta.outputs.image_repo }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=registry,ref=${{ steps.meta.outputs.cache_ref }}
+          cache-to: type=registry,ref=${{ steps.meta.outputs.cache_ref }},mode=max
+
+      - name: Export image digest
+        env:
+          ARCH: ${{ matrix.arch }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          DIGEST_DIR: ${{ runner.temp }}/digests
+        run: |
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected digest output for ${ARCH}: ${DIGEST}"
+            exit 1
+          fi
+          mkdir -p "$DIGEST_DIR"
+          printf '%s\n' "$DIGEST" > "${DIGEST_DIR}/${ARCH}.digest"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.arch }}.digest
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-and-release:
+    needs: build-release
+    if: github.event_name == 'push' && !github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download digest artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: release-digest-*
+          merge-multiple: true
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Merge multi-arch manifest and verify platforms
+        env:
+          REGISTRY_HOST: ${{ env.REGISTRY }}
+          REPO_NAME: ${{ env.IMAGE_NAME }}
+          DIGEST_DIR: ${{ runner.temp }}/digests
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          repo_lc="${REPO_NAME,,}"
+          image_repo="${REGISTRY_HOST}/${repo_lc}"
+
+          for arch in amd64 arm64; do
+            f="${DIGEST_DIR}/${arch}.digest"
+            if [[ ! -f "$f" ]]; then
+              echo "::error::Missing digest artifact for ${arch}"
+              exit 1
+            fi
+            d="$(tr -d '[:space:]' < "$f")"
+            if [[ ! "$d" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Invalid digest for ${arch}: ${d}"
+              exit 1
+            fi
+          done
+
+          amd64_digest="$(tr -d '[:space:]' < "${DIGEST_DIR}/amd64.digest")"
+          arm64_digest="$(tr -d '[:space:]' < "${DIGEST_DIR}/arm64.digest")"
+
+          tag_args=(--tag "${image_repo}:${ver}")
+          if [[ "$GITHUB_REF_NAME" != *-* ]]; then
+            tag_args+=(--tag "${image_repo}:latest")
+          fi
+
+          docker buildx imagetools create \
+            "${tag_args[@]}" \
+            "${image_repo}@${amd64_digest}" \
+            "${image_repo}@${arm64_digest}"
+
+          manifest="$(docker buildx imagetools inspect "${image_repo}:${ver}")"
+          echo "$manifest"
+          for plat in linux/amd64 linux/arm64; do
+            if ! grep -q "$plat" <<< "$manifest"; then
+              echo "::error::Merged manifest ${image_repo}:${ver} is missing ${plat}"
+              exit 1
+            fi
+          done
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -120,13 +236,17 @@ jobs:
           body_path: ${{ hashFiles(format('docs/releases/{0}.md', github.ref_name)) != '' && format('docs/releases/{0}.md', github.ref_name) || '' }}
           generate_release_notes: true
 
-  dispatch-image:
+  dispatch-preflight:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 10
     permissions:
       contents: read
-      packages: write
+      packages: read
+    outputs:
+      ref: ${{ steps.validate.outputs.ref }}
+      image_repo: ${{ steps.validate.outputs.image_repo }}
+      image_tag: ${{ steps.validate.outputs.image_tag }}
 
     steps:
       - name: Validate dispatch inputs
@@ -150,10 +270,11 @@ jobs:
             exit 1
           fi
           repo_lc="${REPO_NAME,,}"
+          image_repo="${REGISTRY_HOST}/${repo_lc}"
           {
             echo "ref=${INPUT_REF}"
-            echo "image_tag=${REGISTRY_HOST}/${repo_lc}:${INPUT_TAG}"
-            echo "cache_ref=${REGISTRY_HOST}/${repo_lc}:buildcache"
+            echo "image_repo=${image_repo}"
+            echo "image_tag=${image_repo}:${INPUT_TAG}"
           } >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -204,30 +325,175 @@ jobs:
           fi
           echo "Verified ${IMAGE_TAG} does not exist yet"
 
+  dispatch-build:
+    needs: dispatch-preflight
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.dispatch-preflight.outputs.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify checked-out ref matches preflight
+        env:
+          INPUT_REF: ${{ needs.dispatch-preflight.outputs.ref }}
+        run: |
+          resolved_head="$(git rev-parse HEAD)"
+          if [[ "$resolved_head" != "$INPUT_REF" ]]; then
+            echo "::error::Checked out HEAD (${resolved_head}) does not match requested ref (${INPUT_REF})"
+            exit 1
+          fi
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
       - name: Build image for verification
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
+          platforms: ${{ matrix.platform }}
           load: true
           push: false
           tags: fold:ci
-          cache-from: type=registry,ref=${{ steps.validate.outputs.cache_ref }}
+          cache-from: type=registry,ref=${{ needs.dispatch-preflight.outputs.image_repo }}:buildcache-${{ matrix.arch }}
 
       - name: Verify runtime files under /app are world-readable
         run: |
+          if ! docker run --rm --entrypoint sh fold:ci -c 'test -x /app/fold'; then
+            echo "::error::/app/fold is missing or not executable"
+            exit 1
+          fi
           unreadable="$(docker run --rm --entrypoint sh fold:ci -c 'find /app \( ! -perm -0004 -o \( -type d ! -perm -0001 \) \)')"
           if [ -n "$unreadable" ]; then
             echo "::error::paths under /app are not world-readable (need o+r, dirs o+x):"
             echo "$unreadable"
             exit 1
           fi
-          echo "every file under /app is world-readable"
+          echo "every file under /app is world-readable and /app/fold is executable"
 
-      - name: Build and push versioned Docker image (never latest)
+      - name: Push image by digest
+        id: push
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
-          push: true
-          tags: ${{ steps.validate.outputs.image_tag }}
-          cache-from: type=registry,ref=${{ steps.validate.outputs.cache_ref }}
-          cache-to: type=registry,ref=${{ steps.validate.outputs.cache_ref }},mode=max
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ needs.dispatch-preflight.outputs.image_repo }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=registry,ref=${{ needs.dispatch-preflight.outputs.image_repo }}:buildcache-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ needs.dispatch-preflight.outputs.image_repo }}:buildcache-${{ matrix.arch }},mode=max
+
+      - name: Export image digest
+        env:
+          ARCH: ${{ matrix.arch }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          DIGEST_DIR: ${{ runner.temp }}/digests
+        run: |
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected digest output for ${ARCH}: ${DIGEST}"
+            exit 1
+          fi
+          mkdir -p "$DIGEST_DIR"
+          printf '%s\n' "$DIGEST" > "${DIGEST_DIR}/${ARCH}.digest"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dispatch-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.arch }}.digest
+          if-no-files-found: error
+          retention-days: 1
+
+  dispatch-merge:
+    needs: [dispatch-preflight, dispatch-build]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Download digest artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: dispatch-digest-*
+          merge-multiple: true
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Merge multi-arch manifest for versioned tag (never latest)
+        env:
+          IMAGE_REPO: ${{ needs.dispatch-preflight.outputs.image_repo }}
+          IMAGE_TAG: ${{ needs.dispatch-preflight.outputs.image_tag }}
+          DIGEST_DIR: ${{ runner.temp }}/digests
+        run: |
+          if [[ "${IMAGE_TAG,,}" == *:latest ]]; then
+            echo "::error::Refusing to publish :latest from workflow_dispatch"
+            exit 1
+          fi
+          if docker buildx imagetools inspect "$IMAGE_TAG" >/dev/null 2>&1; then
+            echo "::error::Image tag ${IMAGE_TAG} already exists in GHCR; refusing to overwrite"
+            exit 1
+          fi
+
+          for arch in amd64 arm64; do
+            f="${DIGEST_DIR}/${arch}.digest"
+            if [[ ! -f "$f" ]]; then
+              echo "::error::Missing digest artifact for ${arch}"
+              exit 1
+            fi
+            d="$(tr -d '[:space:]' < "$f")"
+            if [[ ! "$d" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Invalid digest for ${arch}: ${d}"
+              exit 1
+            fi
+          done
+
+          amd64_digest="$(tr -d '[:space:]' < "${DIGEST_DIR}/amd64.digest")"
+          arm64_digest="$(tr -d '[:space:]' < "${DIGEST_DIR}/arm64.digest")"
+
+          docker buildx imagetools create \
+            --tag "${IMAGE_TAG}" \
+            "${IMAGE_REPO}@${amd64_digest}" \
+            "${IMAGE_REPO}@${arm64_digest}"
+
+          manifest="$(docker buildx imagetools inspect "${IMAGE_TAG}")"
+          echo "$manifest"
+          for plat in linux/amd64 linux/arm64; do
+            if ! grep -q "$plat" <<< "$manifest"; then
+              echo "::error::Merged manifest ${IMAGE_TAG} is missing ${plat}"
+              exit 1
+            fi
+          done
