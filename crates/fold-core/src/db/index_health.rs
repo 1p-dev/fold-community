@@ -814,8 +814,8 @@ mod tests {
         assert_eq!(stage, "embedding");
     }
 
-    /// The mai regression (job 1c54fa59): a re-attempt deleted the file's
-    /// rows — marker included — and was interrupted before any outcome
+    /// Regression seen on a production instance: a re-attempt deleted the
+    /// file's rows — marker included — and was interrupted before any outcome
     /// was written. The next pass's pre-walk snapshot no longer knew the
     /// path, only_known_failures() read false, and the job retried into
     /// the same LLM spend. With the marker kept at the start of the

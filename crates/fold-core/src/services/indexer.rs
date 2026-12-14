@@ -1893,13 +1893,13 @@ impl IndexerService {
         // UTF-8 validation and the SHA-256 content hash both scan every
         // byte of the file on the CPU. On the async runtime that scan
         // occupies a worker thread, and with several multi-megabyte files
-        // in flight the runtime starves: on mai /health stopped answering
-        // and the container watchdog force-restarted fold mid-pass, which
-        // any K8s liveness probe reproduces (issue #49). Run the scan on
-        // the blocking pool; the bytes move in, the decoded string moves
-        // back out. A text file hashes its content (computed before any
-        // provider-backed path so a force job can resume the same file
-        // without repeating completed work); undecodable bytes hash raw,
+        // in flight the runtime starves: on a production instance /health
+        // stopped answering and the container watchdog force-restarted fold
+        // mid-pass, which any K8s liveness probe reproduces (issue #49). Run
+        // the scan on the blocking pool; the bytes move in, the decoded
+        // string moves back out. A text file hashes its content (computed
+        // before any provider-backed path so a force job can resume the same
+        // file without repeating completed work); undecodable bytes hash raw,
         // so the binary marker below is revisited only when the bytes
         // change.
         let (decoded, content_hash_value) =
@@ -2692,9 +2692,9 @@ impl IndexerService {
         let chunk_start = std::time::Instant::now();
         // Chunking is CPU-bound and proportional to file size. Under the
         // 25 MB cap (#43) several multi-megabyte files can chunk at once;
-        // on mai that pinned every runtime worker, /health starved, the
-        // healthcheck failed three times and the container watchdog
-        // force-restarted fold mid-pass (issue #49). Run it on the
+        // on a production instance that pinned every runtime worker, /health
+        // starved, the healthcheck failed three times and the container
+        // watchdog force-restarted fold mid-pass (issue #49). Run it on the
         // blocking pool so the runtime stays responsive whatever the file
         // sizes and concurrency. The content clone is transient and small
         // next to the owned copies the chunker produces anyway.
