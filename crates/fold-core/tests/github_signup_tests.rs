@@ -1,4 +1,4 @@
-//! Integration tests for T-b82d753e0357:
+//! Integration tests for GitHub OAuth sign-in and sign-up gating:
 //! - GitHub OAuth sign-in refuses new users by default (`allow_new_users = false`)
 //! - New GitHub users are allowed when `AUTH_PROVIDER_GITHUB_ALLOW_NEW_USERS=true`
 //! - Existing users and users with a connected GitHub account keep signing in either way
@@ -799,7 +799,7 @@ async fn new_gitlab_user_refused_by_default() {
 }
 
 // ============================================================================
-// T-358dfeab898d: OAuth state browser cookie binding (login & connect flows)
+// OAuth state browser cookie binding (login & connect flows)
 // ============================================================================
 
 #[tokio::test]

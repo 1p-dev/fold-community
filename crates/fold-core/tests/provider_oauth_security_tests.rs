@@ -1,4 +1,4 @@
-//! Integration tests for T-a3948ac0333c:
+//! Integration tests for provider OAuth security hardening:
 //! - Public `/providers/oauth/callback` route is removed (unauthenticated gets 401,
 //!   authenticated admin gets 404, provider credentials cannot be mutated)
 //! - `/providers/:type/:name/oauth/authorize` refuses unauthenticated callers (401),
@@ -358,7 +358,7 @@ async fn claudecode_import_remains_admin_only() {
 async fn legacy_database_without_user_id_column_migrates_cleanly() {
     let pool = db::init_pool(":memory:").await.unwrap();
 
-    // Create legacy provider_oauth_states table without user_id column (pre-T-a3948ac0333c)
+    // Create legacy provider_oauth_states table without user_id column
     sqlx::query(
         r#"
         CREATE TABLE provider_oauth_states (

@@ -116,7 +116,7 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
     // Provider OAuth authorize is also admin-only, and additionally accepts
     // the query-parameter API key for browser-navigation redirects (matching
     // /auth/connect/:provider). The unused public /providers/oauth/callback
-    // route has been removed (T-a3948ac0333c).
+    // route has been removed.
     standard_admin.merge(providers::oauth_authorize_routes())
 }
 

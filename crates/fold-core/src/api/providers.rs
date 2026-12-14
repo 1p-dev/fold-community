@@ -103,7 +103,7 @@ pub fn routes() -> Router<AppState> {
 /// accept the query-parameter API key for browser-navigation redirects in addition
 /// to `Authorization: Bearer` headers and the `fold_session` cookie (matching
 /// `/auth/connect/:provider`). The unused public `/providers/oauth/callback`
-/// route was removed in T-a3948ac0333c.
+/// route has been removed.
 pub fn oauth_authorize_routes() -> Router<AppState> {
     Router::new().route(
         "/:provider_type/:provider_name/oauth/authorize",
