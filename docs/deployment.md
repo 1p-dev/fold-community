@@ -171,13 +171,13 @@ The UI serves static files and uses HashRouter (`/#/projects`), so all client-si
 
 ## Traefik Static Configuration
 
-If you don't have Traefik yet, here's a minimal setup:
+If you don't have Traefik yet, here's a minimal setup. Use Traefik `v3.6` (v3.6.1 or newer): Traefik v3.5 and older talk Docker API 1.24, which Docker Engine 29 rejects, leaving Traefik with no Docker routes and returning 404 for every request.
 
 ```yaml
 # traefik/docker-compose.yml
 services:
   traefik:
-    image: traefik:v3.0
+    image: traefik:v3.6
     container_name: traefik
     command:
       # API/Dashboard

@@ -21,6 +21,7 @@ const GITHUB_API_URL: &str = "https://api.github.com";
 #[derive(Clone)]
 pub struct GitHubService {
     client: Client,
+    api_url: String,
 }
 
 /// GitHub repository info
@@ -109,6 +110,32 @@ pub struct GitHubFile {
     pub patch: Option<String>,
 }
 
+/// GitHub pull request metadata returned by `/repos/{owner}/{repo}/pulls`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitHubPullRequestInfo {
+    pub number: u32,
+    pub title: String,
+    pub body: Option<String>,
+    pub state: String,
+    #[serde(default)]
+    pub author_association: Option<String>,
+    pub user: Option<GitHubUser>,
+    pub head: GitHubPullRequestBranch,
+    pub base: GitHubPullRequestBranch,
+    pub created_at: String,
+    pub updated_at: Option<String>,
+    pub merged_at: Option<String>,
+    pub html_url: Option<String>,
+}
+
+/// Branch ref on a GitHub pull request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitHubPullRequestBranch {
+    #[serde(rename = "ref")]
+    pub branch: String,
+    pub sha: String,
+}
+
 /// GitHub webhook
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitHubWebhook {
@@ -144,15 +171,23 @@ struct WebhookConfigRequest {
 }
 
 impl GitHubService {
-    /// Create a new GitHub service.
+    /// Create a new GitHub service targeting `https://api.github.com`.
     pub fn new() -> Self {
+        Self::with_api_url(GITHUB_API_URL)
+    }
+
+    /// Create a new GitHub service targeting a custom API base URL (used in tests).
+    pub fn with_api_url(api_url: impl Into<String>) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
             .user_agent("Fold/1.0")
             .build()
             .expect("Failed to create HTTP client");
 
-        Self { client }
+        Self {
+            client,
+            api_url: api_url.into().trim_end_matches('/').to_string(),
+        }
     }
 
     /// Build headers with authentication.
@@ -172,7 +207,7 @@ impl GitHubService {
 
     /// Get repository information.
     pub async fn get_repo(&self, owner: &str, repo: &str, token: &str) -> Result<RepoInfo> {
-        let url = format!("{}/repos/{}/{}", GITHUB_API_URL, owner, repo);
+        let url = format!("{}/repos/{}/{}", self.api_url, owner, repo);
 
         let response = self
             .client
@@ -215,7 +250,7 @@ impl GitHubService {
         for p in page..=(page + max_pages - 1) {
             let url = format!(
                 "{}/user/repos?per_page={}&page={}&sort=pushed&direction=desc&type=all",
-                GITHUB_API_URL, per_page, p
+                self.api_url, per_page, p
             );
 
             let response = self
@@ -262,7 +297,7 @@ impl GitHubService {
     ) -> Result<Vec<BranchInfo>> {
         let url = format!(
             "{}/repos/{}/{}/branches?per_page={}",
-            GITHUB_API_URL, owner, repo, per_page
+            self.api_url, owner, repo, per_page
         );
 
         let response = self
@@ -299,7 +334,7 @@ impl GitHubService {
     ) -> Result<FileContent> {
         let mut url = format!(
             "{}/repos/{}/{}/contents/{}",
-            GITHUB_API_URL, owner, repo, path
+            self.api_url, owner, repo, path
         );
 
         if let Some(ref_name) = ref_name {
@@ -365,7 +400,7 @@ impl GitHubService {
     ) -> Result<Vec<GitHubCommit>> {
         let mut url = format!(
             "{}/repos/{}/{}/commits?per_page={}&page={}",
-            GITHUB_API_URL,
+            self.api_url,
             owner,
             repo,
             per_page.min(100),
@@ -409,7 +444,7 @@ impl GitHubService {
     ) -> Result<GitHubCommit> {
         let url = format!(
             "{}/repos/{}/{}/commits/{}",
-            GITHUB_API_URL, owner, repo, sha
+            self.api_url, owner, repo, sha
         );
 
         let response = self
@@ -466,7 +501,7 @@ impl GitHubService {
         events: Vec<String>,
         token: &str,
     ) -> Result<GitHubWebhook> {
-        let url = format!("{}/repos/{}/{}/hooks", GITHUB_API_URL, owner, repo);
+        let url = format!("{}/repos/{}/{}/hooks", self.api_url, owner, repo);
 
         let request = CreateWebhookRequest {
             name: "web".to_string(),
@@ -523,7 +558,7 @@ impl GitHubService {
     ) -> Result<()> {
         let url = format!(
             "{}/repos/{}/{}/hooks/{}",
-            GITHUB_API_URL, owner, repo, webhook_id
+            self.api_url, owner, repo, webhook_id
         );
 
         let response = self
@@ -560,7 +595,7 @@ impl GitHubService {
         repo: &str,
         token: &str,
     ) -> Result<Vec<GitHubWebhook>> {
-        let url = format!("{}/repos/{}/{}/hooks", GITHUB_API_URL, owner, repo);
+        let url = format!("{}/repos/{}/{}/hooks", self.api_url, owner, repo);
 
         let response = self
             .client
@@ -585,6 +620,91 @@ impl GitHubService {
             .map_err(|e| Error::GitHub(format!("Failed to parse response: {}", e)))
     }
 
+    /// List pull requests for a repository (paginated, most recently updated first).
+    pub async fn list_pull_requests(
+        &self,
+        owner: &str,
+        repo: &str,
+        state: &str,
+        per_page: u32,
+        page: u32,
+        token: &str,
+    ) -> Result<Vec<GitHubPullRequestInfo>> {
+        let url = format!(
+            "{}/repos/{}/{}/pulls?state={}&sort=updated&direction=desc&per_page={}&page={}",
+            self.api_url,
+            owner,
+            repo,
+            state,
+            per_page.min(100),
+            page.max(1)
+        );
+
+        let response = self
+            .client
+            .get(&url)
+            .headers(self.build_headers(token))
+            .send()
+            .await
+            .map_err(|e| Error::GitHub(format!("Request failed: {}", e)))?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(Error::GitHub(format!(
+                "GitHub API error {}: {}",
+                status, text
+            )));
+        }
+
+        response
+            .json()
+            .await
+            .map_err(|e| Error::GitHub(format!("Failed to parse response: {}", e)))
+    }
+
+    /// Get metadata for a single pull request.
+    pub async fn get_pull_request(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u32,
+        token: &str,
+    ) -> Result<GitHubPullRequestInfo> {
+        let url = format!(
+            "{}/repos/{}/{}/pulls/{}",
+            self.api_url, owner, repo, pr_number
+        );
+
+        let response = self
+            .client
+            .get(&url)
+            .headers(self.build_headers(token))
+            .send()
+            .await
+            .map_err(|e| Error::GitHub(format!("Request failed: {}", e)))?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            if status.as_u16() == 404 {
+                return Err(Error::NotFound(format!(
+                    "Pull request #{} not found in {}/{}",
+                    pr_number, owner, repo
+                )));
+            }
+            let text = response.text().await.unwrap_or_default();
+            return Err(Error::GitHub(format!(
+                "GitHub API error {}: {}",
+                status, text
+            )));
+        }
+
+        response
+            .json()
+            .await
+            .map_err(|e| Error::GitHub(format!("Failed to parse response: {}", e)))
+    }
+
     /// Get files changed in a pull request.
     pub async fn get_pull_request_files(
         &self,
@@ -595,7 +715,7 @@ impl GitHubService {
     ) -> Result<Vec<GitHubFile>> {
         let url = format!(
             "{}/repos/{}/{}/pulls/{}/files?per_page=100",
-            GITHUB_API_URL, owner, repo, pr_number
+            self.api_url, owner, repo, pr_number
         );
 
         let response = self
@@ -626,7 +746,7 @@ impl GitHubService {
     /// Uses GET /user/installations which returns installations the user has access to
     /// via the GitHub App user access token.
     pub async fn list_user_installations(&self, token: &str) -> Result<Vec<Installation>> {
-        let url = format!("{}/user/installations?per_page=100", GITHUB_API_URL);
+        let url = format!("{}/user/installations?per_page=100", self.api_url);
 
         let response = self
             .client
@@ -676,7 +796,7 @@ impl GitHubService {
         for p in page..=(page + max_pages - 1) {
             let url = format!(
                 "{}/user/installations/{}/repositories?per_page={}&page={}",
-                GITHUB_API_URL, installation_id, per_page, p
+                self.api_url, installation_id, per_page, p
             );
 
             let response = self

@@ -125,6 +125,28 @@ Queues a `sync_commits` job. How it works:
 - The cursor only advances after a complete walk. `?limit=N` caps a run without advancing the cursor (the next sync resumes), and `?force=true` ignores the cursor and rewrites existing commit memories.
 - `POST /projects/$SLUG/sync` queues both a file index job and a commit sync job.
 
+## Pull request analysis and backfill
+
+GitHub `pull_request` webhooks record the PR row immediately and answer `202 Accepted`; for `opened` and `synchronize` events from trusted repository members (`OWNER`, `MEMBER`, `COLLABORATOR`), they queue a background `analyze_pull_request` job rather than running LLM diff analysis inline. External contributor PRs wait until merge (`closed` with `merged=true`) before being analyzed and indexed. Later PR events (`edited`, `ready_for_review`, `closed`) preserve stored analysis and `memory_id`, and `closed`/`edited` refresh the PR memory's state/title/merged metadata without calling the LLM.
+
+Each analyzed PR is stored as a searchable memory (`source: git`, type `pr`) with a deterministic ID (`pr/<number>`), linked from `git_pull_requests.memory_id` and linked to modified file memories.
+
+To backfill missed pull requests (for example merged or closed PRs that never received a new webhook event):
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  http://localhost:8765/projects/$SLUG/sync-pull-requests
+```
+
+Optional query parameters:
+- `?limit=N` — cap how many PRs to analyze in this run (default `200`, server maximum `1000`).
+- `?state=all|open|closed` — GitHub PR state filter (default `all`).
+- `?force=true` — re-analyze PRs that already have a linked memory.
+- `?db_only=true` — backfill only PR rows already recorded in `git_pull_requests`.
+- `?pr_numbers=12,34` — backfill specific PR numbers.
+
+Unmerged PRs from non-member authors are skipped during backfill as well.
+
 ## Retry behaviour
 
 Failed jobs retry with **halved concurrency** (min 1) and exponential backoff. After repeated failures the job is marked `failed` and the worker moves on. Indexing OOMs trigger the same backoff path — the worker doesn't crash-loop.

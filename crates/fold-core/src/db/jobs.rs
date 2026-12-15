@@ -43,6 +43,10 @@ pub enum JobType {
     /// Rebuild missing vectors for one project in place from stored
     /// content, without the summariser (issue #42).
     HealEmbeddings,
+    /// Analyze a single pull request's diff and index it as a linked memory.
+    AnalyzePullRequest,
+    /// Backfill pull request analyses and memories for a project.
+    SyncPullRequests,
     Custom,
 }
 
@@ -57,6 +61,8 @@ impl JobType {
             Self::GenerateSummary => "generate_summary",
             Self::SyncCommits => "sync_commits",
             Self::HealEmbeddings => "heal_embeddings",
+            Self::AnalyzePullRequest => "analyze_pull_request",
+            Self::SyncPullRequests => "sync_pull_requests",
             Self::Custom => "custom",
         }
     }
@@ -71,6 +77,8 @@ impl JobType {
             "generate_summary" => Some(Self::GenerateSummary),
             "sync_commits" => Some(Self::SyncCommits),
             "heal_embeddings" => Some(Self::HealEmbeddings),
+            "analyze_pull_request" => Some(Self::AnalyzePullRequest),
+            "sync_pull_requests" => Some(Self::SyncPullRequests),
             "custom" => Some(Self::Custom),
             _ => None,
         }
@@ -492,6 +500,17 @@ pub async fn claim_job(pool: &DbPool, worker_id: &str) -> Result<Option<Job>> {
                   AND (runtime.paused_until IS NULL
                        OR julianday(runtime.paused_until) > julianday('now'))
             )
+            AND NOT (
+                candidate.type = 'analyze_pull_request'
+                AND EXISTS (
+                    SELECT 1 FROM jobs AS active_pr
+                    WHERE active_pr.project_id = candidate.project_id
+                      AND active_pr.type = 'analyze_pull_request'
+                      AND active_pr.status = 'running'
+                      AND json_extract(active_pr.payload, '$.pr_number')
+                          = json_extract(candidate.payload, '$.pr_number')
+                )
+            )
             ORDER BY candidate.priority DESC, candidate.created_at ASC
             LIMIT 1
         )
@@ -502,6 +521,17 @@ pub async fn claim_job(pool: &DbPool, worker_id: &str) -> Result<Option<Job>> {
               AND runtime.paused_at IS NOT NULL
               AND (runtime.paused_until IS NULL
                    OR julianday(runtime.paused_until) > julianday('now'))
+        )
+        AND NOT (
+            jobs.type = 'analyze_pull_request'
+            AND EXISTS (
+                SELECT 1 FROM jobs AS active_pr
+                WHERE active_pr.project_id = jobs.project_id
+                  AND active_pr.type = 'analyze_pull_request'
+                  AND active_pr.status = 'running'
+                  AND json_extract(active_pr.payload, '$.pr_number')
+                      = json_extract(jobs.payload, '$.pr_number')
+            )
         )
         RETURNING *
         "#,
@@ -539,6 +569,17 @@ pub async fn claim_non_indexing_job(pool: &DbPool, worker_id: &str) -> Result<Op
                   AND (runtime.paused_until IS NULL
                        OR julianday(runtime.paused_until) > julianday('now'))
             )
+            AND NOT (
+                candidate.type = 'analyze_pull_request'
+                AND EXISTS (
+                    SELECT 1 FROM jobs AS active_pr
+                    WHERE active_pr.project_id = candidate.project_id
+                      AND active_pr.type = 'analyze_pull_request'
+                      AND active_pr.status = 'running'
+                      AND json_extract(active_pr.payload, '$.pr_number')
+                          = json_extract(candidate.payload, '$.pr_number')
+                )
+            )
             ORDER BY candidate.priority DESC, candidate.created_at ASC
             LIMIT 1
         )
@@ -549,6 +590,17 @@ pub async fn claim_non_indexing_job(pool: &DbPool, worker_id: &str) -> Result<Op
               AND runtime.paused_at IS NOT NULL
               AND (runtime.paused_until IS NULL
                    OR julianday(runtime.paused_until) > julianday('now'))
+        )
+        AND NOT (
+            jobs.type = 'analyze_pull_request'
+            AND EXISTS (
+                SELECT 1 FROM jobs AS active_pr
+                WHERE active_pr.project_id = jobs.project_id
+                  AND active_pr.type = 'analyze_pull_request'
+                  AND active_pr.status = 'running'
+                  AND json_extract(active_pr.payload, '$.pr_number')
+                      = json_extract(jobs.payload, '$.pr_number')
+            )
         )
         RETURNING *
         "#,
@@ -1682,6 +1734,154 @@ pub async fn create_project_job_deduplicated(
     Ok(EnqueueResult::Created(job))
 }
 
+/// Enqueue a single-PR analysis job, atomically coalescing with an existing
+/// queued job for the same project and pull request number.
+///
+/// Only coalesces against `pending`, `retry`, and `paused` jobs — if a job for
+/// this PR is already `running`, a new `pending` job is created so a fresh push
+/// (`synchronize`) is not lost while the older diff is being analyzed.
+/// When coalescing, updates the queued payload to the newer event's metadata
+/// and never downgrades a full analysis job to `metadata_only`.
+pub async fn create_pr_analysis_job_deduplicated(
+    pool: &DbPool,
+    project_id: &str,
+    pr_number: i32,
+    payload: serde_json::Value,
+) -> Result<EnqueueResult> {
+    let mut tx = pool.begin().await?;
+
+    let existing = sqlx::query_as::<_, Job>(
+        r#"
+        SELECT * FROM jobs
+        WHERE project_id = ?
+          AND type = ?
+          AND status IN ('pending', 'retry', 'paused')
+          AND json_extract(payload, '$.pr_number') = ?
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(project_id)
+    .bind(JobType::AnalyzePullRequest.as_str())
+    .bind(pr_number)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(Error::Database)?;
+
+    if let Some(existing) = existing {
+        let mut merged = existing
+            .payload
+            .as_deref()
+            .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let existing_metadata_only = merged
+            .get("metadata_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let incoming_metadata_only = payload
+            .get("metadata_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if let Some(incoming_obj) = payload.as_object() {
+            for (k, v) in incoming_obj {
+                if k != "metadata_only" {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        // Only stay metadata_only when BOTH existing and incoming are metadata_only.
+        merged.insert(
+            "metadata_only".to_string(),
+            serde_json::json!(existing_metadata_only && incoming_metadata_only),
+        );
+
+        let merged_str = serde_json::to_string(&serde_json::Value::Object(merged))?;
+        let updated = sqlx::query_as::<_, Job>(
+            r#"
+            UPDATE jobs
+            SET payload = ?
+            WHERE id = ? AND status IN ('pending', 'retry', 'paused')
+            RETURNING *
+            "#,
+        )
+        .bind(&merged_str)
+        .bind(&existing.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(Error::Database)?;
+
+        if let Some(updated) = updated {
+            tx.commit().await?;
+            return Ok(EnqueueResult::AlreadyQueued(updated));
+        }
+    }
+
+    let id = crate::models::new_id();
+    let payload_str = serde_json::to_string(&payload)?;
+    let job = sqlx::query_as::<_, Job>(
+        r#"
+        INSERT INTO jobs (id, type, project_id, total_items, payload, priority, max_retries, scheduled_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+        RETURNING *
+        "#,
+    )
+    .bind(&id)
+    .bind(JobType::AnalyzePullRequest.as_str())
+    .bind(project_id)
+    .bind(1_i32)
+    .bind(&payload_str)
+    .bind(JobPriority::Normal.as_i32())
+    .bind(3_i32)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(Error::Database)?;
+
+    tx.commit().await?;
+    Ok(EnqueueResult::Created(job))
+}
+
+/// True when a newer full `analyze_pull_request` job for the same project and
+/// PR number has been enqueued (or already ran) after `current_job_id`.
+///
+/// Used as a staleness guard so an older in-flight diff analysis (or backfill)
+/// never overwrites a newer push's analysis. Trailing `metadata_only` jobs
+/// (e.g. `closed`/`edited`) are excluded so they wait for the in-flight full
+/// analysis instead of aborting it.
+pub async fn has_newer_full_pr_analysis_job(
+    pool: &DbPool,
+    project_id: &str,
+    pr_number: i32,
+    current_job_id: &str,
+) -> Result<bool> {
+    sqlx::query_scalar(
+        r#"
+        SELECT EXISTS(
+            SELECT 1 FROM jobs AS newer
+            WHERE newer.project_id = ?
+              AND newer.type = ?
+              AND newer.id != ?
+              AND newer.status IN ('pending', 'running', 'retry', 'paused', 'completed')
+              AND json_extract(newer.payload, '$.pr_number') = ?
+              AND COALESCE(json_extract(newer.payload, '$.metadata_only'), 0) = 0
+              AND newer.rowid > COALESCE(
+                  (SELECT cur.rowid FROM jobs AS cur WHERE cur.id = ?),
+                  0
+              )
+        )
+        "#,
+    )
+    .bind(project_id)
+    .bind(JobType::AnalyzePullRequest.as_str())
+    .bind(current_job_id)
+    .bind(pr_number)
+    .bind(current_job_id)
+    .fetch_one(pool)
+    .await
+    .map_err(Error::Database)
+}
+
 /// Count jobs by status.
 pub async fn count_jobs_by_status(pool: &DbPool, status: JobStatus) -> Result<i64> {
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE status = ?")
@@ -2203,11 +2403,15 @@ mod tests {
             JobType::GenerateSummary,
             JobType::SyncCommits,
             JobType::HealEmbeddings,
+            JobType::AnalyzePullRequest,
+            JobType::SyncPullRequests,
             JobType::Custom,
         ] {
             assert_eq!(JobType::from_str(jt.as_str()), Some(jt));
         }
         assert_eq!(JobType::HealEmbeddings.as_str(), "heal_embeddings");
+        assert_eq!(JobType::AnalyzePullRequest.as_str(), "analyze_pull_request");
+        assert_eq!(JobType::SyncPullRequests.as_str(), "sync_pull_requests");
     }
 
     /// Issue #49: a graceful shutdown returns only this worker's running

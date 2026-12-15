@@ -98,11 +98,19 @@ pub struct GitHubCommitAuthor {
 pub struct GitHubPullRequest {
     pub number: u32,
     pub title: String,
+    #[serde(default)]
+    pub body: Option<String>,
     pub state: String,
+    #[serde(default)]
+    pub author_association: Option<String>,
     pub user: GitHubUser,
     pub head: GitHubPullRequestRef,
     pub base: GitHubPullRequestRef,
     pub merged: Option<bool>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub merged_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -281,6 +289,20 @@ async fn handle_github_webhook(
 
     if let Some(key) = &delivery_key {
         remember_delivery(key);
+    }
+
+    // Pull request deliveries record the PR row and queue any diff analysis
+    // onto the background worker, so answer 202 Accepted immediately rather
+    // than holding GitHub's 10-second webhook timeout open.
+    if event_type == "pull_request" {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(WebhookResponse {
+                status: "accepted".into(),
+                message: format!("Accepted {} event", event_type),
+                job_id,
+            }),
+        ));
     }
 
     Ok((
@@ -715,6 +737,11 @@ async fn process_github_push(
 }
 
 /// Process GitHub pull request event.
+///
+/// Records the PR row immediately (preserving any existing diff analysis and
+/// linked memory) and queues a background `AnalyzePullRequest` job for
+/// `opened` / `synchronize` events so the webhook answers GitHub without
+/// waiting on GitHub API or LLM calls.
 async fn process_github_pull_request(
     state: &AppState,
     project_id: Uuid,
@@ -735,7 +762,8 @@ async fn process_github_pull_request(
         let project_id_str = project_id.to_string();
 
         // Determine PR state
-        let pr_state = if pr.merged.unwrap_or(false) {
+        let is_merged = pr.merged.unwrap_or(false) || pr.merged_at.is_some();
+        let pr_state = if is_merged {
             db::PrState::Merged
         } else {
             match pr.state.as_str() {
@@ -744,7 +772,19 @@ async fn process_github_pull_request(
             }
         };
 
-        // Upsert PR record in database
+        let created_at = pr
+            .created_at
+            .clone()
+            .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+        let merged_at = pr.merged_at.clone().or_else(|| {
+            if is_merged {
+                Some(chrono::Utc::now().to_rfc3339())
+            } else {
+                None
+            }
+        });
+
+        // Upsert PR record in database (preserves existing description & memory_id)
         let pr_record = db::upsert_git_pull_request(
             &state.db,
             db::CreateGitPullRequest {
@@ -752,17 +792,13 @@ async fn process_github_pull_request(
                 project_id: project_id_str.clone(),
                 number: pr.number as i32,
                 title: pr.title.clone(),
-                description: None, // GitHub webhook doesn't include body in simplified payload
+                description: None,
                 state: pr_state,
                 author: Some(pr.user.login.clone()),
                 source_branch: Some(pr.head.branch.clone()),
                 target_branch: Some(pr.base.branch.clone()),
-                created_at: chrono::Utc::now().to_rfc3339(),
-                merged_at: if pr.merged.unwrap_or(false) {
-                    Some(chrono::Utc::now().to_rfc3339())
-                } else {
-                    None
-                },
+                created_at,
+                merged_at,
             },
         )
         .await?;
@@ -774,162 +810,115 @@ async fn process_github_pull_request(
             "Stored pull request"
         );
 
-        // Process based on action - hybrid diff indexing for opened/synchronized PRs
-        match action {
+        // Enqueue background PR work based on action and author trust:
+        // - opened / synchronize: only analyze pre-merge for trusted repo
+        //   members (OWNER, MEMBER, COLLABORATOR) so external PRs on public
+        //   repos cannot inject untrusted content into memory or burn LLM
+        //   budget before merge.
+        // - closed (merged): analyze if not yet indexed (including merged
+        //   external PRs), or refresh memory metadata (State: merged) with
+        //   zero LLM calls if already indexed.
+        // - closed (unmerged): refresh memory metadata with zero LLM calls when
+        //   the PR already has an indexed memory.
+        // - edited: refresh memory metadata with zero LLM calls only when the PR
+        //   already has an indexed memory AND the author is a trusted repo member
+        //   (so external authors cannot rewrite searchable memory after merge).
+        let has_existing_memory = pr_record.memory_id.is_some()
+            && pr_record
+                .description
+                .as_deref()
+                .is_some_and(|d| !d.trim().is_empty());
+        let is_trusted_author = crate::services::PrIndexerService::is_trusted_author_association(
+            pr.author_association.as_deref(),
+        );
+
+        let enqueue_mode: Option<bool> = match action {
             "opened" | "synchronize" => {
-                // Hybrid diff indexing: fetch files, rank by impact, analyze top 4
-                if let Err(e) =
-                    process_pr_diff_hybrid(state, &project_id_str, pr.number, &pr.title).await
-                {
-                    tracing::warn!(
+                if is_trusted_author {
+                    Some(false) // full diff analysis
+                } else {
+                    tracing::info!(
+                        project_id = %project_id,
                         pr_number = pr.number,
-                        error = %e,
-                        "Failed to process PR diff (non-fatal)"
+                        action = %action,
+                        author_association = pr.author_association.as_deref().unwrap_or("NONE"),
+                        "Skipping pre-merge PR analysis for non-member author; will analyze on merge"
                     );
+                    None
                 }
             }
             "closed" => {
-                if pr.merged.unwrap_or(false) {
+                if is_merged {
                     tracing::info!(pr_number = pr.number, "Pull request merged");
+                    // Refresh state metadata cheaply if already analyzed; otherwise run full analysis.
+                    Some(has_existing_memory)
+                } else if has_existing_memory {
+                    Some(true) // metadata-only refresh (State: closed)
+                } else {
+                    None
                 }
             }
-            _ => {}
+            "edited" => {
+                if has_existing_memory && is_trusted_author {
+                    Some(true) // metadata-only refresh (updated title/body)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        if let Some(metadata_only) = enqueue_mode {
+            let mut job_payload = serde_json::json!({
+                "pr_number": pr.number,
+                "action": action,
+                "head_sha": pr.head.sha,
+                "metadata_only": metadata_only,
+            });
+            if let Some(ref body) = pr.body {
+                job_payload["body"] = serde_json::json!(body);
+            }
+
+            let admission = db::create_pr_analysis_job_deduplicated(
+                &state.db,
+                &project_id_str,
+                pr.number as i32,
+                job_payload,
+            )
+            .await?;
+
+            let job = match admission {
+                db::EnqueueResult::Created(job) => {
+                    tracing::info!(
+                        job_id = %job.id,
+                        project_id = %project_id,
+                        pr_number = pr.number,
+                        action = %action,
+                        metadata_only,
+                        "Queued background PR job"
+                    );
+                    job
+                }
+                db::EnqueueResult::AlreadyQueued(job) => {
+                    tracing::info!(
+                        existing_job_id = %job.id,
+                        project_id = %project_id,
+                        pr_number = pr.number,
+                        action = %action,
+                        metadata_only,
+                        "PR job already queued"
+                    );
+                    job
+                }
+            };
+
+            return Ok(Some(
+                Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4()),
+            ));
         }
     }
 
     Ok(None)
-}
-
-/// Process PR diff using hybrid approach - only analyze top impactful files.
-///
-/// Fetches PR files, ranks by impact (additions + deletions), and calls LLM
-/// for the top 4 most impactful files to minimize API costs while capturing
-/// the most important changes.
-async fn process_pr_diff_hybrid(
-    state: &AppState,
-    project_id: &str,
-    pr_number: u32,
-    pr_title: &str,
-) -> Result<()> {
-    // Get project details (project IS the repository now)
-    let project = db::get_project(&state.db, project_id).await?;
-
-    // Get remote repo info
-    let owner = project
-        .remote_owner
-        .as_deref()
-        .ok_or_else(|| Error::Internal("Project has no remote_owner configured".into()))?;
-    let repo = project
-        .remote_repo
-        .as_deref()
-        .ok_or_else(|| Error::Internal("Project has no remote_repo configured".into()))?;
-    let access_token = resolve_webhook_project_token(state, &project).await?;
-
-    // Fetch PR files from GitHub
-    let files = state
-        .github
-        .get_pull_request_files(owner, repo, pr_number, &access_token)
-        .await?;
-
-    if files.is_empty() {
-        tracing::debug!(pr_number = pr_number, "No files in PR");
-        return Ok(());
-    }
-
-    // Rank files by impact (additions + deletions), excluding trivial files
-    let mut ranked_files: Vec<_> = files
-        .iter()
-        .filter(|f| {
-            // Exclude lockfiles, generated files, and very small changes
-            let path = f.filename.to_lowercase();
-            !path.contains("lock")
-                && !path.contains(".min.")
-                && !path.ends_with(".map")
-                && !path.starts_with("vendor/")
-                && !path.starts_with("node_modules/")
-                && (f.additions + f.deletions) > 2
-        })
-        .collect();
-
-    // Sort by total changes (most impactful first)
-    ranked_files.sort_by(|a, b| (b.additions + b.deletions).cmp(&(a.additions + a.deletions)));
-
-    // Take top 4 most impactful files
-    let top_files: Vec<_> = ranked_files.into_iter().take(4).collect();
-
-    if top_files.is_empty() {
-        tracing::debug!(pr_number = pr_number, "No significant files to analyze");
-        return Ok(());
-    }
-
-    tracing::info!(
-        pr_number = pr_number,
-        files_total = files.len(),
-        files_analyzed = top_files.len(),
-        "Analyzing top impactful files in PR"
-    );
-
-    // Analyze each top file with LLM
-    let mut analyses = Vec::new();
-    for file in &top_files {
-        if db::get_project_pause(&state.db, &project.id).await?.paused {
-            tracing::info!(
-                project_id = %project.id,
-                pr_number,
-                "PR analysis deferred because project indexing is paused"
-            );
-            break;
-        }
-        match state
-            .llm
-            .summarize_pr_diff(
-                &project.id,
-                pr_title,
-                &file.filename,
-                &file.status,
-                file.additions,
-                file.deletions,
-                file.patch.as_deref(),
-            )
-            .await
-        {
-            Ok(analysis) => {
-                analyses.push(format!(
-                    "**{}** (+{}, -{})\n{}",
-                    file.filename, file.additions, file.deletions, analysis
-                ));
-            }
-            Err(e) => {
-                tracing::warn!(
-                    file = %file.filename,
-                    error = %e,
-                    "Failed to analyze file diff"
-                );
-            }
-        }
-    }
-
-    if !analyses.is_empty() {
-        // Store analysis in PR description field via update
-        let analysis_text = analyses.join("\n\n---\n\n");
-        tracing::debug!(
-            pr_number = pr_number,
-            analysis_len = analysis_text.len(),
-            "Generated PR diff analysis"
-        );
-
-        // Update PR record with analysis (stored in description field)
-        sqlx::query(
-            "UPDATE git_pull_requests SET description = ? WHERE project_id = ? AND number = ?",
-        )
-        .bind(&analysis_text)
-        .bind(project_id)
-        .bind(pr_number as i32)
-        .execute(&state.db)
-        .await?;
-    }
-
-    Ok(())
 }
 
 /// Process GitLab push event.
@@ -1140,22 +1129,6 @@ async fn process_gitlab_merge_request(
     }
 
     Ok(None)
-}
-
-/// Resolve a valid access token for a project, refreshing if expired.
-///
-/// Tries connected_account_id first (with token refresh), then falls back to
-/// the project's stored access_token.
-async fn resolve_webhook_project_token(state: &AppState, project: &db::Project) -> Result<String> {
-    if let Some(ref account_id) = project.connected_account_id {
-        if let Some(account) = db::get_connected_account(&state.db, account_id).await? {
-            return crate::services::get_valid_token(&state.db, &account).await;
-        }
-    }
-    project
-        .access_token
-        .clone()
-        .ok_or_else(|| Error::Internal("No access token available for this project".into()))
 }
 
 #[cfg(test)]

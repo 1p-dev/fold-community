@@ -184,6 +184,10 @@ pub async fn list_project_commits(
 // ============================================================================
 
 /// Upsert a git pull request (create or update).
+///
+/// Preserves existing analysis text (`description`), `author`, branches, and
+/// `memory_id` when a later event (such as `edited`, `ready_for_review`,
+/// `synchronize`, or `closed`) omits them.
 pub async fn upsert_git_pull_request(
     pool: &DbPool,
     input: CreateGitPullRequest,
@@ -197,9 +201,16 @@ pub async fn upsert_git_pull_request(
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(project_id, number) DO UPDATE SET
             title = excluded.title,
-            description = excluded.description,
+            description = COALESCE(excluded.description, git_pull_requests.description),
             state = excluded.state,
-            merged_at = excluded.merged_at
+            author = COALESCE(excluded.author, git_pull_requests.author),
+            source_branch = COALESCE(excluded.source_branch, git_pull_requests.source_branch),
+            target_branch = COALESCE(excluded.target_branch, git_pull_requests.target_branch),
+            merged_at = CASE
+                WHEN excluded.state = 'merged'
+                    THEN COALESCE(excluded.merged_at, git_pull_requests.merged_at)
+                ELSE excluded.merged_at
+            END
         RETURNING *
         "#,
     )
@@ -254,6 +265,57 @@ pub async fn list_project_pull_requests(
     .fetch_all(pool)
     .await
     .map_err(Error::Database)
+}
+
+/// List pull requests for a project that do not yet have a linked memory.
+pub async fn list_pull_requests_without_memory(
+    pool: &DbPool,
+    project_id: &str,
+    limit: i64,
+) -> Result<Vec<GitPullRequest>> {
+    sqlx::query_as::<_, GitPullRequest>(
+        r#"
+        SELECT * FROM git_pull_requests
+        WHERE project_id = ? AND memory_id IS NULL
+        ORDER BY number DESC
+        LIMIT ?
+        "#,
+    )
+    .bind(project_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(Error::Database)
+}
+
+/// Store a PR's generated analysis and link it to its searchable memory.
+pub async fn update_pr_analysis(
+    pool: &DbPool,
+    project_id: &str,
+    number: i32,
+    description: &str,
+    memory_id: &str,
+) -> Result<GitPullRequest> {
+    sqlx::query_as::<_, GitPullRequest>(
+        r#"
+        UPDATE git_pull_requests
+        SET description = ?, memory_id = ?, indexed_at = datetime('now')
+        WHERE project_id = ? AND number = ?
+        RETURNING *
+        "#,
+    )
+    .bind(description)
+    .bind(memory_id)
+    .bind(project_id)
+    .bind(number)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| {
+        Error::NotFound(format!(
+            "Pull request #{} not found in project {}",
+            number, project_id
+        ))
+    })
 }
 
 /// Update PR memory link.

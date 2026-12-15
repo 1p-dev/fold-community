@@ -389,7 +389,8 @@ pub async fn get_job_token_usage(
                 usage.operation_kind,
                 CASE
                     WHEN jobs.type IN (
-                        'index_repo', 'reindex_repo', 'index_history', 'sync_commits'
+                        'index_repo', 'reindex_repo', 'index_history', 'sync_commits',
+                        'analyze_pull_request', 'sync_pull_requests'
                     ) THEN 'indexing'
                     ELSE 'other'
                 END

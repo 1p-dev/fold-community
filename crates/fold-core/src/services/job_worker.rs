@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 use crate::services::{
     CommitIndexerService, EventBroadcaster, GitHubService, GitLocalService, GuardRequest,
     IndexGuard, IndexJobCheckpoint, IndexPath, IndexerService, LlmService, MemoryService,
-    MetadataSyncService, ProviderNeeds, ScopeEstimate, WorkOrigin,
+    MetadataSyncService, PrIndexerService, ProviderNeeds, ScopeEstimate, WorkOrigin,
 };
 
 /// Poll interval for checking new jobs (seconds)
@@ -691,6 +691,8 @@ impl JobWorker {
                 | JobType::SyncCommits
                 | JobType::GenerateSummary
                 | JobType::HealEmbeddings
+                | JobType::AnalyzePullRequest
+                | JobType::SyncPullRequests
         )
     }
 
@@ -726,7 +728,7 @@ impl JobWorker {
     /// Process a single job.
     /// Returns Ok(()) on success, Err on failure (will trigger retry).
     /// Special case: returns an error with a `PAUSED:` prefix to avoid retrying.
-    async fn process_job(&self, job_id: &str, job_type: &str) -> Result<()> {
+    pub async fn process_job(&self, job_id: &str, job_type: &str) -> Result<()> {
         info!(job_id, job_type, worker_id = %self.inner.worker_id, "Processing job");
 
         self.check_run_control(job_id).await?;
@@ -782,6 +784,8 @@ impl JobWorker {
             Some(JobType::ProcessWebhook) => self.process_webhook(job_id).await,
             Some(JobType::GenerateSummary) => self.process_generate_summary(job_id).await,
             Some(JobType::HealEmbeddings) => self.process_heal_embeddings(job_id).await,
+            Some(JobType::AnalyzePullRequest) => self.process_analyze_pull_request(job_id).await,
+            Some(JobType::SyncPullRequests) => self.process_sync_pull_requests(job_id).await,
             Some(JobType::Custom) => self.process_custom(job_id).await,
             None => {
                 warn!(job_id, job_type, "Unknown job type");
@@ -2315,6 +2319,683 @@ impl JobWorker {
         .await?;
 
         Ok(())
+    }
+
+    /// Process analyze_pull_request job — analyze one PR's diff and store a
+    /// linked searchable `MemoryType::Pr` memory outside the webhook request.
+    async fn process_analyze_pull_request(&self, job_id: &str) -> Result<()> {
+        let job = db::get_job(&self.inner.db, job_id).await?;
+        let project_id = job
+            .project_id
+            .as_ref()
+            .ok_or_else(|| Error::Internal("Job missing project_id".to_string()))?;
+        let project = db::get_project(&self.inner.db, project_id).await?;
+
+        if project.provider != "github" {
+            self.log_job(
+                job_id,
+                LogLevel::Warn,
+                "AnalyzePullRequest only works with GitHub projects",
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let payload: serde_json::Value = job
+            .payload
+            .as_ref()
+            .and_then(|p| serde_json::from_str(p).ok())
+            .unwrap_or_default();
+
+        let pr_number = payload
+            .get("pr_number")
+            .and_then(|v| v.as_i64())
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                Error::Validation("AnalyzePullRequest job missing valid pr_number".to_string())
+            })?;
+
+        let mut pr_body = payload
+            .get("body")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let metadata_only = payload
+            .get("metadata_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        // Staleness guard before starting work: if a newer full analysis job
+        // for this PR is already queued/running/completed, skip this stale one.
+        if !metadata_only
+            && db::has_newer_full_pr_analysis_job(&self.inner.db, &project.id, pr_number, job_id)
+                .await?
+        {
+            info!(
+                job_id,
+                project = %project.slug,
+                pr_number,
+                "Skipping stale PR analysis job superseded by a newer job"
+            );
+            self.log_job(
+                job_id,
+                LogLevel::Info,
+                &format!(
+                    "Skipped PR #{} analysis: superseded by a newer job",
+                    pr_number
+                ),
+            )
+            .await?;
+            db::set_job_result(
+                &self.inner.db,
+                job_id,
+                &serde_json::json!({
+                    "pr_number": pr_number,
+                    "superseded": true,
+                }),
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let access_token = self.resolve_project_token(&project).await?;
+        let pr = match db::get_git_pull_request(&self.inner.db, &project.id, pr_number).await? {
+            Some(existing) => existing,
+            None => {
+                let owner = project.remote_owner.as_deref().ok_or_else(|| {
+                    Error::Internal("Project has no remote_owner configured".into())
+                })?;
+                let repo = project.remote_repo.as_deref().ok_or_else(|| {
+                    Error::Internal("Project has no remote_repo configured".into())
+                })?;
+                let info = self
+                    .inner
+                    .github
+                    .get_pull_request(owner, repo, pr_number as u32, &access_token)
+                    .await?;
+                if pr_body.is_none() {
+                    pr_body = info.body.clone();
+                }
+                PrIndexerService::upsert_from_github_info(&self.inner.db, &project.id, &info)
+                    .await?
+            }
+        };
+
+        self.check_run_control(job_id).await?;
+
+        let pr_indexer = PrIndexerService::new(
+            self.inner.db.clone(),
+            self.inner.memory.clone(),
+            self.inner.github.clone(),
+            self.inner.llm.clone(),
+        );
+
+        // Cheap metadata-only refresh (e.g. closed/merged/edited on an already-indexed PR)
+        // updates the PR memory's state/title/merged_at with zero GitHub or LLM calls.
+        let outcome = if metadata_only {
+            match pr_indexer
+                .refresh_pr_memory_metadata(&project, &pr, job_id, pr_body.as_deref())
+                .await?
+            {
+                Some(refreshed) => refreshed,
+                None if pr.state == "merged" => {
+                    self.log_job(
+                        job_id,
+                        LogLevel::Info,
+                        &format!(
+                            "Analyzing merged pull request #{} ({}) in {}",
+                            pr.number,
+                            pr.title,
+                            project.full_name()
+                        ),
+                    )
+                    .await?;
+                    pr_indexer
+                        .index_pull_request(
+                            &project,
+                            &pr,
+                            &access_token,
+                            job_id,
+                            pr_body.as_deref(),
+                            Some(&self.inner.worker_id),
+                        )
+                        .await?
+                }
+                None => {
+                    self.log_job(
+                        job_id,
+                        LogLevel::Info,
+                        &format!(
+                            "Skipped metadata refresh for PR #{}: no indexed memory yet",
+                            pr.number
+                        ),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+        } else {
+            self.log_job(
+                job_id,
+                LogLevel::Info,
+                &format!(
+                    "Analyzing pull request #{} ({}) in {}",
+                    pr.number,
+                    pr.title,
+                    project.full_name()
+                ),
+            )
+            .await?;
+            pr_indexer
+                .index_pull_request(
+                    &project,
+                    &pr,
+                    &access_token,
+                    job_id,
+                    pr_body.as_deref(),
+                    Some(&self.inner.worker_id),
+                )
+                .await?
+        };
+
+        db::update_job_progress(&self.inner.db, job_id, 1, 0).await?;
+        db::set_job_result(
+            &self.inner.db,
+            job_id,
+            &serde_json::json!({
+                "pr_number": outcome.pr_number,
+                "memory_id": outcome.memory_id,
+                "files_total": outcome.files_total,
+                "files_analyzed": outcome.files_analyzed,
+                "links_created": outcome.links_created,
+                "metadata_only": metadata_only,
+                "superseded": outcome.superseded,
+            }),
+        )
+        .await?;
+
+        self.log_job(
+            job_id,
+            LogLevel::Info,
+            &if outcome.superseded {
+                format!(
+                    "Skipped stale write for PR #{}: superseded by a newer analysis job",
+                    outcome.pr_number
+                )
+            } else if metadata_only && outcome.files_analyzed == 0 {
+                format!(
+                    "Refreshed PR #{} memory {} metadata (state={})",
+                    outcome.pr_number, outcome.memory_id, pr.state
+                )
+            } else {
+                format!(
+                    "Indexed PR #{} as memory {} ({}/{} files analyzed, {} file links)",
+                    outcome.pr_number,
+                    outcome.memory_id,
+                    outcome.files_analyzed,
+                    outcome.files_total,
+                    outcome.links_created
+                )
+            },
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    /// Process sync_pull_requests job — explicit backfill for missed PRs.
+    ///
+    /// Fetches pull requests from GitHub (or only already-recorded rows when
+    /// `db_only: true`), skips PRs that already have a linked memory unless
+    /// `force: true`, and runs the unified `PrIndexerService` pipeline on each.
+    async fn process_sync_pull_requests(&self, job_id: &str) -> Result<()> {
+        let job = db::get_job(&self.inner.db, job_id).await?;
+        let project_id = job
+            .project_id
+            .as_ref()
+            .ok_or_else(|| Error::Internal("Job missing project_id".to_string()))?;
+        let project = db::get_project(&self.inner.db, project_id).await?;
+
+        if project.provider != "github" {
+            self.log_job(
+                job_id,
+                LogLevel::Warn,
+                "SyncPullRequests only works with GitHub projects",
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let owner = project
+            .remote_owner
+            .as_deref()
+            .ok_or_else(|| Error::Internal("Project has no remote_owner configured".into()))?;
+        let repo = project
+            .remote_repo
+            .as_deref()
+            .ok_or_else(|| Error::Internal("Project has no remote_repo configured".into()))?;
+        let access_token = self.resolve_project_token(&project).await?;
+
+        let payload: serde_json::Value = job
+            .payload
+            .as_ref()
+            .and_then(|p| serde_json::from_str(p).ok())
+            .unwrap_or_default();
+
+        let force = payload
+            .get("force")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let limit = payload
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|v| (v as usize).clamp(1, crate::api::projects::MAX_PR_BACKFILL_LIMIT))
+            .unwrap_or(crate::api::projects::DEFAULT_PR_BACKFILL_LIMIT);
+        let state = payload
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("all")
+            .to_string();
+        let db_only = payload
+            .get("db_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let pr_numbers: Option<Vec<u32>> = payload.get("pr_numbers").and_then(|v| {
+            v.as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_u64().and_then(|n| u32::try_from(n).ok()))
+                    .filter(|&n| n > 0)
+                    .collect()
+            })
+        });
+
+        info!(
+            job_id,
+            project = %project.full_name(),
+            force,
+            limit,
+            state = %state,
+            db_only,
+            pr_numbers_count = pr_numbers.as_ref().map(|v| v.len()),
+            "Backfilling pull request analyses"
+        );
+        self.log_job(
+            job_id,
+            LogLevel::Info,
+            &format!(
+                "Backfilling pull requests for {} (state={}, limit={}, force={}, db_only={})",
+                project.full_name(),
+                state,
+                limit,
+                force,
+                db_only
+            ),
+        )
+        .await?;
+
+        let pr_indexer = PrIndexerService::new(
+            self.inner.db.clone(),
+            self.inner.memory.clone(),
+            self.inner.github.clone(),
+            self.inner.llm.clone(),
+        );
+
+        let mut total_seen: usize = 0;
+        let mut analyzed: usize = 0;
+        let mut skipped: usize = 0;
+        let mut failed: usize = 0;
+
+        // Collect (PR row, optional PR body) candidates from the requested source.
+        if let Some(numbers) = pr_numbers {
+            for num in numbers {
+                if analyzed >= limit {
+                    break;
+                }
+                self.check_run_control(job_id).await?;
+                total_seen += 1;
+
+                let info = match self
+                    .inner
+                    .github
+                    .get_pull_request(owner, repo, num, &access_token)
+                    .await
+                {
+                    Ok(info) => info,
+                    Err(e) => {
+                        warn!(job_id, pr_number = num, error = %e, "Failed to fetch PR metadata during backfill");
+                        self.log_job(
+                            job_id,
+                            LogLevel::Warn,
+                            &format!("Failed to fetch PR #{}: {}", num, e),
+                        )
+                        .await?;
+                        failed += 1;
+                        db::update_job_progress(
+                            &self.inner.db,
+                            job_id,
+                            analyzed as i32,
+                            failed as i32,
+                        )
+                        .await?;
+                        continue;
+                    }
+                };
+
+                let pr_row = PrIndexerService::upsert_from_github_info(
+                    &self.inner.db,
+                    &project.id,
+                    &info,
+                )
+                .await?;
+
+                if info.merged_at.is_none()
+                    && !PrIndexerService::is_trusted_author_association(
+                        info.author_association.as_deref(),
+                    )
+                {
+                    debug!(
+                        job_id,
+                        pr_number = num,
+                        author_association = info.author_association.as_deref().unwrap_or("NONE"),
+                        "Skipping unmerged non-member PR during backfill"
+                    );
+                    skipped += 1;
+                    continue;
+                }
+
+                self.backfill_one_pr(
+                    job_id,
+                    &project,
+                    &pr_indexer,
+                    &pr_row,
+                    info.body.as_deref(),
+                    &access_token,
+                    force,
+                    &mut analyzed,
+                    &mut skipped,
+                    &mut failed,
+                )
+                .await?;
+            }
+        } else if db_only {
+            let fetch_cap = crate::api::projects::MAX_PR_BACKFILL_LIMIT as i64;
+            let rows = if force {
+                db::list_project_pull_requests(&self.inner.db, &project.id, fetch_cap).await?
+            } else {
+                db::list_pull_requests_without_memory(&self.inner.db, &project.id, fetch_cap)
+                    .await?
+            };
+            for pr_row in rows {
+                if analyzed >= limit {
+                    break;
+                }
+                self.check_run_control(job_id).await?;
+                total_seen += 1;
+
+                // Unmerged DB rows do not store author_association, so verify
+                // against GitHub before indexing to keep the outsider trust gate
+                // consistent across all backfill modes.
+                let (effective_row, pr_body) = if pr_row.state == "merged" {
+                    (pr_row, None)
+                } else {
+                    match self
+                        .inner
+                        .github
+                        .get_pull_request(owner, repo, pr_row.number as u32, &access_token)
+                        .await
+                    {
+                        Ok(info) => {
+                            let refreshed = PrIndexerService::upsert_from_github_info(
+                                &self.inner.db,
+                                &project.id,
+                                &info,
+                            )
+                            .await?;
+                            if info.merged_at.is_none()
+                                && !PrIndexerService::is_trusted_author_association(
+                                    info.author_association.as_deref(),
+                                )
+                            {
+                                skipped += 1;
+                                continue;
+                            }
+                            (refreshed, info.body)
+                        }
+                        Err(e) => {
+                            warn!(job_id, pr_number = pr_row.number, error = %e, "Failed to verify PR trust during db_only backfill");
+                            self.log_job(
+                                job_id,
+                                LogLevel::Warn,
+                                &format!("Failed to verify PR #{}: {}", pr_row.number, e),
+                            )
+                            .await?;
+                            failed += 1;
+                            db::update_job_progress(
+                                &self.inner.db,
+                                job_id,
+                                analyzed as i32,
+                                failed as i32,
+                            )
+                            .await?;
+                            continue;
+                        }
+                    }
+                };
+
+                self.backfill_one_pr(
+                    job_id,
+                    &project,
+                    &pr_indexer,
+                    &effective_row,
+                    pr_body.as_deref(),
+                    &access_token,
+                    force,
+                    &mut analyzed,
+                    &mut skipped,
+                    &mut failed,
+                )
+                .await?;
+            }
+        } else {
+            const PER_PAGE: u32 = 100;
+            const MAX_PAGES: u32 = 100;
+            let mut page: u32 = 1;
+            let mut limit_hit = false;
+
+            while page <= MAX_PAGES {
+                self.check_run_control(job_id).await?;
+                let batch = self
+                    .inner
+                    .github
+                    .list_pull_requests(owner, repo, &state, PER_PAGE, page, &access_token)
+                    .await
+                    .map_err(|e| {
+                        Error::Internal(format!("Failed to list pull requests: {}", e))
+                    })?;
+
+                if batch.is_empty() {
+                    break;
+                }
+                let batch_len = batch.len();
+
+                for info in batch {
+                    self.check_run_control(job_id).await?;
+                    total_seen += 1;
+                    let pr_row = PrIndexerService::upsert_from_github_info(
+                        &self.inner.db,
+                        &project.id,
+                        &info,
+                    )
+                    .await?;
+
+                    if info.merged_at.is_none()
+                        && !PrIndexerService::is_trusted_author_association(
+                            info.author_association.as_deref(),
+                        )
+                    {
+                        debug!(
+                            job_id,
+                            pr_number = info.number,
+                            author_association = info.author_association.as_deref().unwrap_or("NONE"),
+                            "Skipping unmerged non-member PR during backfill"
+                        );
+                        skipped += 1;
+                        continue;
+                    }
+
+                    if !force && pr_row.memory_id.is_some() {
+                        skipped += 1;
+                        continue;
+                    }
+                    if analyzed >= limit {
+                        limit_hit = true;
+                        break;
+                    }
+
+                    self.backfill_one_pr(
+                        job_id,
+                        &project,
+                        &pr_indexer,
+                        &pr_row,
+                        info.body.as_deref(),
+                        &access_token,
+                        force,
+                        &mut analyzed,
+                        &mut skipped,
+                        &mut failed,
+                    )
+                    .await?;
+                }
+
+                if limit_hit || (batch_len as u32) < PER_PAGE {
+                    break;
+                }
+                page += 1;
+            }
+        }
+
+        db::set_job_result(
+            &self.inner.db,
+            job_id,
+            &serde_json::json!({
+                "total_seen": total_seen,
+                "analyzed": analyzed,
+                "skipped": skipped,
+                "failed": failed,
+            }),
+        )
+        .await?;
+
+        self.log_job(
+            job_id,
+            LogLevel::Info,
+            &format!(
+                "Pull request backfill complete: {} analyzed, {} skipped (already indexed), {} failed out of {} seen",
+                analyzed, skipped, failed, total_seen
+            ),
+        )
+        .await?;
+
+        if analyzed == 0 && failed > 0 {
+            return Err(Error::Internal(format!(
+                "Pull request backfill failed for all {} attempted PR(s)",
+                failed
+            )));
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn backfill_one_pr(
+        &self,
+        job_id: &str,
+        project: &db::Project,
+        pr_indexer: &PrIndexerService,
+        pr_row: &db::GitPullRequest,
+        pr_body: Option<&str>,
+        access_token: &str,
+        force: bool,
+        analyzed: &mut usize,
+        skipped: &mut usize,
+        failed: &mut usize,
+    ) -> Result<()> {
+        if !force && pr_row.memory_id.is_some() {
+            *skipped += 1;
+            return Ok(());
+        }
+
+        let pr_key = pr_row.number.to_string();
+        if force
+            && db::is_job_item_checkpointed(&self.inner.db, job_id, "pr", &pr_key, &pr_key).await?
+        {
+            *skipped += 1;
+            return Ok(());
+        }
+
+        match pr_indexer
+            .index_pull_request(
+                project,
+                pr_row,
+                access_token,
+                job_id,
+                pr_body,
+                Some(&self.inner.worker_id),
+            )
+            .await
+        {
+            Ok(outcome) => {
+                if outcome.superseded {
+                    *skipped += 1;
+                } else {
+                    *analyzed += 1;
+                    if force {
+                        db::record_job_item_checkpoint(
+                            &self.inner.db,
+                            job_id,
+                            "pr",
+                            &pr_key,
+                            &pr_key,
+                        )
+                        .await?;
+                    }
+                    db::update_job_progress(
+                        &self.inner.db,
+                        job_id,
+                        *analyzed as i32,
+                        *failed as i32,
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            Err(e)
+                if matches!(e, Error::EmbeddingUnavailable(_))
+                    || is_paused_sentinel(&e)
+                    || is_cancelled_sentinel(&e) =>
+            {
+                Err(e)
+            }
+            Err(e) => {
+                warn!(
+                    job_id,
+                    project = %project.slug,
+                    pr_number = pr_row.number,
+                    error = %e,
+                    "Failed to backfill pull request"
+                );
+                self.log_job(
+                    job_id,
+                    LogLevel::Warn,
+                    &format!("Failed to analyze PR #{}: {}", pr_row.number, e),
+                )
+                .await?;
+                *failed += 1;
+                db::update_job_progress(&self.inner.db, job_id, *analyzed as i32, *failed as i32)
+                    .await?;
+                Ok(())
+            }
+        }
     }
 
     /// Process sync_metadata job - sync project metadata back to the repo.

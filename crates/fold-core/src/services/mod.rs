@@ -50,6 +50,7 @@ pub(crate) mod memory;
 mod meta_storage;
 mod metadata_sync;
 mod permissions;
+mod pr_indexer;
 mod project;
 mod sse_tracing_layer;
 mod token_usage;
@@ -74,7 +75,10 @@ pub use fold_storage::{
 };
 pub use git::GitService;
 pub use git_local::GitLocalService;
-pub use github::{get_valid_token, get_valid_token_with_config, refresh_github_token, GitHubService};
+pub use github::{
+    get_valid_token, get_valid_token_with_config, refresh_github_token, GitHubFile,
+    GitHubPullRequestBranch, GitHubPullRequestInfo, GitHubService, GitHubUser,
+};
 pub use gitlab::GitLabService;
 pub use graph::GraphService;
 pub use index_guard::{
@@ -94,5 +98,6 @@ pub use memory::{MemorySearchFilters, MemoryService};
 pub use meta_storage::MetaStorageService;
 pub use metadata_sync::MetadataSyncService;
 pub use permissions::{PermissionService, ProjectAccess};
+pub use pr_indexer::{PrIndexOutcome, PrIndexerService};
 pub use project::ProjectService;
 pub use sse_tracing_layer::SseTracingLayer;

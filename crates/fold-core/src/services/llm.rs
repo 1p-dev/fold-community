@@ -1945,6 +1945,50 @@ Write in past tense, 2-3 paragraphs. Be specific about technical details."#,
         deletions: i32,
         patch: Option<&str>,
     ) -> Result<String> {
+        self.summarize_pr_diff_with_indexing_job(
+            project_id, None, pr_title, file_path, status, additions, deletions, patch,
+        )
+        .await
+    }
+
+    /// Summarize a PR file diff while attributing token usage to a background job.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn summarize_pr_diff_for_indexing_job(
+        &self,
+        project_id: &str,
+        job_id: &str,
+        pr_title: &str,
+        file_path: &str,
+        status: &str,
+        additions: i32,
+        deletions: i32,
+        patch: Option<&str>,
+    ) -> Result<String> {
+        self.summarize_pr_diff_with_indexing_job(
+            project_id,
+            Some(job_id),
+            pr_title,
+            file_path,
+            status,
+            additions,
+            deletions,
+            patch,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn summarize_pr_diff_with_indexing_job(
+        &self,
+        project_id: &str,
+        indexing_job_id: Option<&str>,
+        pr_title: &str,
+        file_path: &str,
+        status: &str,
+        additions: i32,
+        deletions: i32,
+        patch: Option<&str>,
+    ) -> Result<String> {
         let patch_preview = patch
             .map(|p| p.chars().take(2000).collect::<String>())
             .unwrap_or_else(|| "(patch not available)".to_string());
@@ -1976,7 +2020,13 @@ Focus on actionable insights for developers reviewing or searching this change l
             patch = patch_preview
         );
 
-        self.complete_for_project(project_id, &prompt, 300).await
+        match indexing_job_id {
+            Some(job_id) => {
+                self.complete_for_indexing_job(project_id, job_id, &prompt, 300)
+                    .await
+            }
+            None => self.complete_for_project(project_id, &prompt, 300).await,
+        }
     }
 
     /// Suggest links between a memory and candidate memories.

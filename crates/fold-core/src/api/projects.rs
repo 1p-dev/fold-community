@@ -365,6 +365,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/:id/heal", post(heal_project))
         .route("/:id/sync", post(sync_project))
         .route("/:id/sync-commits", post(sync_commits))
+        .route("/:id/sync-pull-requests", post(sync_pull_requests))
         .route("/:id/files/skipped", post(report_skipped_files))
         .route("/:id/notify-changes", post(notify_changes))
         .route("/:id/relocate", post(relocate_project))
@@ -1462,7 +1463,8 @@ async fn get_project_health_jobs(
                 usage.operation_kind,
                 CASE
                     WHEN jobs.type IN (
-                        'index_repo', 'reindex_repo', 'index_history', 'sync_commits'
+                        'index_repo', 'reindex_repo', 'index_history', 'sync_commits',
+                        'analyze_pull_request', 'sync_pull_requests'
                     ) THEN 'indexing'
                     ELSE 'other'
                 END
@@ -5136,6 +5138,187 @@ async fn sync_commits(
 
     Ok(Json(ReindexResponse {
         job_id,
+        status,
+        message,
+    }))
+}
+
+/// Default number of pull requests analyzed per `sync-pull-requests` backfill run.
+pub const DEFAULT_PR_BACKFILL_LIMIT: usize = 200;
+
+/// Hard server-side maximum pull requests analyzed per `sync-pull-requests` backfill run.
+pub const MAX_PR_BACKFILL_LIMIT: usize = 1000;
+
+/// Query parameters for sync-pull-requests (PR backfill).
+#[derive(Debug, Deserialize, Default)]
+pub struct SyncPullRequestsQuery {
+    /// Optional cap on how many PRs to analyze in this run (default 200, max 1000).
+    pub limit: Option<usize>,
+    /// Re-analyze PRs even when they already have a linked memory.
+    pub force: Option<bool>,
+    /// GitHub PR state filter: "all" (default), "open", or "closed".
+    pub state: Option<String>,
+    /// When true, backfill only PRs already recorded in `git_pull_requests`
+    /// without paginating GitHub's pulls list.
+    pub db_only: Option<bool>,
+    /// Optional comma-separated list of specific PR numbers to backfill (e.g. `12,34`).
+    pub pr_numbers: Option<String>,
+}
+
+/// Backfill pull request diff analyses and searchable memories for a GitHub project.
+///
+/// POST /projects/:id/sync-pull-requests
+///
+/// Queues a background `sync_pull_requests` job that fetches pull requests
+/// (open, closed, and merged), skips those that already have a linked memory
+/// unless `force=true`, skips unmerged PRs from non-member authors, analyzes
+/// each qualifying PR's top impactful files, and links the resulting
+/// `MemoryType::Pr` memory to `git_pull_requests.memory_id`.
+#[axum::debug_handler]
+async fn sync_pull_requests(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<SyncPullRequestsQuery>,
+) -> Result<Json<ReindexResponse>> {
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
+
+    if project.provider != "github" {
+        return Err(Error::Validation(
+            "sync-pull-requests only works with GitHub projects".into(),
+        ));
+    }
+
+    if query.limit == Some(0) {
+        return Err(Error::Validation("limit must be at least 1".into()));
+    }
+    let effective_limit = query
+        .limit
+        .unwrap_or(DEFAULT_PR_BACKFILL_LIMIT)
+        .min(MAX_PR_BACKFILL_LIMIT);
+
+    let pr_state = query
+        .state
+        .as_deref()
+        .unwrap_or("all")
+        .trim()
+        .to_lowercase();
+    if !matches!(pr_state.as_str(), "all" | "open" | "closed") {
+        return Err(Error::Validation(format!(
+            "Invalid state '{}': expected 'all', 'open', or 'closed'",
+            pr_state
+        )));
+    }
+
+    let pr_numbers = match query.pr_numbers.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let mut parsed = Vec::new();
+            for part in raw.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let num: u32 = trimmed.parse().map_err(|_| {
+                    Error::Validation(format!("Invalid pull request number: '{}'", trimmed))
+                })?;
+                if num == 0 {
+                    return Err(Error::Validation(
+                        "Pull request numbers must be positive integers".into(),
+                    ));
+                }
+                if !parsed.contains(&num) {
+                    parsed.push(num);
+                }
+            }
+            if parsed.len() > 500 {
+                return Err(Error::Validation(
+                    "Maximum 500 pull request numbers per backfill request".into(),
+                ));
+            }
+            if parsed.is_empty() {
+                None
+            } else {
+                Some(parsed)
+            }
+        }
+        _ => None,
+    };
+
+    let force = query.force.unwrap_or(false);
+    let db_only = query.db_only.unwrap_or(false);
+
+    let mut payload = serde_json::json!({
+        "force": force,
+        "state": pr_state,
+        "db_only": db_only,
+        "limit": effective_limit,
+    });
+    if let Some(ref nums) = pr_numbers {
+        payload["pr_numbers"] = serde_json::json!(nums);
+    }
+
+    let job_id = crate::models::new_id();
+    let admission = crate::db::create_project_job_deduplicated(
+        &state.db,
+        crate::db::CreateJob::new(job_id, crate::db::JobType::SyncPullRequests)
+            .with_project(&project.id)
+            .with_payload(payload),
+    )
+    .await?;
+
+    let is_paused = crate::db::get_project_pause(&state.db, &project.id)
+        .await
+        .map(|s| s.paused)
+        .unwrap_or(false);
+
+    let (job_uuid, status, mut message) = match admission {
+        crate::db::EnqueueResult::Created(job) => {
+            info!(
+                project_id = %project.id,
+                project_slug = %project.slug,
+                job_id = %job.id,
+                limit = effective_limit,
+                force,
+                state = %pr_state,
+                db_only,
+                "Queued pull request backfill job for project"
+            );
+            let msg = if force {
+                format!(
+                    "Pull request re-analysis queued for {} (limit {} PRs)",
+                    project.slug, effective_limit
+                )
+            } else {
+                format!(
+                    "Pull request backfill job queued for {} (missed PRs, limit {} PRs)",
+                    project.slug, effective_limit
+                )
+            };
+            (Uuid::parse_str(&job.id).ok(), job.status, msg)
+        }
+        crate::db::EnqueueResult::AlreadyQueued(job) => {
+            info!(
+                project_id = %project.id,
+                project_slug = %project.slug,
+                existing_job_id = %job.id,
+                "Pull request backfill already queued for project"
+            );
+            (
+                Uuid::parse_str(&job.id).ok(),
+                job.status,
+                format!(
+                    "Pull request backfill already in progress for {} (job {})",
+                    project.slug, job.id
+                ),
+            )
+        }
+    };
+
+    if is_paused {
+        message.push_str(" (project is paused; job will run when resumed)");
+    }
+
+    Ok(Json(ReindexResponse {
+        job_id: job_uuid,
         status,
         message,
     }))
