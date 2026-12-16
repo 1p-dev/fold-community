@@ -90,6 +90,16 @@ OPENAI_LLM_MODEL=meta-llama/Llama-3.3-70B-Instruct-Turbo
 OPENAI_EXTRA_HEADERS='{"X-Custom": "value"}'
 ```
 
+### Name the project on each call (gateways)
+
+A gateway in front of several payers can bill each Fold project to its own account if Fold names the project. Set `"send_project_header": true` in an LLM provider's stored config, and every call Fold makes for a project carries `X-Fold-Project: <project id>`. Calls for no project and health probes carry none. It is off by default, and it is read from the stored config only (not from env). To turn it on, send the provider's full config with the key added:
+
+```bash
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"config": {"provider_type": "openai_compat", "endpoint": "...", "model": "...", "send_project_header": true}}' \
+  http://localhost:8765/providers/llm/$ID
+```
+
 ### Inspect at runtime
 
 ```bash

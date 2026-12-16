@@ -87,6 +87,11 @@ const ERROR_THRESHOLD: u32 = 3;
 /// completion can be, so a health check costs a single token (issue #54).
 const PROBE_PROMPT: &str = "ping";
 
+/// Header naming the Fold project a call is made for, sent only to providers
+/// that opt in (`send_project_header`). A gateway in front of several payers
+/// can use it to bill each project's calls to that project.
+pub const PROJECT_HEADER: &str = "X-Fold-Project";
+
 /// Runtime provider configuration (loaded from database)
 #[derive(Debug, Clone)]
 pub struct RuntimeLlmProvider {
@@ -102,6 +107,10 @@ pub struct RuntimeLlmProvider {
     pub oauth_access_token: Option<String>,
     pub priority: i32,
     pub extra_headers: Option<HashMap<String, String>>,
+    /// Send [`PROJECT_HEADER`] with the project's ID on every call made for
+    /// a project. Off unless the provider's config sets `send_project_header`,
+    /// so a provider that never asked for it never sees project IDs.
+    pub send_project_header: bool,
 }
 
 impl RuntimeLlmProvider {
@@ -153,6 +162,10 @@ impl From<LlmProviderRow> for RuntimeLlmProvider {
             extra_headers: config
                 .get("extra_headers")
                 .and_then(|v| serde_json::from_value::<HashMap<String, String>>(v.clone()).ok()),
+            send_project_header: config
+                .get("send_project_header")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         }
     }
 }
@@ -462,6 +475,7 @@ impl LlmService {
                 oauth_access_token: None,
                 priority: p.priority as i32,
                 extra_headers: p.extra_headers.clone(),
+                send_project_header: false,
             })
             .collect();
 
@@ -575,7 +589,11 @@ impl LlmService {
                     continue;
                 }
             }
-            if self.call_provider(provider, PROBE_PROMPT, 1).await.is_ok() {
+            if self
+                .call_provider(provider, None, PROBE_PROMPT, 1)
+                .await
+                .is_ok()
+            {
                 self.clear_error().await;
                 return true;
             }
@@ -770,7 +788,10 @@ impl LlmService {
             }
 
             let call_start = Instant::now();
-            match self.try_provider(provider, prompt, max_tokens).await {
+            match self
+                .try_provider(provider, project_id, prompt, max_tokens)
+                .await
+            {
                 Ok(response) => {
                     debug!(
                         provider = %provider.name,
@@ -851,6 +872,7 @@ impl LlmService {
     async fn try_provider(
         &self,
         provider: &RuntimeLlmProvider,
+        project_id: Option<&str>,
         prompt: &str,
         max_tokens: u32,
     ) -> Result<LlmProviderResponse> {
@@ -870,7 +892,10 @@ impl LlmService {
         let mut attempt: u32 = 0;
 
         loop {
-            match self.call_provider(provider, prompt, max_tokens).await {
+            match self
+                .call_provider(provider, project_id, prompt, max_tokens)
+                .await
+            {
                 Ok(response) => {
                     self.clear_deferral(provider).await;
                     return Ok(response);
@@ -963,6 +988,7 @@ impl LlmService {
     async fn call_provider(
         &self,
         provider: &RuntimeLlmProvider,
+        project_id: Option<&str>,
         prompt: &str,
         max_tokens: u32,
     ) -> Result<LlmProviderResponse> {
@@ -1045,7 +1071,17 @@ impl LlmService {
                 if lower == "authorization" || lower == "content-type" {
                     continue;
                 }
+                // The project header is the call's own; a static entry can't name another project.
+                if provider.send_project_header && lower == PROJECT_HEADER.to_lowercase() {
+                    continue;
+                }
                 request = request.header(key.as_str(), value.as_str());
+            }
+        }
+
+        if provider.send_project_header {
+            if let Some(project_id) = project_id.map(str::trim).filter(|id| !id.is_empty()) {
+                request = request.header(PROJECT_HEADER, project_id);
             }
         }
 
@@ -2368,6 +2404,7 @@ mod tests {
                     oauth_access_token: None,
                     priority: 1,
                     extra_headers: None,
+                    send_project_header: false,
                 }]),
                 client: Client::new(),
                 last_error: RwLock::new(None),
@@ -2421,6 +2458,128 @@ mod tests {
         server.abort();
     }
 
+    /// Serve completions and keep the project header of every request.
+    async fn serve_recording_project_header() -> (
+        std::net::SocketAddr,
+        Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let seen: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Arc::default();
+        let recorder = seen.clone();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |headers: axum::http::HeaderMap| {
+                let recorder = recorder.clone();
+                async move {
+                    let values = headers
+                        .get_all(PROJECT_HEADER)
+                        .iter()
+                        .map(|v| v.to_str().unwrap().to_string())
+                        .collect();
+                    recorder.lock().unwrap().push(values);
+                    Json(json!({"choices": [{"message": {"content": "done"}}]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (address, seen, server)
+    }
+
+    async fn set_project_header_options(
+        service: &LlmService,
+        send_project_header: bool,
+        extra_headers: Option<HashMap<String, String>>,
+    ) {
+        let mut providers = service.inner.providers.write().await;
+        providers[0].send_project_header = send_project_header;
+        providers[0].extra_headers = extra_headers;
+    }
+
+    #[tokio::test]
+    async fn project_header_names_the_project_only_for_providers_that_opt_in() {
+        let (address, seen, server) = serve_recording_project_header().await;
+        let service = service_for(address);
+
+        // Off by default: no project ID leaves Fold.
+        service
+            .complete_for_project("project-a", "scoped", 10)
+            .await
+            .unwrap();
+
+        set_project_header_options(&service, true, None).await;
+        service
+            .complete_for_project("project-a", "scoped", 10)
+            .await
+            .unwrap();
+        service
+            .complete_for_indexing_job("project-b", "job-b", "indexing", 10)
+            .await
+            .unwrap();
+        // A call for no project carries no header.
+        service.complete("global", 10).await.unwrap();
+
+        // A static header of the same name never replaces or joins the call's own.
+        let mut extra = HashMap::new();
+        extra.insert("x-fold-project".to_string(), "someone-else".to_string());
+        set_project_header_options(&service, true, Some(extra)).await;
+        service
+            .complete_for_project("project-a", "scoped", 10)
+            .await
+            .unwrap();
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                Vec::<String>::new(),
+                vec!["project-a".to_string()],
+                vec!["project-b".to_string()],
+                Vec::new(),
+                vec!["project-a".to_string()],
+            ]
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn send_project_header_is_read_from_the_provider_config() {
+        let row = |config: &str| LlmProviderRow {
+            id: "p".to_string(),
+            name: "gateway".to_string(),
+            enabled: 1,
+            priority: 1,
+            auth_type: "api_key".to_string(),
+            api_key: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_access_token: None,
+            oauth_refresh_token: None,
+            oauth_token_expires_at: None,
+            oauth_scopes: None,
+            config: config.to_string(),
+            request_count: 0,
+            token_count: 0,
+            error_count: 0,
+            last_error: None,
+            last_error_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            last_used_at: None,
+        };
+        assert!(
+            !RuntimeLlmProvider::from(row(r#"{"provider_type":"openai_compat"}"#))
+                .send_project_header
+        );
+        assert!(
+            RuntimeLlmProvider::from(row(r#"{"send_project_header":true}"#)).send_project_header
+        );
+        assert!(
+            !RuntimeLlmProvider::from(row(r#"{"send_project_header":"yes"}"#)).send_project_header
+        );
+    }
+
     fn service_for(address: std::net::SocketAddr) -> LlmService {
         LlmService {
             inner: Arc::new(LlmServiceInner {
@@ -2435,6 +2594,7 @@ mod tests {
                     oauth_access_token: None,
                     priority: 1,
                     extra_headers: None,
+                    send_project_header: false,
                 }]),
                 client: Client::new(),
                 last_error: RwLock::new(None),
