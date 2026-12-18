@@ -499,6 +499,17 @@ impl QdrantService {
     /// Get collection info.
     pub async fn collection_info(&self, project_slug: &str) -> Result<CollectionInfo> {
         let collection_name = self.collection_name(project_slug);
+        #[cfg(feature = "test-utils")]
+        if let Some(ref cols) = self.inner.stub_collections {
+            let guard = cols.read().unwrap();
+            let points = guard.get(&collection_name).map(|col| col.len() as u64);
+            return Ok(CollectionInfo {
+                name: collection_name,
+                exists: points.is_some(),
+                points_count: points.unwrap_or(0),
+                dimension: 0,
+            });
+        }
 
         let exists = self
             .inner
@@ -581,6 +592,33 @@ impl QdrantService {
         filter: Option<SearchFilter>,
     ) -> Result<(Vec<VectorSearchResult>, Option<String>)> {
         let collection_name = self.collection_name(project_slug);
+
+        // The stub store pages its point ids in sorted order; filters are
+        // not modelled, so a filtered scroll still goes to the client.
+        #[cfg(feature = "test-utils")]
+        if let (Some(ref cols), None) = (&self.inner.stub_collections, &filter) {
+            let guard = cols.read().unwrap();
+            let mut ids: Vec<&String> = guard
+                .get(&collection_name)
+                .map(|col| col.keys().collect())
+                .unwrap_or_default();
+            ids.sort();
+            let start = offset.as_ref().map_or(0, |off| {
+                ids.partition_point(|id| id.as_str() < off.as_str())
+            });
+            let page: Vec<VectorSearchResult> = ids
+                .iter()
+                .skip(start)
+                .take(limit)
+                .map(|id| VectorSearchResult {
+                    id: (*id).clone(),
+                    score: 1.0,
+                    payload: guard[&collection_name][*id].clone(),
+                })
+                .collect();
+            let next = ids.get(start + limit).map(|id| (*id).clone());
+            return Ok((page, next));
+        }
 
         let mut builder = ScrollPointsBuilder::new(&collection_name)
             .limit(limit as u32)

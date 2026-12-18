@@ -35,8 +35,11 @@ use super::fold_storage::FoldStorageService;
 use super::index_guard::{
     GuardRequest, IndexGuard, IndexPath, ProviderNeeds, RefusalReason, ScopeEstimate, WorkOrigin,
 };
+use super::indexer::{bounded_embedding_text, configured_chunker_config, EMBED_INPUT_BYTE_BUDGET};
 use super::EmbeddingService;
+use super::IndexerService;
 use super::LlmService;
+use fold_chunker::{ChunkerService, CodeChunk};
 use fold_qdrant::{QdrantService, SearchFilter};
 
 /// Gentle recency decay for git/commit search. Commits are time-ordered, so a
@@ -111,13 +114,20 @@ pub struct HealProjectReport {
     /// is zero and the job completes rather than failing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guard_refusal: Option<RefusalReason>,
+    /// Set when the heal stopped between rows because its job was
+    /// cancelled or its project paused. The counts cover the rows handled
+    /// before the stop; the job worker decides what the job becomes.
+    #[serde(skip)]
+    pub interrupted: bool,
 }
 
 /// Snapshot of a source file for in-place heals: its current content hash
-/// (the same digest the indexer stamps as `content_hash`) and its lines.
+/// (the same digest the indexer stamps as `content_hash`), its text, and,
+/// once a chunk row needs them, its chunks as the indexer cuts them.
 struct SourceFile {
     hash: String,
-    lines: Vec<String>,
+    text: String,
+    chunks: Option<Vec<CodeChunk>>,
 }
 
 impl SourceFile {
@@ -131,52 +141,84 @@ impl SourceFile {
         };
         Some(Self {
             hash,
-            lines: text.lines().map(String::from).collect(),
+            text,
+            chunks: None,
         })
     }
 
-    /// Lines `start..=end` (1-based, as chunk rows store them).
-    fn span(&self, start: Option<i32>, end: Option<i32>) -> Option<String> {
-        span_of_lines(&self.lines, start, end)
+    /// Cut the file with the indexer's own chunker, settings and language
+    /// detection, once per file. Chunking is CPU-bound and proportional to
+    /// file size, so it runs on the blocking pool, as in the indexer.
+    async fn ensure_chunks(&mut self, rel_path: &str) {
+        if self.chunks.is_some() {
+            return;
+        }
+        let text = std::mem::take(&mut self.text);
+        let language = IndexerService::detect_language(rel_path);
+        let result = tokio::task::spawn_blocking(move || {
+            let chunks =
+                ChunkerService::with_config(configured_chunker_config()).chunk(&text, &language);
+            (text, chunks)
+        })
+        .await;
+        match result {
+            Ok((text, chunks)) => {
+                self.text = text;
+                self.chunks = Some(chunks);
+            }
+            // A panicked chunker leaves no chunks: every chunk row of the
+            // file is then deferred to the index pass.
+            Err(_) => self.chunks = Some(Vec::new()),
+        }
     }
 }
 
-/// Lines `start..=end` (1-based inclusive) joined with newlines, or None
-/// when the range is absent or falls outside the file.
-fn span_of_lines(lines: &[String], start: Option<i32>, end: Option<i32>) -> Option<String> {
-    let start = usize::try_from(start?).ok()?.checked_sub(1)?;
-    let end = usize::try_from(end?).ok()?;
-    if start >= end || end > lines.len() {
-        return None;
-    }
-    Some(lines[start..end].join("\n"))
-}
-
-/// Rebuild the text a file-source row was embedded from, exactly as the
-/// indexer built it (issue #42): a chunk embeds its source span followed by
-/// its summary (or just the span when the summary was empty and the raw
-/// text became the content); a file summary or raw-content row embeds its
-/// stored content. Returns None for a chunk whose file changed since it
-/// was indexed (hash mismatch) or whose span cannot be read; such rows are
-/// deferred to the regular index pass.
+/// Rebuild the text a file-source row was embedded from, exactly as a
+/// fresh index of the same file builds it, before `build_embedding_text`:
+///
+/// - a chunk row: re-cut the file with the indexer's chunker, take the
+///   chunk at the row's `chunk_index`, and bound it with the row's summary
+///   through `bounded_embedding_text` (the summary is empty when the row
+///   stored the chunk itself, as the indexer does when there was none);
+/// - a file summary or raw-content row: its stored content, through the
+///   same bound (the indexer bounds raw rows the same way).
+///
+/// Returns None, and the row is deferred to the regular index pass, when a
+/// chunk row cannot be matched exactly: the file changed since it was
+/// indexed (hash mismatch), is missing or unreadable, or the re-cut chunk
+/// at that index does not have the row's line range or chunk count.
 fn rebuild_file_embed_source(memory: &Memory, file: Option<&SourceFile>) -> Option<String> {
     let content = memory.content.as_deref().filter(|c| !c.trim().is_empty())?;
     let metadata = memory.metadata_map();
-    let is_chunk = metadata.get("chunk_index").is_some();
-    if !is_chunk {
-        return Some(content.to_string());
-    }
+    let Some(chunk_index) = metadata.get("chunk_index") else {
+        return Some(bounded_embedding_text(content, "", EMBED_INPUT_BYTE_BUDGET).0);
+    };
+    let chunk_index = usize::try_from(chunk_index.as_u64()?).ok()?;
     let file = file?;
     let stored_hash = metadata.get("content_hash").and_then(|v| v.as_str());
     if stored_hash != Some(file.hash.as_str()) {
         return None;
     }
-    let span = file.span(memory.line_start, memory.line_end)?;
-    if span.trim() == content.trim() {
-        Some(span)
-    } else {
-        Some(format!("{}\n\n{}", span, content))
+    let chunks = file.chunks.as_deref()?;
+    let chunk = chunks.get(chunk_index)?;
+    let file_path = memory.file_path.as_deref()?;
+    let same_range = memory.line_start == i32::try_from(chunk.start_line).ok()
+        && memory.line_end == i32::try_from(chunk.end_line).ok();
+    let expected_context = format!(
+        "Chunk {} of {}: {}",
+        chunk_index + 1,
+        chunks.len(),
+        file_path
+    );
+    if !same_range || memory.context.as_deref() != Some(expected_context.as_str()) {
+        return None;
     }
+    let summary = if content == chunk.content {
+        ""
+    } else {
+        content
+    };
+    Some(bounded_embedding_text(&chunk.content, summary, EMBED_INPUT_BYTE_BUDGET).0)
 }
 
 /// Qdrant payload for a memory's vector, matching what `add` writes.
@@ -2062,13 +2104,16 @@ Return JSON:
 
     /// Heal one project's missing vectors in place, attributing embedding
     /// usage to `job_id`. No LLM call is made: a row's stored content is
-    /// its summary (or its raw text), and for chunks the original source
-    /// span is re-read from the file, so the embedding text is rebuilt as
-    /// the indexer built it. A chunk whose file changed since indexing, or
-    /// whose file is missing or unreadable, is deferred to the regular index
-    /// pass rather than embedded against stale content. `progress` receives
-    /// (rows handled, rows failed). An `EmbeddingUnavailable` error is
-    /// returned unchanged so the job worker can pause the job.
+    /// its summary (or its raw text), and for chunks the file is re-cut
+    /// with the indexer's chunker, so each input is the one a fresh index
+    /// of the file would send, under the same byte bound. A chunk whose file
+    /// changed since indexing, whose file is missing or unreadable, or whose
+    /// re-cut chunk does not match the row is deferred to the regular index
+    /// pass rather than embedded against the wrong text. The job's cancel
+    /// and project pause are read before each row; on either the heal
+    /// stops with `interrupted` set. `progress` receives (rows handled,
+    /// rows failed). An `EmbeddingUnavailable` error is returned unchanged
+    /// so the job worker can pause the job.
     pub async fn heal_project_embeddings<F>(
         &self,
         guard: &IndexGuard,
@@ -2157,6 +2202,19 @@ Return JSON:
         let mut files_deferred: HashSet<String> = HashSet::new();
 
         for (i, (id, file_path, source)) in missing.iter().enumerate() {
+            // A cancel or a project pause stops the heal before the next
+            // row, not at the next job: the same one-row read the indexer's
+            // stop signal uses. The job worker turns the stop into the
+            // job's cancelled or paused state; a resumed heal rescans and
+            // skips the rows that already have vectors.
+            if !matches!(
+                db::job_run_control(&self.db, job_id).await?,
+                db::JobRunControl::Continue
+            ) {
+                report.interrupted = true;
+                break;
+            }
+
             let mut memory = match self.get_without_tracking(project_id, id).await? {
                 Some(m) => m,
                 None => continue,
@@ -2171,6 +2229,12 @@ Return JSON:
                     let snapshot = SourceFile::load(&project_root, &path).await;
                     current_file = Some((path.clone(), snapshot));
                 }
+                let snapshot = current_file.as_mut().and_then(|(_, s)| s.as_mut());
+                if let Some(snapshot) = snapshot {
+                    if memory.metadata_map().contains_key("chunk_index") {
+                        snapshot.ensure_chunks(&path).await;
+                    }
+                }
                 let snapshot = current_file.as_ref().and_then(|(_, s)| s.as_ref());
                 match rebuild_file_embed_source(&memory, snapshot) {
                     Some(text) => text,
@@ -2181,8 +2245,8 @@ Return JSON:
                     }
                 }
             } else {
-                match memory.content.clone().filter(|c| !c.trim().is_empty()) {
-                    Some(c) => c,
+                match memory.content.as_deref().filter(|c| !c.trim().is_empty()) {
+                    Some(c) => bounded_embedding_text(c, "", EMBED_INPUT_BYTE_BUDGET).0,
                     None => {
                         warn!(memory_id = %id, "Embedding heal: no content to re-embed, skipping");
                         report.failed += 1;
@@ -3292,29 +3356,8 @@ mod tests {
 }
 
 #[cfg(test)]
-mod heal_tests {
+pub(crate) mod heal_tests {
     use super::*;
-
-    fn lines(text: &str) -> Vec<String> {
-        text.lines().map(String::from).collect()
-    }
-
-    #[test]
-    fn span_of_lines_is_one_based_inclusive_and_bounded() {
-        let l = lines("a\nb\nc\nd");
-        assert_eq!(span_of_lines(&l, Some(1), Some(2)).as_deref(), Some("a\nb"));
-        assert_eq!(span_of_lines(&l, Some(4), Some(4)).as_deref(), Some("d"));
-        assert_eq!(
-            span_of_lines(&l, Some(2), Some(4)).as_deref(),
-            Some("b\nc\nd")
-        );
-        // Out of range, inverted, zero, and absent ranges yield nothing.
-        assert!(span_of_lines(&l, Some(1), Some(5)).is_none());
-        assert!(span_of_lines(&l, Some(3), Some(2)).is_none());
-        assert!(span_of_lines(&l, Some(0), Some(1)).is_none());
-        assert!(span_of_lines(&l, None, Some(1)).is_none());
-        assert!(span_of_lines(&l, Some(1), None).is_none());
-    }
 
     fn memory_row(content: &str, metadata: serde_json::Value, start: i32, end: i32) -> Memory {
         let now = Utc::now();
@@ -3346,64 +3389,128 @@ mod heal_tests {
         }
     }
 
-    fn file(text: &str) -> SourceFile {
+    /// A one-line export, the shape that made the heal send megabytes per
+    /// call: every chunk the chunker cuts from it points at line 1.
+    fn long_line(bytes: usize) -> String {
+        let mut out = String::with_capacity(bytes + 32);
+        let mut i = 0u64;
+        while out.len() < bytes {
+            out.push_str(&format!("<td class=\"c{}\">{:08}</td>", i % 7, i));
+            i += 1;
+        }
+        out.truncate(bytes);
+        out
+    }
+
+    /// A source snapshot cut exactly as the heal cuts it.
+    fn file(text: &str, rel_path: &str) -> SourceFile {
         let hash = {
             let mut hasher = Sha256::new();
             hasher.update(text.as_bytes());
             hex::encode(hasher.finalize())
         };
+        let chunks = ChunkerService::with_config(configured_chunker_config())
+            .chunk(text, &IndexerService::detect_language(rel_path));
         SourceFile {
             hash,
-            lines: lines(text),
+            text: text.to_string(),
+            chunks: Some(chunks),
+        }
+    }
+
+    /// The row the indexer writes for chunk `index` of `f`.
+    fn chunk_row(f: &SourceFile, rel_path: &str, index: usize, content: &str) -> Memory {
+        let chunks = f.chunks.as_ref().unwrap();
+        let chunk = &chunks[index];
+        let mut m = memory_row(
+            content,
+            json!({"chunk_index": index, "content_hash": f.hash}),
+            chunk.start_line as i32,
+            chunk.end_line as i32,
+        );
+        m.file_path = Some(rel_path.into());
+        m.context = Some(format!(
+            "Chunk {} of {}: {}",
+            index + 1,
+            chunks.len(),
+            rel_path
+        ));
+        m
+    }
+
+    #[test]
+    fn each_long_line_chunk_row_embeds_its_own_piece_within_the_budget() {
+        let text = long_line(40_000);
+        let f = file(&text, "export.html");
+        let chunks = f.chunks.as_ref().unwrap();
+        assert!(chunks.len() >= 3, "the line is cut into pieces");
+        assert!(chunks.iter().all(|c| c.start_line == 1 && c.end_line == 1));
+
+        let mut seen = HashSet::new();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let summary = format!("Summary for section {}.", i + 1);
+            let m = chunk_row(&f, "export.html", i, &summary);
+            let got = rebuild_file_embed_source(&m, Some(&f)).expect("matched");
+            let (expected, _) =
+                bounded_embedding_text(&chunk.content, &summary, EMBED_INPUT_BYTE_BUDGET);
+            assert_eq!(got, expected, "chunk {i} is the indexer's input");
+            assert!(got.len() <= EMBED_INPUT_BYTE_BUDGET);
+            assert!(seen.insert(got), "chunk {i} has an input of its own");
         }
     }
 
     #[test]
-    fn chunk_rebuilds_span_plus_summary_when_hash_matches() {
-        let f = file("fn a() {}\nfn b() {}\nfn c() {}");
-        let m = memory_row(
-            "Two small functions.",
-            json!({"chunk_index": 0, "content_hash": f.hash}),
-            1,
-            2,
-        );
+    fn a_chunk_row_that_stored_its_own_text_embeds_it_alone() {
+        // With no summary the indexer stores the chunk itself as content
+        // and embeds the chunk alone, bounded.
+        let f = file(&long_line(40_000), "export.html");
+        let chunk = f.chunks.as_ref().unwrap()[1].clone();
+        let m = chunk_row(&f, "export.html", 1, &chunk.content);
         assert_eq!(
-            rebuild_file_embed_source(&m, Some(&f)).as_deref(),
-            Some("fn a() {}\nfn b() {}\n\nTwo small functions.")
+            rebuild_file_embed_source(&m, Some(&f)),
+            Some(bounded_embedding_text(&chunk.content, "", EMBED_INPUT_BYTE_BUDGET).0)
         );
     }
 
     #[test]
-    fn chunk_with_raw_content_embeds_span_once() {
-        // A chunk whose summary was empty stored its raw text as content.
-        let f = file("line one\nline two");
-        let m = memory_row(
-            "line one\nline two",
-            json!({"chunk_index": 0, "content_hash": f.hash}),
-            1,
-            2,
-        );
-        assert_eq!(
-            rebuild_file_embed_source(&m, Some(&f)).as_deref(),
-            Some("line one\nline two")
-        );
+    fn a_chunk_row_that_does_not_match_its_recut_chunk_is_deferred() {
+        let f = file(&long_line(40_000), "export.html");
+        let total = f.chunks.as_ref().unwrap().len();
+        let good = chunk_row(&f, "export.html", 0, "summary");
+        assert!(rebuild_file_embed_source(&good, Some(&f)).is_some());
+
+        // The file changed since it was indexed, or cannot be read.
+        let mut stale = good.clone();
+        stale.metadata = Some(json!({"chunk_index": 0, "content_hash": "stale"}).to_string());
+        assert!(rebuild_file_embed_source(&stale, Some(&f)).is_none());
+        assert!(rebuild_file_embed_source(&good, None).is_none());
+
+        // The file was never cut.
+        let uncut = SourceFile {
+            hash: f.hash.clone(),
+            text: f.text.clone(),
+            chunks: None,
+        };
+        assert!(rebuild_file_embed_source(&good, Some(&uncut)).is_none());
+
+        // No chunk at that index.
+        let mut beyond = good.clone();
+        beyond.metadata = Some(json!({"chunk_index": total, "content_hash": f.hash}).to_string());
+        assert!(rebuild_file_embed_source(&beyond, Some(&f)).is_none());
+
+        // A different line range.
+        let mut moved = good.clone();
+        moved.line_end = Some(2);
+        assert!(rebuild_file_embed_source(&moved, Some(&f)).is_none());
+
+        // A different chunk count than the indexer recorded.
+        let mut recount = good.clone();
+        recount.context = Some(format!("Chunk 1 of {}: export.html", total + 1));
+        assert!(rebuild_file_embed_source(&recount, Some(&f)).is_none());
     }
 
     #[test]
-    fn chunk_is_deferred_when_file_changed_or_missing() {
-        let f = file("changed\ncontent");
-        let m = memory_row(
-            "summary",
-            json!({"chunk_index": 0, "content_hash": "stale"}),
-            1,
-            2,
-        );
-        assert!(rebuild_file_embed_source(&m, Some(&f)).is_none());
-        assert!(rebuild_file_embed_source(&m, None).is_none());
-    }
-
-    #[test]
-    fn summary_and_raw_rows_embed_stored_content_without_the_file() {
+    fn summary_and_raw_rows_embed_stored_content_through_the_bound() {
         let sentinel = memory_row("File summary.", json!({"is_file_summary": true}), 0, 0);
         assert_eq!(
             rebuild_file_embed_source(&sentinel, None).as_deref(),
@@ -3414,8 +3521,393 @@ mod heal_tests {
             rebuild_file_embed_source(&raw, None).as_deref(),
             Some("raw note")
         );
+        let big = long_line(40_000);
+        let big_raw = memory_row(&big, json!({"raw_content": true}), 0, 0);
+        let got = rebuild_file_embed_source(&big_raw, None).unwrap();
+        assert_eq!(
+            got,
+            bounded_embedding_text(&big, "", EMBED_INPUT_BYTE_BUDGET).0
+        );
+        assert!(got.len() <= EMBED_INPUT_BYTE_BUDGET);
         let empty = memory_row("   ", json!({"is_file_summary": true}), 0, 0);
         assert!(rebuild_file_embed_source(&empty, None).is_none());
+    }
+
+    // ── A heal sends what the indexer sent, and stops between rows ──
+
+    /// What the recording embeddings stub does on its next call, once.
+    pub(crate) enum StopOnNextEmbed {
+        CancelJob(String),
+        PauseProject(String),
+    }
+
+    pub(crate) type SharedInputs = Arc<std::sync::Mutex<Vec<String>>>;
+    pub(crate) type SharedStop = Arc<std::sync::Mutex<Option<StopOnNextEmbed>>>;
+
+    /// An embeddings endpoint that records every input it is sent and can
+    /// cancel a job or pause a project from inside one call, the way an
+    /// operator's request lands while a heal is waiting on the provider.
+    pub(crate) struct RecordingEmbeddings {
+        pub(crate) service: Arc<EmbeddingService>,
+        pub(crate) inputs: SharedInputs,
+        pub(crate) stop: SharedStop,
+        pub(crate) server: tokio::task::JoinHandle<()>,
+    }
+
+    impl RecordingEmbeddings {
+        pub(crate) fn take_inputs(&self) -> Vec<String> {
+            std::mem::take(&mut *self.inputs.lock().unwrap())
+        }
+
+        pub(crate) fn stop_on_next_embed(&self, stop: StopOnNextEmbed) {
+            *self.stop.lock().unwrap() = Some(stop);
+        }
+    }
+
+    pub(crate) async fn recording_embeddings(db: DbPool) -> RecordingEmbeddings {
+        use axum::{extract::State, routing::post, Json, Router};
+
+        let inputs: SharedInputs = Arc::default();
+        let stop: SharedStop = Arc::default();
+        let app = Router::new()
+            .route(
+                "/embeddings",
+                post(
+                    |State((inputs, stop, db)): State<(SharedInputs, SharedStop, DbPool)>,
+                     Json(body): Json<Value>| async move {
+                        let input = body["input"].as_str().unwrap_or_default().to_string();
+                        inputs.lock().unwrap().push(input);
+                        let action = stop.lock().unwrap().take();
+                        match action {
+                            Some(StopOnNextEmbed::CancelJob(job_id)) => {
+                                db::cancel_job(&db, &job_id).await.unwrap();
+                            }
+                            Some(StopOnNextEmbed::PauseProject(project_id)) => {
+                                db::set_project_pause(&db, &project_id, None, None)
+                                    .await
+                                    .unwrap();
+                            }
+                            None => {}
+                        }
+                        Json(json!({"data": [{"embedding": vec![0.1_f32; 768], "index": 0}]}))
+                    },
+                ),
+            )
+            .with_state((inputs.clone(), stop.clone(), db));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let service = Arc::new(
+            EmbeddingService::from_config(&crate::config::EmbeddingConfig {
+                providers: vec![crate::config::EmbeddingProvider {
+                    name: "openai".to_string(),
+                    base_url: format!("http://{address}"),
+                    model: "text-embedding-3-small".to_string(),
+                    api_key: "test-key".to_string(),
+                    priority: 1,
+                    search_priority: None,
+                }],
+                dimension: 768,
+            })
+            .unwrap(),
+        );
+        RecordingEmbeddings {
+            service,
+            inputs,
+            stop,
+            server,
+        }
+    }
+
+    /// An LLM that summarises every section it is asked about, in the
+    /// combined sections-and-file reply the indexer asks for.
+    pub(crate) async fn summarising_llm() -> (Arc<LlmService>, tokio::task::JoinHandle<()>) {
+        use axum::{routing::post, Json, Router};
+
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let prompt = body["messages"][0]["content"].as_str().unwrap_or("");
+                let n = prompt.matches("### Section ").count();
+                let content = if n > 0 && prompt.contains("\"sections\"") {
+                    let sections: Vec<Value> = (1..=n)
+                        .map(|id| {
+                            json!({
+                                "id": id,
+                                "title": format!("Section {id}"),
+                                "summary": format!("Summary for section {id}.")
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "sections": sections,
+                        "file": {
+                            "title": "Export",
+                            "summary": "A one-line table export.",
+                            "keywords": ["export", "table"],
+                            "tags": ["html"],
+                            "created_date": null
+                        }
+                    })
+                    .to_string()
+                } else {
+                    json!({"links": []}).to_string()
+                };
+                Json(json!({"choices": [{"message": {"content": content}}]}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let llm = Arc::new(LlmService::from_config(&crate::config::LlmConfig {
+            providers: vec![crate::config::LlmProvider {
+                name: "test".to_string(),
+                provider_type: Some("openai_compat".to_string()),
+                base_url: format!("http://{address}"),
+                model: "test".to_string(),
+                api_key: "unused".to_string(),
+                priority: 1,
+                extra_headers: None,
+            }],
+        }));
+        (llm, server)
+    }
+
+    /// A project holding one long-line export (several chunk rows on line
+    /// 1, plus the file summary) and one small multi-line file, indexed by
+    /// the real indexer into an in-process vector store.
+    pub(crate) struct IndexedProject {
+        pub(crate) db: DbPool,
+        pub(crate) embeddings: RecordingEmbeddings,
+        pub(crate) llm: Arc<LlmService>,
+        pub(crate) memory: MemoryService,
+        pub(crate) qdrant: Arc<QdrantService>,
+        pub(crate) project_id: String,
+        /// Every input the indexer sent while indexing.
+        pub(crate) indexed_inputs: Vec<String>,
+        pub(crate) servers: Vec<tokio::task::JoinHandle<()>>,
+        _root: tempfile::TempDir,
+    }
+
+    pub(crate) const PARITY_PROJECT: &str = "heal-parity";
+
+    pub(crate) async fn indexed_project() -> IndexedProject {
+        let pool = db::init_pool(":memory:").await.unwrap();
+        db::migrate(&pool).await.unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        std::fs::write(root.path().join("export.html"), long_line(40_000)).unwrap();
+        let notes: String = (1..=40)
+            .map(|i| format!("Note line {i}: the heal re-cuts files the indexer's way.\n"))
+            .collect();
+        std::fs::write(root.path().join("notes.txt"), notes).unwrap();
+        let root_str = root.path().to_string_lossy().to_string();
+        sqlx::query(
+            "INSERT INTO projects (id, slug, name, provider, root_path)
+             VALUES (?, ?, ?, 'local', ?)",
+        )
+        .bind(PARITY_PROJECT)
+        .bind(PARITY_PROJECT)
+        .bind(PARITY_PROJECT)
+        .bind(&root_str)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO jobs (id, type, status, project_id)
+             VALUES ('index-job', 'index_project', 'running', ?)",
+        )
+        .bind(PARITY_PROJECT)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let embeddings = recording_embeddings(pool.clone()).await;
+        let (llm, llm_server) = summarising_llm().await;
+        let qdrant = Arc::new(
+            QdrantService::new_stub_store(&fold_qdrant::QdrantConfig::new(
+                "http://127.0.0.1:1",
+                "parity_",
+            ))
+            .unwrap(),
+        );
+        let memory = MemoryService::new(
+            pool.clone(),
+            qdrant.clone(),
+            embeddings.service.clone(),
+            llm.clone(),
+            Arc::new(FoldStorageService::new()),
+        );
+        let indexer = IndexerService::new(memory.clone(), llm.clone());
+        let mut project = crate::models::Project::new(PARITY_PROJECT.to_string());
+        project.id = PARITY_PROJECT.to_string();
+        project.slug = PARITY_PROJECT.to_string();
+        project.root_path = Some(root_str);
+        for name in ["export.html", "notes.txt"] {
+            let indexed = indexer
+                .index_file(
+                    &root.path().join(name),
+                    &project,
+                    root.path(),
+                    None,
+                    false,
+                    "index-job",
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(indexed, "{name} was indexed");
+        }
+        let indexed_inputs = embeddings.take_inputs();
+        IndexedProject {
+            db: pool,
+            embeddings,
+            llm,
+            memory,
+            qdrant,
+            project_id: PARITY_PROJECT.to_string(),
+            indexed_inputs,
+            servers: vec![llm_server],
+            _root: root,
+        }
+    }
+
+    impl IndexedProject {
+        /// Drop every vector, as a provider switch or a restore without the
+        /// vector store leaves it.
+        pub(crate) async fn lose_vectors(&self) {
+            self.qdrant.delete_collection(PARITY_PROJECT).await.unwrap();
+        }
+
+        /// A heal job row in the state a worker runs it in.
+        async fn running_heal_job(&self, job_id: &str) {
+            sqlx::query(
+                "INSERT INTO jobs (id, type, status, project_id)
+                 VALUES (?, 'heal_embeddings', 'running', ?)",
+            )
+            .bind(job_id)
+            .bind(PARITY_PROJECT)
+            .execute(&self.db)
+            .await
+            .unwrap();
+        }
+
+        fn guard(&self) -> IndexGuard {
+            IndexGuard::new(self.llm.clone(), self.embeddings.service.clone())
+        }
+
+        async fn heal(&self, job_id: &str) -> HealProjectReport {
+            self.memory
+                .heal_project_embeddings(
+                    &self.guard(),
+                    WorkOrigin::OperatorRequest,
+                    PARITY_PROJECT,
+                    job_id,
+                    |_, _| {},
+                )
+                .await
+                .unwrap()
+        }
+
+        pub(crate) fn stop(self) {
+            self.embeddings.server.abort();
+            for server in self.servers {
+                server.abort();
+            }
+        }
+    }
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    /// The rule a provider switch depends on: a healed row gets exactly
+    /// the input a fresh index of its file gave it, byte for byte, and on
+    /// a long-line file that input is bounded, not the whole line.
+    #[tokio::test]
+    async fn a_long_line_file_heals_byte_identical_to_the_indexer_within_the_budget() {
+        let p = indexed_project().await;
+        let rows = p.memory.list_non_marker_rows(PARITY_PROJECT).await.unwrap();
+        assert!(
+            rows.len() >= 5,
+            "export.html gives several chunks and a file summary: {rows:?}"
+        );
+        assert_eq!(p.indexed_inputs.len(), rows.len(), "one input per row");
+
+        p.lose_vectors().await;
+        p.running_heal_job("heal-job").await;
+        let report = p.heal("heal-job").await;
+        let healed = p.embeddings.take_inputs();
+
+        assert_eq!(report.rows_missing, rows.len() as u64);
+        assert_eq!(report.reembedded, rows.len() as u64, "{report:?}");
+        assert_eq!(report.deferred, 0, "{report:?}");
+        assert_eq!(report.failed, 0, "{report:?}");
+        assert!(!report.interrupted);
+        assert_eq!(
+            sorted(healed.clone()),
+            sorted(p.indexed_inputs.clone()),
+            "every heal input is byte-identical to the indexer's"
+        );
+        // The bound applies before the metadata lines build_embedding_text
+        // appends (context and title for a chunk), so an input may pass the
+        // budget by those lines and nothing more. Before this change one
+        // input here was the whole 40,000-byte line plus its summary.
+        for input in &healed {
+            assert!(
+                input.len() <= EMBED_INPUT_BYTE_BUDGET + 200,
+                "{} bytes sent",
+                input.len()
+            );
+        }
+
+        p.stop();
+    }
+
+    /// A cancel that lands while the heal waits on the provider stops it
+    /// before the next row: one call, not the rest of the project.
+    #[tokio::test]
+    async fn a_cancel_mid_heal_stops_within_one_row() {
+        let p = indexed_project().await;
+        let rows = p.memory.list_non_marker_rows(PARITY_PROJECT).await.unwrap();
+        p.lose_vectors().await;
+        p.running_heal_job("heal-job").await;
+
+        p.embeddings
+            .stop_on_next_embed(StopOnNextEmbed::CancelJob("heal-job".to_string()));
+        let report = p.heal("heal-job").await;
+
+        assert_eq!(p.embeddings.take_inputs().len(), 1, "one call, then stop");
+        assert!(report.interrupted);
+        assert_eq!(report.reembedded, 1);
+        assert!(rows.len() > 1);
+        p.stop();
+    }
+
+    /// A project pause stops the heal between rows the same way.
+    #[tokio::test]
+    async fn a_paused_projects_heal_stops_within_one_row() {
+        let p = indexed_project().await;
+        p.lose_vectors().await;
+        p.running_heal_job("heal-job").await;
+
+        p.embeddings
+            .stop_on_next_embed(StopOnNextEmbed::PauseProject(PARITY_PROJECT.to_string()));
+        let report = p.heal("heal-job").await;
+
+        assert_eq!(p.embeddings.take_inputs().len(), 1, "one call, then stop");
+        assert!(report.interrupted);
+        assert_eq!(report.reembedded, 1);
+
+        // A project already paused when the heal starts sends nothing.
+        let second = p.heal("heal-job").await;
+        assert!(second.interrupted);
+        assert!(p.embeddings.take_inputs().is_empty());
+        p.stop();
     }
 
     // ── The heal asks before it spends (issue #54) ──────────────────

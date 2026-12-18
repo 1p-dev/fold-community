@@ -961,17 +961,28 @@ impl JobWorker {
         };
 
         // EmbeddingUnavailable propagates so process_job pauses the job.
-        let report = self
-            .inner
-            .memory
-            .heal_project_embeddings(
-                &self.inner.guard,
-                work_origin,
-                &project.id,
-                job_id,
-                progress,
-            )
-            .await?;
+        // The heal stops between rows on a cancel or a project pause; the
+        // run-control check then makes the job cancelled or paused. If the
+        // project was resumed in between, heal again: the rescan skips the
+        // rows that already have vectors.
+        let mut progress = progress;
+        let report = loop {
+            let report = self
+                .inner
+                .memory
+                .heal_project_embeddings(
+                    &self.inner.guard,
+                    work_origin,
+                    &project.id,
+                    job_id,
+                    &mut progress,
+                )
+                .await?;
+            if !report.interrupted {
+                break report;
+            }
+            self.check_run_control(job_id).await?;
+        };
 
         // The guard refused once it saw the real row count. Record the
         // reason and complete: nothing was spent, and a heal that is
@@ -3482,6 +3493,119 @@ mod tests {
 
         stub.server.abort();
         llm_server.abort();
+    }
+
+    /// A worker over an already indexed project, sharing its services.
+    fn heal_worker(p: &crate::services::memory::heal_tests::IndexedProject) -> JobWorker {
+        let commit_indexer = CommitIndexerService::new(p.db.clone(), p.memory.clone());
+        let indexer = IndexerService::new(p.memory.clone(), p.llm.clone());
+        JobWorker::new(
+            p.db.clone(),
+            p.memory.clone(),
+            commit_indexer,
+            Arc::new(GitHubService::new()),
+            Arc::new(GitLocalService::with_base_dir("./test-repos")),
+            indexer,
+            p.llm.clone(),
+            Arc::new(EventBroadcaster::new()),
+            PathBuf::from("./test-repos"),
+            IndexGuard::new(p.llm.clone(), p.embeddings.service.clone()),
+        )
+    }
+
+    /// Queue an operator-requested heal and claim it as `worker`.
+    async fn claimed_heal_job(pool: &DbPool, worker: &JobWorker, project_id: &str) -> String {
+        let job_id = crate::models::new_id();
+        db::create_project_job_deduplicated(
+            pool,
+            db::CreateJob::new(job_id.clone(), JobType::HealEmbeddings)
+                .with_project(project_id)
+                .with_payload(serde_json::json!({"mode": "in_place", "requested_via": "api"})),
+        )
+        .await
+        .unwrap();
+        db::claim_job_by_id(pool, &job_id, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("the job is claimable");
+        job_id
+    }
+
+    /// A cancel that lands mid-heal ends the job cancelled after one call,
+    /// not after the rest of the project.
+    #[tokio::test]
+    async fn a_cancelled_heal_job_stops_after_one_call() {
+        use crate::services::memory::heal_tests::{indexed_project, StopOnNextEmbed};
+
+        let p = indexed_project().await;
+        p.lose_vectors().await;
+        let worker = heal_worker(&p);
+        let job_id = claimed_heal_job(&p.db, &worker, &p.project_id).await;
+
+        p.embeddings
+            .stop_on_next_embed(StopOnNextEmbed::CancelJob(job_id.clone()));
+        let err = worker
+            .process_job(&job_id, "heal_embeddings")
+            .await
+            .expect_err("a cancelled heal does not complete");
+
+        assert!(is_cancelled_sentinel(&err), "{err:?}");
+        assert_eq!(p.embeddings.take_inputs().len(), 1);
+        assert_eq!(
+            db::get_job(&p.db, &job_id).await.unwrap().status,
+            "cancelled"
+        );
+        p.stop();
+    }
+
+    /// A project pause parks a running heal (paused by the project, so a
+    /// provider recovery cannot restart it); a resume finishes it, and no
+    /// row is paid for twice.
+    #[tokio::test]
+    async fn a_paused_heal_job_parks_and_resumes_without_repeating_calls() {
+        use crate::services::memory::heal_tests::{indexed_project, StopOnNextEmbed};
+
+        let p = indexed_project().await;
+        let rows = p.indexed_inputs.len();
+        p.lose_vectors().await;
+        let worker = heal_worker(&p);
+        let job_id = claimed_heal_job(&p.db, &worker, &p.project_id).await;
+
+        p.embeddings
+            .stop_on_next_embed(StopOnNextEmbed::PauseProject(p.project_id.clone()));
+        let err = worker
+            .process_job(&job_id, "heal_embeddings")
+            .await
+            .expect_err("a paused heal does not complete");
+
+        assert!(is_paused_sentinel(&err), "{err:?}");
+        let mut sent = p.embeddings.take_inputs();
+        assert_eq!(sent.len(), 1, "one call, then the pause holds");
+        let job = db::get_job(&p.db, &job_id).await.unwrap();
+        assert_eq!(job.status, "paused");
+        assert_eq!(
+            db::resume_paused_jobs(&p.db).await.unwrap(),
+            0,
+            "a provider recovery does not resume a project-paused heal"
+        );
+
+        db::resume_project(&p.db, &p.project_id).await.unwrap();
+        db::claim_job_by_id(&p.db, &job_id, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("the resumed job is claimable");
+        worker
+            .process_job(&job_id, "heal_embeddings")
+            .await
+            .expect("the resumed heal completes");
+
+        sent.extend(p.embeddings.take_inputs());
+        assert_eq!(sent.len(), rows, "each row embedded once across the pause");
+        sent.sort();
+        let mut indexed = p.indexed_inputs.clone();
+        indexed.sort();
+        assert_eq!(sent, indexed);
+        p.stop();
     }
 
     /// Ten concurrent claim-gate checks cost one provider call: the gate,

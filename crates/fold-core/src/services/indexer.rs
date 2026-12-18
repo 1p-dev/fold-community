@@ -232,7 +232,7 @@ const EMBED_INPUT_TOKEN_LIMIT: usize = 8_192;
 /// inside the limit and leaves headroom for the metadata lines
 /// `build_embedding_text` appends (title, context), while still letting
 /// three quarters of a maximal 16,000-byte chunk reach the vector.
-const EMBED_INPUT_BYTE_BUDGET: usize = EMBED_INPUT_TOKEN_LIMIT / 2 * 3;
+pub(crate) const EMBED_INPUT_BYTE_BUDGET: usize = EMBED_INPUT_TOKEN_LIMIT / 2 * 3;
 
 /// Largest index not exceeding `index` that lies on a UTF-8 character
 /// boundary of `s`. (Mirror of the private helpers in llm.rs/memory.rs.)
@@ -257,7 +257,10 @@ fn floor_char_boundary(s: &str, index: usize) -> usize {
 ///
 /// Returns the text and whether anything was dropped, so the caller can
 /// record that bounding kicked in.
-fn bounded_embedding_text(chunk: &str, summary: &str, budget: usize) -> (String, bool) {
+///
+/// The in-place heal calls this same function, so a healed row is sent
+/// exactly what a fresh index of its file sends.
+pub(crate) fn bounded_embedding_text(chunk: &str, summary: &str, budget: usize) -> (String, bool) {
     let combined_len = if summary.is_empty() {
         chunk.len()
     } else {
@@ -727,8 +730,9 @@ struct LlmThrottle {
 /// Chunker settings taken from the server config.
 ///
 /// Only the byte ceiling is configurable; line and AST sizing stay at the
-/// chunker's own defaults.
-fn configured_chunker_config() -> fold_chunker::ChunkerConfig {
+/// chunker's own defaults. The in-place heal re-cuts files with these same
+/// settings to find each chunk row's text.
+pub(crate) fn configured_chunker_config() -> fold_chunker::ChunkerConfig {
     fold_chunker::ChunkerConfig {
         max_chunk_bytes: crate::config::config().indexing.max_chunk_bytes,
         ..Default::default()
