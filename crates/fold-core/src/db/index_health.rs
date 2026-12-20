@@ -258,6 +258,77 @@ pub async fn count_unindexed_files_by_reason(
     Ok(rows)
 }
 
+/// One file over the size cap that kept its indexed memories.
+#[derive(Debug, Clone, FromRow)]
+pub struct OverCapKeptRow {
+    pub path: String,
+    pub size_bytes: Option<i64>,
+    pub max_file_bytes: Option<i64>,
+}
+
+/// SQL clause matching file summary rows the indexer stamped as over the
+/// cap `?3` but unchanged, so their memories were kept. Excludes skip
+/// markers (including legacy pre-#37 markers) with `NOT marker_predicate`
+/// (`?2` = `SKIP_MARKER_CONTENT`). A stamp under another cap is stale
+/// (the cap moved since; the next pass re-stamps or indexes the file) and
+/// is left out.
+fn over_cap_kept_clause(alias: &str) -> String {
+    format!(
+        "{alias}.project_id = ?1 AND {alias}.source = 'file' \
+         AND {alias}.file_path IS NOT NULL \
+         AND NOT {marker} \
+         AND json_type({alias}.metadata, '$.over_cap_checked') = 'object' \
+         AND json_extract({alias}.metadata, '$.over_cap_checked.max_file_bytes') = ?3",
+        marker = marker_predicate(alias),
+    )
+}
+
+/// Files over the project's current size cap that are indexed and
+/// searchable because they have not changed since they were indexed
+/// under a bigger cap. Informational: they are not unindexed.
+pub async fn count_over_cap_kept_files(
+    pool: &DbPool,
+    project_id: &str,
+    max_file_bytes: u64,
+) -> Result<i64> {
+    let sql = format!(
+        "SELECT COUNT(DISTINCT m.file_path) FROM memories m WHERE {}",
+        over_cap_kept_clause("m")
+    );
+    let count: i64 = sqlx::query_scalar(&sql)
+        .bind(project_id)
+        .bind(SKIP_MARKER_CONTENT)
+        .bind(i64::try_from(max_file_bytes).unwrap_or(i64::MAX))
+        .fetch_one(pool)
+        .await?;
+    Ok(count)
+}
+
+/// The first `limit` of those files, ordered by path.
+pub async fn list_over_cap_kept_files(
+    pool: &DbPool,
+    project_id: &str,
+    max_file_bytes: u64,
+    limit: i64,
+) -> Result<Vec<OverCapKeptRow>> {
+    let sql = format!(
+        "SELECT m.file_path AS path, \
+                CAST(json_extract(m.metadata, '$.over_cap_checked.file_size') AS INTEGER) AS size_bytes, \
+                CAST(json_extract(m.metadata, '$.over_cap_checked.max_file_bytes') AS INTEGER) AS max_file_bytes \
+         FROM memories m WHERE {} \
+         GROUP BY m.file_path ORDER BY m.file_path ASC LIMIT ?4",
+        over_cap_kept_clause("m")
+    );
+    let rows = sqlx::query_as::<_, OverCapKeptRow>(&sql)
+        .bind(project_id)
+        .bind(SKIP_MARKER_CONTENT)
+        .bind(i64::try_from(max_file_bytes).unwrap_or(i64::MAX))
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows)
+}
+
 /// Paths that currently carry an indexer `index_failed` marker.
 ///
 /// The pre-pass snapshot behind issue #48: the indexer reads this before
@@ -930,5 +1001,55 @@ mod tests {
         ] {
             assert!(REPORTABLE_SKIP_REASONS.contains(&reason));
         }
+    }
+
+    #[tokio::test]
+    async fn over_cap_kept_excludes_legacy_and_placeholder_markers() {
+        let pool = setup_test_db().await;
+        let cap: u64 = 2_000;
+        let stamp = format!(r#"{{"hash":"h1","file_size":4000,"max_file_bytes":{cap}}}"#);
+
+        // Real indexed file stamped over_cap_checked: counted and listed.
+        insert_file_row(
+            &pool,
+            "real-kept",
+            "src/real.rs",
+            Some("Real file summary"),
+            Some(&format!(r#"{{"content_hash":"abc","over_cap_checked":{stamp}}}"#)),
+        )
+        .await;
+
+        // Placeholder marker carrying a stale over_cap_checked stamp: excluded.
+        insert_file_row(
+            &pool,
+            "placeholder-marker",
+            "src/placeholder.rs",
+            Some(SKIP_MARKER_CONTENT),
+            Some(&format!(
+                r#"{{"file_too_large":true,"over_cap_checked":{stamp}}}"#
+            )),
+        )
+        .await;
+
+        // Legacy pre-#37 marker whose content drifted from SKIP_MARKER_CONTENT
+        // (identified only by its reason flag): must also be excluded so it is
+        // never double-counted under both files_skipped and files_over_cap_kept.
+        insert_file_row(
+            &pool,
+            "legacy-binary",
+            "src/legacy.bin",
+            Some("legacy drifted placeholder"),
+            Some(&format!(
+                r#"{{"binary_file":true,"over_cap_checked":{stamp}}}"#
+            )),
+        )
+        .await;
+
+        assert_eq!(count_over_cap_kept_files(&pool, "proj-1", cap).await.unwrap(), 1);
+        let listed = list_over_cap_kept_files(&pool, "proj-1", cap, 10)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, "src/real.rs");
     }
 }

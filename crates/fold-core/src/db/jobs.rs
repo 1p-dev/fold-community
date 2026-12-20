@@ -1246,7 +1246,34 @@ pub async fn pause_job_for_project(
 
 /// Resume all paused jobs (when providers become available).
 /// Returns the number of jobs resumed.
+///
+/// A provider-paused job whose project is paused now is not resumed: it
+/// is handed to the project pause instead (blocked as `project_paused`),
+/// so it reads as paused by its project and only the project's resume
+/// brings it back. Without this a job paused by a rate limit went back to
+/// `pending` on provider recovery while its owner had paused the project
+/// to stop spend.
 pub async fn resume_paused_jobs(pool: &DbPool) -> Result<u64> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r#"
+        UPDATE jobs SET
+            last_error = 'Indexing paused by project',
+            blocked_reason = ?
+        WHERE status = 'paused' AND blocked_reason = ?
+          AND EXISTS (
+              SELECT 1 FROM project_runtime_state AS runtime
+              WHERE runtime.project_id = jobs.project_id
+                AND runtime.paused_at IS NOT NULL
+                AND (runtime.paused_until IS NULL
+                     OR julianday(runtime.paused_until) > julianday('now'))
+          )
+        "#,
+    )
+    .bind(JOB_BLOCKED_PROJECT_PAUSED)
+    .bind(JOB_BLOCKED_PROVIDER_UNAVAILABLE)
+    .execute(&mut *tx)
+    .await?;
     let result = sqlx::query(
         r#"
         UPDATE jobs SET
@@ -1257,8 +1284,9 @@ pub async fn resume_paused_jobs(pool: &DbPool) -> Result<u64> {
         "#,
     )
     .bind(JOB_BLOCKED_PROVIDER_UNAVAILABLE)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     Ok(result.rows_affected())
 }

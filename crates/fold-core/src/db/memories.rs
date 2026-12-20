@@ -454,10 +454,13 @@ pub async fn delete_memories_by_file_path(
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
-/// Delete a file path's memories EXCEPT an `index_failed` marker.
+/// Delete a file path's `source = 'file'` memories EXCEPT an `index_failed`
+/// marker.
 ///
-/// The per-file re-attempt path uses this instead of
-/// [`delete_memories_by_file_path`]. The marker is the durable record that
+/// The per-file re-attempt and skip-marker paths use this instead of
+/// [`delete_memories_by_file_path`]. Non-`file` rows (such as `fold/*.md`
+/// agent memories or agent/git memories referencing a path) are never
+/// deleted here. The `index_failed` marker is the durable record that
 /// the file is a known failure (issue #48): the pre-walk snapshot reads it
 /// to tell inherited failures from new ones. Deleting it at the start of a
 /// re-attempt opens a hole — an attempt interrupted before any outcome is
@@ -477,6 +480,7 @@ pub async fn delete_memories_by_file_path_except_index_failed(
         r#"
         DELETE FROM memories
         WHERE project_id = ? AND file_path = ?
+          AND source = 'file'
           AND COALESCE(json_extract(metadata, '$.index_failed'), 0) != 1
         RETURNING id
         "#,

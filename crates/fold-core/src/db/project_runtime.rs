@@ -993,7 +993,7 @@ mod tests {
     use super::*;
     use crate::db::{
         cancel_job, claim_job, create_project, get_job, init_pool, migrate, pause_job_for_project,
-        resume_paused_jobs, CreateProject,
+        pause_job_owned, resume_paused_jobs, CreateProject,
     };
 
     async fn setup() -> DbPool {
@@ -1188,6 +1188,65 @@ mod tests {
                 .status,
             "paused"
         );
+    }
+
+    /// A job paused by a provider rate limit, whose project is paused
+    /// afterwards, is not resumed by provider recovery: it moves to the
+    /// project pause and comes back only with the project's resume.
+    #[tokio::test]
+    async fn provider_recovery_hands_a_provider_paused_job_to_the_project_pause() {
+        let pool = setup().await;
+        admit_project_work(
+            &pool,
+            file_job("file-job", JobType::IndexRepo, false),
+            DeferredWorkIntent::file_changes(),
+        )
+        .await
+        .unwrap();
+        let running = claim_job(&pool, "worker-1").await.unwrap().unwrap();
+        pause_job_owned(&pool, &running.id, "worker-1", "429 from the provider")
+            .await
+            .unwrap()
+            .unwrap();
+        set_project_pause(&pool, "project-1", None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(resume_paused_jobs(&pool).await.unwrap(), 0);
+        let held = get_job(&pool, &running.id).await.unwrap();
+        assert_eq!(held.status, "paused");
+        assert_eq!(held.blocked_reason.as_deref(), Some(PROJECT_PAUSED_REASON));
+        // A second recovery leaves it where it is.
+        assert_eq!(resume_paused_jobs(&pool).await.unwrap(), 0);
+        assert!(claim_job(&pool, "worker-1").await.unwrap().is_none());
+
+        let resumed = resume_project(&pool, "project-1").await.unwrap();
+        assert_eq!(resumed.resumed_jobs, 1);
+        assert_eq!(get_job(&pool, &running.id).await.unwrap().status, "pending");
+    }
+
+    /// Provider recovery still resumes a provider-paused job of a project
+    /// that is not paused.
+    #[tokio::test]
+    async fn provider_recovery_resumes_a_provider_paused_job_of_a_running_project() {
+        let pool = setup().await;
+        admit_project_work(
+            &pool,
+            file_job("file-job", JobType::IndexRepo, false),
+            DeferredWorkIntent::file_changes(),
+        )
+        .await
+        .unwrap();
+        let running = claim_job(&pool, "worker-1").await.unwrap().unwrap();
+        pause_job_owned(&pool, &running.id, "worker-1", "429 from the provider")
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(resume_paused_jobs(&pool).await.unwrap(), 1);
+        let job = get_job(&pool, &running.id).await.unwrap();
+        assert_eq!(job.status, "pending");
+        assert_eq!(job.blocked_reason, None);
     }
 
     #[tokio::test]

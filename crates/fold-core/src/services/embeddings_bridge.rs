@@ -233,6 +233,14 @@ impl EmbeddingService {
         })
     }
 
+    /// Record usage into `db`, as a service built by [`Self::new`] does,
+    /// for tests that build theirs from config.
+    #[cfg(test)]
+    pub(crate) fn with_usage_db(mut self, db: DbPool) -> Self {
+        self.db = Some(db);
+        self
+    }
+
     /// Create embedding service from config only (for backwards compatibility).
     pub fn from_config(config: &EmbeddingConfig) -> Result<Self> {
         let base_config = BaseEmbeddingConfig {

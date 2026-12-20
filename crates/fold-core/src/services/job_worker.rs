@@ -1013,7 +1013,20 @@ impl JobWorker {
             report.rows_missing as i32,
         )
         .await?;
-        let result = serde_json::to_value(&report).unwrap_or_else(|_| serde_json::json!({}));
+        let mut result = serde_json::to_value(&report).unwrap_or_else(|_| serde_json::json!({}));
+        // What the heal's embedding calls cost, from the job's usage
+        // totals: provider-counted where the provider returns counts,
+        // otherwise Fold's estimate, and labelled as such.
+        let usage = match db::get_job_token_usage(&self.inner.db, &project.id, job_id).await {
+            Ok(usage) => Some(usage),
+            Err(e) => {
+                warn!(job_id, error = %e, "Failed to read heal token usage");
+                None
+            }
+        };
+        if let (Some(usage), Some(object)) = (usage.as_ref(), result.as_object_mut()) {
+            object.insert("usage".to_string(), heal_usage_json(usage));
+        }
         if let Err(e) = db::set_job_result(&self.inner.db, job_id, &result).await {
             warn!(job_id, error = %e, "Failed to store heal result on job");
         }
@@ -1031,6 +1044,10 @@ impl JobWorker {
             ),
         )
         .await?;
+        if let Some(usage) = usage.as_ref() {
+            self.log_job(job_id, LogLevel::Info, &heal_usage_log_line(usage))
+                .await?;
+        }
 
         // Changed files need a real index pass. A non-forced reindex touches
         // only what change detection flags, so its cost is the changed
@@ -3246,6 +3263,41 @@ fn hostname() -> String {
         .unwrap_or_else(|_| "unknown".to_string())
 }
 
+/// The heal's embedding usage for its job result: tokens and requests from
+/// the job's usage totals, and `accuracy` saying whether the provider
+/// counted them ("measured"), Fold estimated them from the input size
+/// ("estimated"), or both ("mixed").
+fn heal_usage_json(usage: &db::JobTokenUsage) -> serde_json::Value {
+    serde_json::json!({
+        "input_tokens": usage.totals.input_tokens,
+        "total_tokens": usage.totals.total_tokens,
+        "requests": usage.totals.requests,
+        "estimated_requests": usage.totals.estimated_requests,
+        "accuracy": usage.accuracy,
+    })
+}
+
+/// One job log line for the same figures, saying plainly when they are an
+/// estimate.
+fn heal_usage_log_line(usage: &db::JobTokenUsage) -> String {
+    if usage.totals.requests == 0 {
+        return "Heal embedding usage: no embedding calls recorded".to_string();
+    }
+    let source = match usage.accuracy {
+        db::TokenUsageAccuracy::Measured => "counted by the provider",
+        db::TokenUsageAccuracy::Estimated => {
+            "an estimate (the provider returned no counts; Fold counts about 4 bytes per token)"
+        }
+        db::TokenUsageAccuracy::Mixed => {
+            "partly an estimate (the provider returned counts for some requests only)"
+        }
+    };
+    format!(
+        "Heal embedding usage: {} input tokens over {} requests, {}",
+        usage.totals.input_tokens, usage.totals.requests, source
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3606,6 +3658,74 @@ mod tests {
         indexed.sort();
         assert_eq!(sent, indexed);
         p.stop();
+    }
+
+    /// A finished heal states what its embedding calls cost and whether
+    /// the provider counted it: this stub returns no counts, so the figure
+    /// is Fold's estimate and says so.
+    #[tokio::test]
+    async fn a_finished_heal_reports_its_usage_and_labels_an_estimate() {
+        use crate::services::memory::heal_tests::indexed_project;
+
+        let p = indexed_project().await;
+        let rows = p.indexed_inputs.len();
+        p.lose_vectors().await;
+        let worker = heal_worker(&p);
+        let job_id = claimed_heal_job(&p.db, &worker, &p.project_id).await;
+        worker
+            .process_job(&job_id, "heal_embeddings")
+            .await
+            .expect("the heal completes");
+
+        let sent = p.embeddings.take_inputs();
+        assert_eq!(sent.len(), rows);
+        let expected_tokens: i64 = sent
+            .iter()
+            .map(|text| crate::services::token_usage::estimate_tokens(text))
+            .sum();
+        let job = db::get_job(&p.db, &job_id).await.unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(job.result.as_deref().expect("a result")).unwrap();
+        let usage = &result["usage"];
+        assert_eq!(usage["requests"], serde_json::json!(rows));
+        assert_eq!(usage["estimated_requests"], serde_json::json!(rows));
+        assert_eq!(usage["accuracy"], serde_json::json!("estimated"));
+        assert_eq!(usage["input_tokens"], serde_json::json!(expected_tokens));
+
+        let logs = job_log_messages(&p.db, &job_id).await;
+        assert!(
+            logs.iter().any(|(_, m)| m
+                == &format!(
+                    "Heal embedding usage: {expected_tokens} input tokens over {rows} requests, an estimate (the provider returned no counts; Fold counts about 4 bytes per token)"
+                )),
+            "{logs:?}"
+        );
+        p.stop();
+    }
+
+    #[test]
+    fn heal_usage_line_says_who_counted() {
+        let usage = |requests, estimated_requests| {
+            let totals = db::ProjectTokenUsageTotals {
+                input_tokens: 10,
+                total_tokens: 10,
+                requests,
+                estimated_requests,
+                ..Default::default()
+            };
+            db::JobTokenUsage {
+                job_id: "j".into(),
+                project_id: "p".into(),
+                operation: db::ProjectTokenUsageOperation::Indexing,
+                accuracy: totals.accuracy(),
+                totals,
+                updated_at: chrono::Utc::now(),
+            }
+        };
+        assert!(heal_usage_log_line(&usage(2, 0)).ends_with("counted by the provider"));
+        assert!(heal_usage_log_line(&usage(2, 1)).contains("partly an estimate"));
+        assert!(heal_usage_log_line(&usage(2, 2)).contains(", an estimate ("));
+        assert_eq!(heal_usage_json(&usage(2, 2))["accuracy"], "estimated");
     }
 
     /// Ten concurrent claim-gate checks cost one provider call: the gate,

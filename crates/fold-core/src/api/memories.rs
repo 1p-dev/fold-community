@@ -233,6 +233,9 @@ pub struct MemoryResponse {
     pub source: MemorySource,
     pub author: Option<String>,
     pub tags: Vec<String>,
+    /// Keywords stored with the memory. In the embedding input they
+    /// follow the content and context, before the tags and title.
+    pub keywords: Vec<String>,
     pub file_path: Option<String>,
     pub metadata: serde_json::Value,
     pub created_at: DateTime<Utc>,
@@ -379,6 +382,7 @@ fn memory_to_response(memory: db::Memory) -> MemoryResponse {
         .and_then(MemorySource::from_str)
         .unwrap_or(MemorySource::Agent);
     let tags = memory.tags_vec();
+    let keywords = memory.keywords_vec();
 
     // Parse metadata from JSON string
     let metadata = memory
@@ -396,6 +400,7 @@ fn memory_to_response(memory: db::Memory) -> MemoryResponse {
         source,
         author: memory.author,
         tags,
+        keywords,
         file_path: memory.file_path,
         metadata,
         created_at,
@@ -421,6 +426,7 @@ fn memory_to_response_from_model(memory: crate::models::Memory) -> MemoryRespons
 
     // Call borrowing methods before moving fields
     let tags = memory.tags_vec();
+    let keywords = memory.keywords_vec();
     let metadata = memory.metadata_map();
 
     MemoryResponse {
@@ -432,6 +438,7 @@ fn memory_to_response_from_model(memory: crate::models::Memory) -> MemoryRespons
         source,
         author: memory.author,
         tags,
+        keywords,
         file_path: memory.file_path,
         metadata: serde_json::Value::Object(metadata.into_iter().collect()),
         created_at: memory.created_at,
@@ -1240,4 +1247,84 @@ async fn flush_memories(
         matched_file_count,
         dry_run: request.dry_run,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keywords are part of every embedding input, so a client counting
+    /// what an embedding (or a heal) sends needs to see them.
+    #[test]
+    fn memory_responses_carry_the_keywords() {
+        let now = Utc::now();
+        let memory = crate::models::Memory {
+            id: Uuid::new_v4().to_string(),
+            project_id: Uuid::new_v4().to_string(),
+            slug: None,
+            memory_type: "codebase".into(),
+            source: Some("file".into()),
+            content: Some("Summary.".into()),
+            content_hash: None,
+            content_storage: None,
+            title: Some("t".into()),
+            author: None,
+            keywords: Some(r#"["cap","heal"]"#.into()),
+            tags: Some(r#"["rust"]"#.into()),
+            context: None,
+            file_path: Some("src/a.rs".into()),
+            language: None,
+            line_start: None,
+            line_end: None,
+            status: None,
+            assignee: None,
+            metadata: None,
+            created_at: now,
+            updated_at: now,
+            retrieval_count: 0,
+            last_accessed: None,
+        };
+        let response = memory_to_response_from_model(memory);
+        assert_eq!(response.keywords, vec!["cap", "heal"]);
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["keywords"], serde_json::json!(["cap", "heal"]));
+
+        let db_memory = db::Memory {
+            id: Uuid::new_v4().to_string(),
+            project_id: Uuid::new_v4().to_string(),
+            slug: None,
+            memory_type: "codebase".into(),
+            source: Some("file".into()),
+            title: Some("t".into()),
+            content: Some("Summary.".into()),
+            content_hash: None,
+            content_storage: None,
+            file_path: Some("src/a.rs".into()),
+            language: None,
+            git_branch: None,
+            git_commit_sha: None,
+            line_start: None,
+            line_end: None,
+            summary_file_path: None,
+            metadata_repo_synced_at: None,
+            metadata_repo_commit_sha: None,
+            metadata_repo_file_path: None,
+            synced_from: None,
+            author: None,
+            keywords: Some(r#"["cap","heal"]"#.into()),
+            tags: Some(r#"["rust"]"#.into()),
+            context: None,
+            status: None,
+            assignee: None,
+            metadata: None,
+            retrieval_count: Some(0),
+            last_accessed: None,
+            created_at: now.to_rfc3339(),
+            updated_at: now.to_rfc3339(),
+        };
+        let db_response = memory_to_response(db_memory);
+        assert_eq!(db_response.keywords, vec!["cap", "heal"]);
+        let db_json = serde_json::to_value(&db_response).unwrap();
+        assert_eq!(db_json["keywords"], serde_json::json!(["cap", "heal"]));
+    }
 }

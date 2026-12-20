@@ -35,7 +35,10 @@ use super::fold_storage::FoldStorageService;
 use super::index_guard::{
     GuardRequest, IndexGuard, IndexPath, ProviderNeeds, RefusalReason, ScopeEstimate, WorkOrigin,
 };
-use super::indexer::{bounded_embedding_text, configured_chunker_config, EMBED_INPUT_BYTE_BUDGET};
+use super::indexer::{
+    bounded_embedding_text, configured_chunker_config, EMBED_INPUT_BYTE_BUDGET,
+    EMBED_JOINED_BYTE_BUDGET,
+};
 use super::EmbeddingService;
 use super::IndexerService;
 use super::LlmService;
@@ -65,6 +68,19 @@ const COMMIT_STRENGTH_WEIGHT: f64 = 0.08;
 pub struct ReusedFileSummary {
     pub file_summary: CodeSummary,
     pub chunk_summaries: Vec<(String, String)>,
+}
+
+/// A file's index row as seen by the over-cap check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverCapState {
+    /// The row's `content_hash`: the file's SHA-256 for real rows, a
+    /// synthetic hash for a `file_too_large` marker, none for an
+    /// `index_failed` marker or a row written before hashes were stamped.
+    pub content_hash: Option<String>,
+    /// The row is a skip marker, not indexed content.
+    pub is_marker: bool,
+    /// The `over_cap_checked.hash` an earlier pass stamped on a kept row.
+    pub checked_hash: Option<String>,
 }
 
 /// True when `row.content` still matches the `content_hash` recorded when the
@@ -149,28 +165,63 @@ impl SourceFile {
     /// Cut the file with the indexer's own chunker, settings and language
     /// detection, once per file. Chunking is CPU-bound and proportional to
     /// file size, so it runs on the blocking pool, as in the indexer.
-    async fn ensure_chunks(&mut self, rel_path: &str) {
-        if self.chunks.is_some() {
+    ///
+    /// Only for a row indexed from this very content (`row_hash` is the
+    /// file hash the row stored): a row of a changed file is deferred
+    /// whatever the chunks say, so cutting for it is wasted work. The raw
+    /// text is not needed once the chunks exist and is dropped, so a big
+    /// file is not held twice.
+    async fn ensure_chunks(&mut self, rel_path: &str, row_hash: Option<&str>) {
+        if self.chunks.is_some() || row_hash != Some(self.hash.as_str()) {
             return;
         }
         let text = std::mem::take(&mut self.text);
         let language = IndexerService::detect_language(rel_path);
         let result = tokio::task::spawn_blocking(move || {
-            let chunks =
-                ChunkerService::with_config(configured_chunker_config()).chunk(&text, &language);
-            (text, chunks)
+            ChunkerService::with_config(configured_chunker_config()).chunk(&text, &language)
         })
         .await;
-        match result {
-            Ok((text, chunks)) => {
-                self.text = text;
-                self.chunks = Some(chunks);
-            }
-            // A panicked chunker leaves no chunks: every chunk row of the
-            // file is then deferred to the index pass.
-            Err(_) => self.chunks = Some(Vec::new()),
-        }
+        // A panicked chunker leaves no chunks: every chunk row of the
+        // file is then deferred to the index pass.
+        self.chunks = Some(result.unwrap_or_default());
     }
+}
+
+/// The exact text sent for a memory's embedding, on every path (add,
+/// update, index, heal):
+///
+/// 1. the text, bounded by `bounded_embedding_text(text, "",
+///    EMBED_INPUT_BYTE_BUDGET)`: unchanged when within 12,288 bytes (as
+///    chunk inputs already are), else its first 12,288 bytes on a UTF-8
+///    boundary;
+/// 2. joined by "\n" with the context, the keywords (space-joined), the
+///    tags (space-joined) and the title, each when present;
+/// 3. cut to its first `EMBED_JOINED_BYTE_BUDGET` (16,384) bytes on a
+///    UTF-8 boundary when longer.
+pub(crate) fn embedding_input(memory: &Memory, content: &str) -> String {
+    let mut parts = vec![bounded_embedding_text(content, "", EMBED_INPUT_BYTE_BUDGET).0];
+
+    if let Some(ctx) = &memory.context {
+        parts.push(ctx.clone());
+    }
+
+    let keywords = memory.keywords_vec();
+    if !keywords.is_empty() {
+        parts.push(keywords.join(" "));
+    }
+
+    let tags = memory.tags_vec();
+    if !tags.is_empty() {
+        parts.push(tags.join(" "));
+    }
+
+    if let Some(title) = &memory.title {
+        parts.push(title.clone());
+    }
+
+    let mut joined = parts.join("\n");
+    joined.truncate(floor_char_boundary(&joined, EMBED_JOINED_BYTE_BUDGET));
+    joined
 }
 
 /// Rebuild the text a file-source row was embedded from, exactly as a
@@ -922,28 +973,9 @@ Return JSON:
     // =========================================================================
 
     /// Build text for embedding that includes content + metadata.
+    /// The text sent for a memory's embedding: see [`embedding_input`].
     fn build_embedding_text(&self, memory: &Memory, content: &str) -> String {
-        let mut parts = vec![content.to_string()];
-
-        if let Some(ctx) = &memory.context {
-            parts.push(ctx.clone());
-        }
-
-        let keywords = memory.keywords_vec();
-        if !keywords.is_empty() {
-            parts.push(keywords.join(" "));
-        }
-
-        let tags = memory.tags_vec();
-        if !tags.is_empty() {
-            parts.push(tags.join(" "));
-        }
-
-        if let Some(title) = &memory.title {
-            parts.push(title.clone());
-        }
-
-        parts.join("\n")
+        embedding_input(memory, content)
     }
 
     // =========================================================================
@@ -1412,6 +1444,71 @@ Return JSON:
         .await?;
 
         Ok(row.map(|(hash, version)| (hash, version.map(|v| v.max(0) as u32))))
+    }
+
+    /// What the indexer needs to decide about a file now over the size
+    /// cap: the stored content hash, whether the row is a skip marker, and
+    /// the `over_cap_checked` stamp of an earlier pass. `None` when the
+    /// file has no `source = 'file'` row.
+    pub async fn get_over_cap_state(
+        &self,
+        project_id: &str,
+        memory_id: &str,
+    ) -> Result<Option<OverCapState>> {
+        let sql = format!(
+            "SELECT json_extract(metadata, '$.content_hash'), \
+                    CASE WHEN COALESCE(content = ?, 0) OR {reasons} THEN 1 ELSE 0 END, \
+                    json_extract(metadata, '$.over_cap_checked.hash') \
+             FROM memories WHERE id = ? AND project_id = ? AND source = 'file'",
+            reasons = skip_marker_reason_tests("metadata").join(" OR "),
+        );
+        let row: Option<(Option<String>, i64, Option<String>)> = sqlx::query_as(&sql)
+            .bind(SKIP_MARKER_CONTENT)
+            .bind(memory_id)
+            .bind(project_id)
+            .fetch_optional(&self.db)
+            .await?;
+        Ok(
+            row.map(|(content_hash, is_marker, checked_hash)| OverCapState {
+                content_hash,
+                is_marker: is_marker != 0,
+                checked_hash,
+            }),
+        )
+    }
+
+    /// Record on a file's summary row that the file is over the size cap
+    /// but unchanged since it was indexed, so later passes need not read
+    /// it again.
+    ///
+    /// Touches only the `over_cap_checked` key of the metadata: the
+    /// content, the `content_hash`, the vector and `updated_at` stay as
+    /// they are, so change detection and the heal still see the row as the
+    /// indexed one.
+    pub async fn stamp_over_cap_checked(
+        &self,
+        project_id: &str,
+        memory_id: &str,
+        checked_hash: &str,
+        file_size: u64,
+        max_file_bytes: u64,
+    ) -> Result<()> {
+        let stamp = json!({
+            "hash": checked_hash,
+            "file_size": file_size,
+            "max_file_bytes": max_file_bytes,
+        });
+        sqlx::query(
+            "UPDATE memories SET metadata = json_set(COALESCE(metadata, '{}'), \
+                 '$.over_cap_checked', json(?)) \
+             WHERE id = ? AND project_id = ? AND source = 'file'",
+        )
+        .bind(stamp.to_string())
+        .bind(memory_id)
+        .bind(project_id)
+        .execute(&self.db)
+        .await?;
+        Ok(())
     }
 
     /// Look up reusable LLM summaries across all projects by source content
@@ -2231,8 +2328,10 @@ Return JSON:
                 }
                 let snapshot = current_file.as_mut().and_then(|(_, s)| s.as_mut());
                 if let Some(snapshot) = snapshot {
-                    if memory.metadata_map().contains_key("chunk_index") {
-                        snapshot.ensure_chunks(&path).await;
+                    let metadata = memory.metadata_map();
+                    if metadata.contains_key("chunk_index") {
+                        let row_hash = metadata.get("content_hash").and_then(|v| v.as_str());
+                        snapshot.ensure_chunks(&path, row_hash).await;
                     }
                 }
                 let snapshot = current_file.as_ref().and_then(|(_, s)| s.as_ref());
@@ -2245,7 +2344,21 @@ Return JSON:
                     }
                 }
             } else {
-                match memory.content.as_deref().filter(|c| !c.trim().is_empty()) {
+                // A commit row is embedded from its message alone at index
+                // time (the stored content adds a header and the file
+                // list); send the heal the same text when the commit
+                // record still holds it.
+                let commit_message = if memory.memory_type == MemoryType::Commit.as_str() {
+                    self.commit_message_for_memory(project_id, &memory.id)
+                        .await?
+                } else {
+                    None
+                };
+                let text = commit_message
+                    .as_deref()
+                    .filter(|c| !c.trim().is_empty())
+                    .or_else(|| memory.content.as_deref().filter(|c| !c.trim().is_empty()));
+                match text {
                     Some(c) => bounded_embedding_text(c, "", EMBED_INPUT_BYTE_BUDGET).0,
                     None => {
                         warn!(memory_id = %id, "Embedding heal: no content to re-embed, skipping");
@@ -2289,6 +2402,24 @@ Return JSON:
 
         report.files_deferred = files_deferred.len() as u64;
         Ok(report)
+    }
+
+    /// The message of the commit a commit memory was indexed from, as
+    /// recorded in `git_commits`: the text the commit indexer embedded.
+    async fn commit_message_for_memory(
+        &self,
+        project_id: &str,
+        memory_id: &str,
+    ) -> Result<Option<String>> {
+        let message: Option<String> = sqlx::query_scalar(
+            "SELECT message FROM git_commits \
+             WHERE project_id = ? AND summary_memory_id = ? LIMIT 1",
+        )
+        .bind(project_id)
+        .bind(memory_id)
+        .fetch_optional(&self.db)
+        .await?;
+        Ok(message)
     }
 
     /// Flush all memories whose file_path matches a regex pattern.
@@ -3593,7 +3724,7 @@ pub(crate) mod heal_tests {
                     },
                 ),
             )
-            .with_state((inputs.clone(), stop.clone(), db));
+            .with_state((inputs.clone(), stop.clone(), db.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -3611,7 +3742,8 @@ pub(crate) mod heal_tests {
                 }],
                 dimension: 768,
             })
-            .unwrap(),
+            .unwrap()
+            .with_usage_db(db),
         );
         RecordingEmbeddings {
             service,
@@ -3866,6 +3998,212 @@ pub(crate) mod heal_tests {
         }
 
         p.stop();
+    }
+
+    /// A commit row is embedded from its message at index time; the heal
+    /// sends the same text, not the stored content (header and file list).
+    #[tokio::test]
+    async fn a_commit_row_heals_from_its_message_like_the_indexer() {
+        let p = indexed_project().await;
+        let message = "Keep memories under a lowered cap\n\nThe body explains why.";
+        let content = format!(
+            "Commit: abc1234def\nAuthor: A <a@example.com>\nDate: 2026-12-20\n\n{message}\n\nFiles changed (1):\n- src/a.rs (modified)\n"
+        );
+        let memory_id = crate::models::new_id();
+        p.memory
+            .add_for_indexing_job(
+                PARITY_PROJECT,
+                PARITY_PROJECT,
+                "index-job",
+                MemoryCreate {
+                    id: Some(memory_id.clone()),
+                    memory_type: MemoryType::Commit,
+                    content: content.clone(),
+                    embedding_content: Some(message.to_string()),
+                    source: Some(MemorySource::Git),
+                    title: Some("[abc1234] Keep memories under a lowered cap".to_string()),
+                    tags: vec!["commit".to_string()],
+                    metadata: HashMap::from([
+                        ("sha".to_string(), json!("abc1234def")),
+                        ("content_hash".to_string(), json!("abc1234def")),
+                    ]),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let indexed = p.embeddings.take_inputs();
+        assert_eq!(indexed.len(), 1);
+        let commit = db::create_git_commit(
+            &p.db,
+            db::CreateGitCommit {
+                id: crate::models::new_id(),
+                project_id: PARITY_PROJECT.to_string(),
+                sha: "abc1234def".to_string(),
+                message: message.to_string(),
+                author_name: Some("A".to_string()),
+                author_email: Some("a@example.com".to_string()),
+                files_changed: None,
+                insertions: None,
+                deletions: None,
+                committed_at: "2026-12-20T00:00:00Z".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE git_commits SET summary_memory_id = ? WHERE id = ?")
+            .bind(&memory_id)
+            .bind(&commit.id)
+            .execute(&p.db)
+            .await
+            .unwrap();
+
+        p.lose_vectors().await;
+        p.running_heal_job("heal-job").await;
+        let report = p.heal("heal-job").await;
+        let healed = p.embeddings.take_inputs();
+        assert_eq!(report.failed, 0, "{report:?}");
+        assert!(healed.contains(&indexed[0]), "the indexer's commit input");
+        assert!(
+            !healed.iter().any(|input| input.starts_with("Commit: ")),
+            "the stored content is not embedded"
+        );
+        p.stop();
+    }
+
+    #[tokio::test]
+    async fn a_commit_row_with_whitespace_message_falls_back_to_stored_content() {
+        let p = indexed_project().await;
+        let content = "Commit: def5678abc\nAuthor: A <a@example.com>\nDate: 2026-12-20\n\nFallback body\n";
+        let memory_id = crate::models::new_id();
+        p.memory
+            .add_for_indexing_job(
+                PARITY_PROJECT,
+                PARITY_PROJECT,
+                "index-job",
+                MemoryCreate {
+                    id: Some(memory_id.clone()),
+                    memory_type: MemoryType::Commit,
+                    content: content.to_string(),
+                    source: Some(MemorySource::Git),
+                    title: Some("[def5678] Fallback".to_string()),
+                    tags: vec!["commit".to_string()],
+                    metadata: HashMap::from([
+                        ("sha".to_string(), json!("def5678abc")),
+                        ("content_hash".to_string(), json!("def5678abc")),
+                    ]),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let _ = p.embeddings.take_inputs();
+        let commit = db::create_git_commit(
+            &p.db,
+            db::CreateGitCommit {
+                id: crate::models::new_id(),
+                project_id: PARITY_PROJECT.to_string(),
+                sha: "def5678abc".to_string(),
+                message: "   \n\t ".to_string(),
+                author_name: Some("A".to_string()),
+                author_email: Some("a@example.com".to_string()),
+                files_changed: None,
+                insertions: None,
+                deletions: None,
+                committed_at: "2026-12-20T00:00:00Z".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE git_commits SET summary_memory_id = ? WHERE id = ?")
+            .bind(&memory_id)
+            .bind(&commit.id)
+            .execute(&p.db)
+            .await
+            .unwrap();
+
+        p.lose_vectors().await;
+        p.running_heal_job("heal-job").await;
+        let report = p.heal("heal-job").await;
+        let healed = p.embeddings.take_inputs();
+        assert_eq!(report.failed, 0, "{report:?}");
+        assert_eq!(report.reembedded, report.rows_missing, "{report:?}");
+        assert!(
+            healed.iter().any(|input| input.starts_with("Commit: def5678abc")),
+            "empty/whitespace commit message should fall back to stored content: {healed:?}"
+        );
+        p.stop();
+    }
+
+    fn row_with(title: Option<&str>, keywords: &[&str]) -> Memory {
+        let mut m = memory_row("unused", json!({}), 0, 0);
+        m.title = title.map(str::to_string);
+        m.context = Some("Source file: src/a.rs (3 chunks, 900 bytes)".to_string());
+        m.keywords = Some(serde_json::to_string(keywords).unwrap());
+        m.tags = Some(serde_json::to_string(&["rust"]).unwrap());
+        m
+    }
+
+    #[test]
+    fn an_ordinary_embedding_input_is_unchanged_by_the_bounds() {
+        let m = row_with(Some("A title"), &["cap", "heal"]);
+        assert_eq!(
+            embedding_input(&m, "Summary text."),
+            "Summary text.\nSource file: src/a.rs (3 chunks, 900 bytes)\ncap heal\nrust\nA title"
+        );
+    }
+
+    #[test]
+    fn the_text_part_is_bounded_on_every_path() {
+        // A file summary, agent or PR row over the budget: before, only
+        // chunk and raw rows were bounded on add.
+        let long = long_line(40_000);
+        let m = row_with(None, &[]);
+        let input = embedding_input(&m, &long);
+        let (bounded, _) = bounded_embedding_text(&long, "", EMBED_INPUT_BYTE_BUDGET);
+        assert_eq!(
+            input,
+            format!("{bounded}\nSource file: src/a.rs (3 chunks, 900 bytes)\nrust")
+        );
+    }
+
+    #[test]
+    fn the_joined_input_is_bounded() {
+        // A title echoing a chunk, the shape that carried one input to
+        // 21,669 bytes.
+        let long = long_line(40_000);
+        let m = row_with(Some(long.as_str()), &["k"; 2_000]);
+        let input = embedding_input(&m, &long);
+        assert_eq!(input.len(), EMBED_JOINED_BYTE_BUDGET);
+        let (bounded, _) = bounded_embedding_text(&long, "", EMBED_INPUT_BYTE_BUDGET);
+        assert!(input.starts_with(&format!("{bounded}\nSource file: ")));
+
+        // Cut on a character boundary.
+        let wide = "é".repeat(EMBED_JOINED_BYTE_BUDGET);
+        let m = row_with(Some(wide.as_str()), &[]);
+        let input = embedding_input(&m, "short");
+        assert!(input.len() <= EMBED_JOINED_BYTE_BUDGET);
+        assert!(input.len() >= EMBED_JOINED_BYTE_BUDGET - 1);
+    }
+
+    #[tokio::test]
+    async fn a_changed_files_rows_do_not_cut_it_and_the_text_is_dropped_after_cutting() {
+        let text = long_line(40_000);
+        let mut f = file(&text, "export.html");
+        f.chunks = None;
+        f.ensure_chunks("export.html", Some("another hash")).await;
+        assert!(f.chunks.is_none(), "no cut for a row of a changed file");
+        assert_eq!(f.text, text);
+
+        let hash = f.hash.clone();
+        f.ensure_chunks("export.html", Some(&hash)).await;
+        assert!(f.chunks.as_ref().is_some_and(|c| c.len() >= 3));
+        assert!(
+            f.text.is_empty(),
+            "the raw text is not kept beside the chunks"
+        );
     }
 
     /// A cancel that lands while the heal waits on the provider stops it

@@ -1022,6 +1022,16 @@ pub struct UnindexedFileEntry {
     pub origin: String,
 }
 
+/// A file over the size cap that kept its indexed memories.
+#[derive(Debug, Serialize)]
+pub struct OverCapKeptFileEntry {
+    pub path: String,
+    /// Size in bytes when the indexer last checked it.
+    pub size: Option<u64>,
+    /// The cap it was checked against.
+    pub max_file_bytes: Option<u64>,
+}
+
 /// One page of the unindexed-file list, ordered by path.
 #[derive(Debug, Serialize)]
 pub struct UnindexedFilesPage {
@@ -1081,6 +1091,14 @@ pub struct ProjectIndexHealth {
     pub failed_by_stage: std::collections::HashMap<String, u64>,
     /// Paged list of the files behind those counts.
     pub unindexed_files: UnindexedFilesPage,
+    /// Files over the project's current size cap that kept their indexed
+    /// memories because they have not changed since they were indexed
+    /// under a bigger cap. Informational: they are indexed and searchable,
+    /// counted in files_indexed, never in the unindexed counts, and they
+    /// do not degrade the verdict.
+    pub files_over_cap_kept: u64,
+    /// The first of those files (at most the page limit), by path.
+    pub over_cap_kept_files: Vec<OverCapKeptFileEntry>,
     /// Latest index_repo job, any status.
     pub last_index_job: Option<IndexJobSummary>,
     /// Latest reindex_repo job, any status.
@@ -1646,7 +1664,7 @@ fn index_job_summary(job: crate::db::Job) -> IndexJobSummary {
 /// verdict degrades on recorded failures, on oversize skips, and on
 /// failures reported by the most recent finished index or reindex attempt
 /// (issue #51), which covers files that failed without leaving a marker.
-async fn project_index_health(
+pub async fn project_index_health(
     db: &crate::db::DbPool,
     project_id: &str,
     files_offset: u32,
@@ -1675,6 +1693,26 @@ async fn project_index_health(
         *unindexed_by_reason.entry(group.reason).or_insert(0) += count;
     }
     let total_unindexed = files_skipped + files_failed;
+
+    let max_file_bytes = crate::config::effective_max_file_bytes(
+        crate::db::get_project(db, project_id).await?.max_file_bytes,
+    );
+    let files_over_cap_kept =
+        u64::try_from(crate::db::count_over_cap_kept_files(db, project_id, max_file_bytes).await?)
+            .unwrap_or_default();
+    let over_cap_kept_files = if files_over_cap_kept == 0 {
+        Vec::new()
+    } else {
+        crate::db::list_over_cap_kept_files(db, project_id, max_file_bytes, i64::from(files_limit))
+            .await?
+            .into_iter()
+            .map(|row| OverCapKeptFileEntry {
+                path: row.path,
+                size: row.size_bytes.and_then(|v| u64::try_from(v).ok()),
+                max_file_bytes: row.max_file_bytes.and_then(|v| u64::try_from(v).ok()),
+            })
+            .collect()
+    };
 
     let files = crate::db::list_unindexed_files(
         db,
@@ -1751,6 +1789,8 @@ async fn project_index_health(
             offset: files_offset,
             limit: files_limit,
         },
+        files_over_cap_kept,
+        over_cap_kept_files,
         last_index_job,
         last_reindex_job,
         heal_history,

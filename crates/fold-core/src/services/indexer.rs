@@ -234,6 +234,14 @@ const EMBED_INPUT_TOKEN_LIMIT: usize = 8_192;
 /// three quarters of a maximal 16,000-byte chunk reach the vector.
 pub(crate) const EMBED_INPUT_BYTE_BUDGET: usize = EMBED_INPUT_TOKEN_LIMIT / 2 * 3;
 
+/// Upper bound in bytes on a whole embedding input: the bounded text plus
+/// the context, keyword, tag and title lines `build_embedding_text` joins
+/// after it. Those lines are normally a few hundred bytes, so ordinary
+/// inputs never reach it; it stops an oversized title or keyword list (an
+/// LLM that echoes a chunk back as its title) carrying an input past any
+/// budget. 4 KiB of headroom over the text budget.
+pub(crate) const EMBED_JOINED_BYTE_BUDGET: usize = EMBED_INPUT_BYTE_BUDGET + 4_096;
+
 /// Largest index not exceeding `index` that lies on a UTF-8 character
 /// boundary of `s`. (Mirror of the private helpers in llm.rs/memory.rs.)
 fn floor_char_boundary(s: &str, index: usize) -> usize {
@@ -634,10 +642,18 @@ pub struct IndexResult {
     pub summary_reuse_misses: usize,
 }
 
+/// Counters one index pass shares across its concurrent files.
 #[derive(Default)]
-struct ReuseCounters {
+struct PassCounters {
+    /// Summary reuse hits and misses.
     hits: AtomicUsize,
     misses: AtomicUsize,
+    /// Files over the size cap whose indexed memories were kept because
+    /// the file is unchanged.
+    over_cap_kept: AtomicUsize,
+    /// Files over the size cap recorded as skipped: new, changed, or
+    /// already a `file_too_large` marker.
+    over_cap_skipped: AtomicUsize,
 }
 
 impl IndexResult {
@@ -1273,7 +1289,7 @@ impl IndexerService {
         // Use atomic counters for thread-safe stats
         let indexed_count = Arc::new(AtomicUsize::new(0));
         let skipped_count = Arc::new(AtomicUsize::new(0));
-        let reuse_counters = Arc::new(ReuseCounters::default());
+        let reuse_counters = Arc::new(PassCounters::default());
         let error_count = Arc::new(AtomicUsize::new(0));
         let known_error_count = Arc::new(AtomicUsize::new(0));
         let processed_count = Arc::new(AtomicUsize::new(0));
@@ -1501,6 +1517,32 @@ impl IndexerService {
                     );
                 }
             }
+        }
+
+        let over_cap_kept = reuse_counters.over_cap_kept.load(Ordering::Relaxed);
+        let over_cap_skipped = reuse_counters.over_cap_skipped.load(Ordering::Relaxed);
+        if over_cap_kept + over_cap_skipped > 0 {
+            let max_file_bytes = crate::config::effective_max_file_bytes(project.max_file_bytes);
+            warn!(
+                project = %project.slug,
+                job_id = %job_id,
+                over_cap_kept,
+                over_cap_skipped,
+                max_file_bytes,
+                "Files over the project size cap this pass"
+            );
+            self.log_to_job(
+                job_id,
+                LogLevel::Warn,
+                &format!(
+                    "{} files over the size cap ({} bytes): {} unchanged since indexing kept their memories, {} recorded as skipped",
+                    over_cap_kept + over_cap_skipped,
+                    max_file_bytes,
+                    over_cap_kept,
+                    over_cap_skipped
+                ),
+            )
+            .await;
         }
 
         let duration = (Utc::now() - start_time).num_milliseconds() as f64 / 1000.0;
@@ -1740,7 +1782,7 @@ impl IndexerService {
         checkpoint: Option<&IndexJobCheckpoint>,
         cancel: Option<&CancellationFlag>,
         git_dates: Option<&HashMap<String, fold_git::GitFileDates>>,
-        reuse_counters: Option<&ReuseCounters>,
+        reuse_counters: Option<&PassCounters>,
     ) -> Result<bool> {
         // Index only a regular file reached without following a symlink.
         // Every path to the indexer passes through here (the walk, the
@@ -1848,8 +1890,20 @@ impl IndexerService {
         // Over the cap: record it as skipped rather than walking away in a
         // debug line. See mark_file_too_large — an unrecorded skip is why a
         // project with 190 MB of unread exports reported itself complete.
+        // `fold/*.md` files are agent memories keyed by frontmatter UUID
+        // (`source = 'agent'`), not `path_hash` file rows, so leave them out
+        // of the file skip-marker path (without reading oversized files).
         let max_file_bytes = crate::config::effective_max_file_bytes(project.max_file_bytes);
         if file_size > max_file_bytes {
+            if Self::is_fold_memory_path(&rel_path) {
+                warn!(
+                    file = %rel_path,
+                    size = file_size,
+                    max_file_bytes,
+                    "Fold memory file exceeds project size cap; leaving existing agent memories untouched"
+                );
+                return Ok(false);
+            }
             self.mark_file_too_large(
                 project,
                 &rel_path,
@@ -1857,6 +1911,8 @@ impl IndexerService {
                 max_file_bytes,
                 mtime_secs,
                 checkpoint,
+                Some(handle),
+                reuse_counters,
             )
             .await?;
             return Ok(false);
@@ -1882,6 +1938,17 @@ impl IndexerService {
 
         // Re-check after reading in case the file grew between stat and read
         if raw.len() as u64 > max_file_bytes {
+            if Self::is_fold_memory_path(&rel_path) {
+                warn!(
+                    file = %rel_path,
+                    size = raw.len(),
+                    max_file_bytes,
+                    "Fold memory file grew past project size cap; leaving existing agent memories untouched"
+                );
+                return Ok(false);
+            }
+            // It grew past the cap between the stat and the read, so it
+            // is not the file that was indexed: no handle, no keep check.
             self.mark_file_too_large(
                 project,
                 &rel_path,
@@ -1889,6 +1956,8 @@ impl IndexerService {
                 max_file_bytes,
                 mtime_secs,
                 checkpoint,
+                None,
+                reuse_counters,
             )
             .await?;
             return Ok(false);
@@ -1987,7 +2056,7 @@ impl IndexerService {
         }
 
         // Handle fold/ directory files specially - they are agent memories with frontmatter
-        if rel_path.starts_with("fold/") && rel_path.ends_with(".md") {
+        if Self::is_fold_memory_path(&rel_path) {
             let result = self
                 .index_fold_memory(&content, &rel_path, project, root, job_id, cancel)
                 .await;
@@ -2283,6 +2352,16 @@ impl IndexerService {
     /// read it. Size, mtime and the cap all feed the hash, so raising
     /// `max_file_bytes` invalidates the marker and the next pass indexes
     /// the file, instead of the marker vouching for it forever.
+    ///
+    /// A file indexed under a bigger cap keeps its memories while it is
+    /// unchanged: lowering a cap stops new spend, it must not
+    /// delete what was already paid for. Such a file is hashed from
+    /// `handle` in fixed-size blocks and compared with the stored hash; if
+    /// it matches, nothing is deleted and the summary row gets an
+    /// `over_cap_checked` stamp (the same synthetic hash), so later passes
+    /// skip the read. A changed file, or a call without a handle, is
+    /// skipped with a marker as before.
+    #[allow(clippy::too_many_arguments)]
     async fn mark_file_too_large(
         &self,
         project: &Project,
@@ -2291,6 +2370,8 @@ impl IndexerService {
         max_file_bytes: u64,
         mtime_secs: i64,
         checkpoint: Option<&IndexJobCheckpoint>,
+        handle: Option<fs::File>,
+        counters: Option<&PassCounters>,
     ) -> Result<()> {
         let content_hash_value = {
             let mut hasher = Sha256::new();
@@ -2301,6 +2382,16 @@ impl IndexerService {
             hex::encode(hasher.finalize())
         };
         let memory_id = Self::path_hash(&project.slug, rel_path);
+        let count = |kept: bool| {
+            if let Some(counters) = counters {
+                let counter = if kept {
+                    &counters.over_cap_kept
+                } else {
+                    &counters.over_cap_skipped
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        };
 
         // Unchanged since the last pass: leave the existing marker alone
         // rather than rewriting it on every scan.
@@ -2310,21 +2401,81 @@ impl IndexerService {
                 .get(&project.slug)
                 .is_some_and(|h| h.get(rel_path) == Some(&content_hash_value))
             {
+                count(false);
                 return Ok(());
             }
         }
-        if let Ok(Some((existing_hash, _))) = self
+        let state = match self
             .memory_service
-            .get_index_state(&project.id, &memory_id)
+            .get_over_cap_state(&project.id, &memory_id)
             .await
         {
-            if existing_hash.as_deref() == Some(content_hash_value.as_str()) {
+            Ok(state) => state,
+            Err(e) => {
+                // Not knowing what the index holds is no reason to delete
+                // it: leave the file for the next pass.
+                warn!(file = %rel_path, error = %e,
+                    "Could not read the index state of a file over the size cap; leaving it for the next pass");
+                return Ok(());
+            }
+        };
+        if let Some(state) = &state {
+            if state.content_hash.as_deref() == Some(content_hash_value.as_str()) {
                 let mut hashes = self.file_hashes.write().await;
                 hashes
                     .entry(project.slug.clone())
                     .or_default()
                     .insert(rel_path.to_string(), content_hash_value);
+                count(false);
                 return Ok(());
+            }
+            if !state.is_marker {
+                if let Some(indexed_hash) = state.content_hash.as_deref() {
+                    let unchanged = if state.checked_hash.as_deref()
+                        == Some(content_hash_value.as_str())
+                    {
+                        true
+                    } else if let Some(handle) = handle {
+                        match Self::stream_content_hash(handle, file_size).await {
+                            Ok(Some(hash)) => hash == indexed_hash,
+                            Ok(None) => false,
+                            Err(e) => {
+                                warn!(file = %rel_path, error = %e,
+                                    "Could not hash a file over the size cap; leaving it for the next pass");
+                                return Ok(());
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if unchanged {
+                        if state.checked_hash.as_deref() != Some(content_hash_value.as_str()) {
+                            info!(
+                                file = %rel_path,
+                                size = file_size,
+                                max_file_bytes,
+                                "File over the project size cap is unchanged since it was indexed; keeping its memories"
+                            );
+                            if let Err(e) = self
+                                .memory_service
+                                .stamp_over_cap_checked(
+                                    &project.id,
+                                    &memory_id,
+                                    &content_hash_value,
+                                    file_size,
+                                    max_file_bytes,
+                                )
+                                .await
+                            {
+                                warn!(file = %rel_path, error = %e,
+                                    "Failed to record the over-cap check; the next pass reads the file again");
+                            }
+                        }
+                        count(true);
+                        Self::record_checkpoint(checkpoint, rel_path, &content_hash_value).await?;
+                        return Ok(());
+                    }
+                }
             }
         }
 
@@ -2354,8 +2505,42 @@ impl IndexerService {
             ],
         )
         .await;
+        count(false);
         Self::record_checkpoint(checkpoint, rel_path, &content_hash_value).await?;
         Ok(())
+    }
+
+    /// SHA-256 of an open file, read in fixed-size blocks on the blocking
+    /// pool: the same hash `content_hash` gives the decoded text (a UTF-8
+    /// string's bytes are the file's bytes) and the binary marker gives
+    /// raw bytes, in constant memory and without holding a runtime worker
+    /// (issue #49). `Ok(None)` when the file holds more than
+    /// `expected_len` bytes: it grew since the stat, so it changed.
+    async fn stream_content_hash(handle: fs::File, expected_len: u64) -> Result<Option<String>> {
+        let file = handle.into_std().await;
+        tokio::task::spawn_blocking(move || -> std::io::Result<Option<String>> {
+            use std::io::Read;
+            const BLOCK: usize = 64 * 1024;
+            let mut reader = file.take(expected_len.saturating_add(1));
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; BLOCK];
+            let mut total: u64 = 0;
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+                if total > expected_len {
+                    return Ok(None);
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok(Some(hex::encode(hasher.finalize())))
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Hash task failed: {}", e)))?
+        .map_err(|e| Error::Internal(format!("Failed to read file for hashing: {}", e)))
     }
 
     /// Record a file whose indexing failed, so it does not read as healthy.
@@ -2649,7 +2834,7 @@ impl IndexerService {
         job_id: &str,
         git_dates: Option<&HashMap<String, fold_git::GitFileDates>>,
         cancel: Option<&CancellationFlag>,
-        reuse_counters: Option<&ReuseCounters>,
+        reuse_counters: Option<&PassCounters>,
     ) -> Result<bool> {
         let file_rss_start = process_memory_mb().unwrap_or(0.0);
         let file_start = std::time::Instant::now();
@@ -3287,6 +3472,11 @@ impl IndexerService {
         }
 
         Ok(true)
+    }
+
+    /// True for agent-memory markdown files stored under `fold/`.
+    fn is_fold_memory_path(rel_path: &str) -> bool {
+        rel_path.starts_with("fold/") && rel_path.ends_with(".md")
     }
 
     /// Index a memory from the fold/ directory.
