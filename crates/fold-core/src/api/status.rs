@@ -159,6 +159,7 @@ pub struct HealthResponse {
 pub enum HealthStatus {
     Healthy,
     Degraded,
+    Unknown,
     Unhealthy,
 }
 
@@ -175,6 +176,7 @@ pub struct DependencyCheck {
     pub status: HealthStatus,
     pub latency_ms: Option<u64>,
     pub message: Option<String>,
+    pub last_probe_at: Option<DateTime<Utc>>,
 }
 
 /// System status response.
@@ -389,15 +391,12 @@ async fn readiness_check(State(state): State<AppState>) -> impl IntoResponse {
     }
     checks.push(qdrant_check);
 
-    // Check embeddings model. Degraded embeddings (provider outage, or
-    // hash-fallback mode) must NOT fail readiness: the pod can still serve
-    // every non-semantic endpoint, and pulling the whole fleet out of
-    // rotation during a provider outage turns a degraded dependency into a
-    // total outage. The check row still reports the degraded state.
+    // Check embeddings model via the cached one-input probe shared with the
+    // index guard. Readiness returns 503 ONLY when the database or Qdrant is
+    // unhealthy: degraded, unknown, or unconfigured embeddings never fail
+    // readiness, so a provider outage or fresh keyless install never pulls the
+    // pod out of rotation.
     let embedding_check = check_embeddings(&state).await;
-    if embedding_check.status == HealthStatus::Unhealthy {
-        all_healthy = false;
-    }
     checks.push(embedding_check);
 
     let response = ReadinessResponse {
@@ -1017,6 +1016,7 @@ async fn check_database(state: &AppState) -> DependencyCheck {
         },
         latency_ms: Some(latency_ms),
         message,
+        last_probe_at: None,
     }
 }
 
@@ -1050,41 +1050,34 @@ async fn check_qdrant(state: &AppState) -> DependencyCheck {
         status,
         latency_ms: Some(latency_ms),
         message,
+        last_probe_at: None,
     }
 }
 
-/// Check embeddings model.
+/// Check embeddings model via the cached one-input probe shared with the index guard.
 async fn check_embeddings(state: &AppState) -> DependencyCheck {
     let start = Instant::now();
-
-    // Check if embeddings service has providers configured
-    let has_providers = state.embeddings.has_providers().await;
-    let in_error_state = has_providers && state.embeddings.is_in_error_state().await;
+    let readiness = state.index_guard.embedding_readiness().await;
     let latency_ms = start.elapsed().as_millis() as u64;
 
-    // Embeddings are healthy if providers are configured OR if we're in fallback mode
-    let (status, message) = if in_error_state {
-        // Providers configured but recent calls all failed (outage, quota,
-        // revoked credentials). Indexing pauses and search returns 503
-        // until a probe succeeds.
-        let detail = state
-            .embeddings
-            .get_error_info()
-            .await
-            .map(|(msg, count)| format!(" ({} consecutive failures; last: {})", count, msg))
-            .unwrap_or_default();
-        (
-            HealthStatus::Degraded,
-            Some(format!("Embedding provider unavailable{}", detail)),
-        )
-    } else if has_providers {
-        (HealthStatus::Healthy, None)
-    } else {
-        // Degraded - will use hash-based fallback
-        (
-            HealthStatus::Degraded,
-            Some("No embedding providers configured, using fallback".to_string()),
-        )
+    let (status, message, last_probe_at) = match readiness {
+        crate::services::EmbeddingReadiness::Healthy { last_probe_at } => {
+            (HealthStatus::Healthy, None, Some(last_probe_at))
+        }
+        crate::services::EmbeddingReadiness::Degraded {
+            last_probe_at,
+            error,
+        } => (HealthStatus::Degraded, Some(error), Some(last_probe_at)),
+        crate::services::EmbeddingReadiness::Unknown => (
+            HealthStatus::Unknown,
+            Some("Embedding provider probe in progress".to_string()),
+            None,
+        ),
+        crate::services::EmbeddingReadiness::Unhealthy => (
+            HealthStatus::Unhealthy,
+            Some("No embedding provider configured".to_string()),
+            None,
+        ),
     };
 
     DependencyCheck {
@@ -1092,6 +1085,7 @@ async fn check_embeddings(state: &AppState) -> DependencyCheck {
         status,
         latency_ms: Some(latency_ms),
         message,
+        last_probe_at,
     }
 }
 
@@ -1215,4 +1209,57 @@ fn get_memory_usage_mb() -> u64 {
     // This is a simplified implementation
     // In production, you might use jemalloc stats or /proc/self/status on Linux
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_status_serialises_all_four_states_lowercase() {
+        assert_eq!(
+            serde_json::to_value(HealthStatus::Healthy).unwrap(),
+            serde_json::json!("healthy")
+        );
+        assert_eq!(
+            serde_json::to_value(HealthStatus::Degraded).unwrap(),
+            serde_json::json!("degraded")
+        );
+        assert_eq!(
+            serde_json::to_value(HealthStatus::Unknown).unwrap(),
+            serde_json::json!("unknown")
+        );
+        assert_eq!(
+            serde_json::to_value(HealthStatus::Unhealthy).unwrap(),
+            serde_json::json!("unhealthy")
+        );
+    }
+
+    #[test]
+    fn dependency_check_serialises_last_probe_at_field() {
+        let ts = Utc::now();
+        let row = DependencyCheck {
+            name: "embeddings".into(),
+            status: HealthStatus::Healthy,
+            latency_ms: Some(12),
+            message: None,
+            last_probe_at: Some(ts),
+        };
+        let value = serde_json::to_value(&row).unwrap();
+        assert_eq!(value["name"], "embeddings");
+        assert_eq!(value["status"], "healthy");
+        assert!(value["last_probe_at"].is_string());
+
+        let unknown_row = DependencyCheck {
+            name: "embeddings".into(),
+            status: HealthStatus::Unknown,
+            latency_ms: Some(0),
+            message: Some("Embedding provider probe in progress".into()),
+            last_probe_at: None,
+        };
+        let unknown_value = serde_json::to_value(&unknown_row).unwrap();
+        assert_eq!(unknown_value["status"], "unknown");
+        assert!(unknown_value.get("last_probe_at").is_some());
+        assert!(unknown_value["last_probe_at"].is_null());
+    }
 }

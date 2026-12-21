@@ -764,17 +764,17 @@ pub(crate) fn configured_chunker_config() -> fold_chunker::ChunkerConfig {
 }
 
 impl IndexerService {
-    fn configured_concurrency_limits() -> (usize, usize) {
+    fn configured_concurrency_limits(llm: &LlmService) -> (usize, usize) {
         let indexing = &crate::config::config().indexing;
         (
             indexing.concurrency_limit.max(1),
-            indexing.chunk_summary_concurrency.max(1),
+            indexing.effective_chunk_summary_concurrency(llm.all_providers_local()),
         )
     }
 
     /// Create a new indexer service.
     pub fn new(memory_service: MemoryService, llm: Arc<LlmService>) -> Self {
-        let (file_limit, summary_limit) = Self::configured_concurrency_limits();
+        let (file_limit, summary_limit) = Self::configured_concurrency_limits(&llm);
         Self {
             memory_service,
             llm,
@@ -797,7 +797,7 @@ impl IndexerService {
         llm: Arc<LlmService>,
         fold_storage: Arc<FoldStorageService>,
     ) -> Self {
-        let (file_limit, summary_limit) = Self::configured_concurrency_limits();
+        let (file_limit, summary_limit) = Self::configured_concurrency_limits(&llm);
         Self {
             memory_service,
             llm,
@@ -3047,7 +3047,8 @@ impl IndexerService {
         // every file and project job. `buffered` keeps results in order and
         // `try_collect` fails fast on the first error.
         let indexing_cfg = &crate::config::config().indexing;
-        let summary_concurrency = indexing_cfg.chunk_summary_concurrency.max(1);
+        let summary_concurrency =
+            indexing_cfg.effective_chunk_summary_concurrency(self.llm.all_providers_local());
         let batch_size = indexing_cfg.chunk_summary_batch.max(1);
         let summarise_start = std::time::Instant::now();
         // Box the per-batch futures: the opaque closure/future type otherwise

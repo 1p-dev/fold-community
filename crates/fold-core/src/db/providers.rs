@@ -822,6 +822,9 @@ pub async fn seed_llm_providers_from_env(
         if let Some(ref pt) = provider.provider_type {
             config["provider_type"] = serde_json::json!(pt);
         }
+        if let Some(ref headers) = provider.extra_headers {
+            config["extra_headers"] = serde_json::json!(headers);
+        }
 
         let row = upsert_llm_provider(
             pool,
@@ -875,50 +878,122 @@ pub async fn seed_embedding_providers_from_env(
     Ok(results)
 }
 
-/// Reconcile stored embedding provider API keys (and Gemini's endpoint) with the environment.
+/// Reconcile stored embedding providers with the environment, and seed
+/// environment providers when no enabled embedding provider exists yet.
 ///
-/// Seeding only runs when the table is empty, so a rotated env secret or a
-/// changed Gemini base URL (`GEMINI_EMBEDDING_BASE_URL`) otherwise never
-/// reaches an existing row — fold would keep presenting the old key or
-/// endpoint until an operator PUTs the provider by hand (issue #40). In
-/// env-seeded deployments the environment is the operator's source of truth
-/// for the credential, and for `gemini` it is also the source of truth for
-/// `config.endpoint` (in both directions: default to proxy and back). Other
-/// providers (`openai`, `openrouter`) have no env base-URL setting, so any
-/// API-configured custom endpoint on those rows is preserved. Nothing else is
-/// touched: enabled, priority, model, dimension, search_priority, and other
-/// config keys set via the API are preserved, OAuth providers
-/// (`auth_type != 'api_key'`) are never altered, and an empty env key skips
-/// reconciliation for that provider. Returns the number of rows updated; each
-/// update is logged.
+/// For each configured environment provider:
+/// - If no row with that `name` exists yet in `embedding_providers`:
+///   - When **no enabled embedding provider exists** in the database (a fresh
+///     install, a keyless boot that later received a key, or a provider switch
+///     after disabling/deleting the previous embedder), a new enabled row is
+///     inserted.
+///   - When **another embedding provider is already enabled**, the new env
+///     provider is NOT inserted (a warning is logged instead). Inserting a new
+///     higher-priority embedder (e.g. Gemini at priority 1 on an Ollama-indexed
+///     install) would silently mix vectors from different models in the same
+///     collection, and would resurrect providers deleted via the API while
+///     their key stayed in `.env`.
+/// - If a row with that `name` already exists (enabled or disabled), it is
+///   never duplicated or re-enabled, OAuth rows (`auth_type != 'api_key'`) are
+///   never altered, and API-configured `enabled`, `priority`, `model`,
+///   `dimension`, and `search_priority` are preserved. For existing `api_key`
+///   rows, credentials are updated from env, and `config.endpoint` is
+///   overwritten from env for providers with an env base-URL setting (`gemini`
+///   via `GEMINI_EMBEDDING_BASE_URL`, `ollama` via `OLLAMA_URL`, including
+///   API-created `ollama` rows when `OLLAMA_URL` is set).
+///
+/// Providers already in the database that are absent from the environment (such
+/// as API-created providers) are left alone. Returns the number of rows
+/// inserted or updated.
 pub async fn reconcile_embedding_provider_keys_from_env(
     pool: &DbPool,
     providers: &[crate::config::EmbeddingProvider],
 ) -> Result<u32> {
+    let had_enabled_provider: bool =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM embedding_providers WHERE enabled != 0")
+            .fetch_one(pool)
+            .await?
+            > 0;
+
     let mut updated = 0u32;
     for provider in providers {
-        if provider.api_key.trim().is_empty() {
-            continue;
-        }
-        // Only Gemini has an env base-URL setting (GEMINI_EMBEDDING_BASE_URL);
-        // openai/openrouter use fixed defaults in config.rs, so resetting their
-        // stored endpoint would overwrite an operator's API-set custom proxy.
-        let reconcile_endpoint = provider.name == "gemini";
+        let is_ollama = provider.name == "ollama";
         let env_base_url = provider.base_url.trim().trim_end_matches('/');
 
-        let rows: Vec<(String, Option<String>, String)> = sqlx::query_as(
+        if is_ollama {
+            if env_base_url.is_empty() {
+                continue;
+            }
+        } else if provider.api_key.trim().is_empty() {
+            continue;
+        }
+
+        let rows: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
             r#"
-            SELECT id, api_key, config
+            SELECT id, auth_type, api_key, config
             FROM embedding_providers
-            WHERE name = ? AND auth_type = 'api_key'
+            WHERE name = ?
             "#,
         )
         .bind(&provider.name)
         .fetch_all(pool)
         .await?;
 
-        for (id, stored_key, stored_config) in rows {
-            let key_differs = stored_key.as_deref() != Some(provider.api_key.as_str());
+        if rows.is_empty() {
+            if had_enabled_provider {
+                tracing::warn!(
+                    provider = %provider.name,
+                    "Skipping env embedding provider because another embedding provider is already enabled; use the providers API or --switch-embedding-provider to switch embedders"
+                );
+                continue;
+            }
+            let endpoint = if env_base_url.is_empty() {
+                provider.base_url.trim().to_string()
+            } else {
+                env_base_url.to_string()
+            };
+            let config = serde_json::json!({
+                "model": provider.model,
+                "endpoint": endpoint,
+            });
+            create_embedding_provider(
+                pool,
+                CreateEmbeddingProvider {
+                    name: provider.name.clone(),
+                    enabled: true,
+                    priority: provider.priority as i32,
+                    search_priority: provider.search_priority.map(|p| p as i32),
+                    auth_type: "api_key".to_string(),
+                    api_key: if provider.api_key.trim().is_empty() {
+                        None
+                    } else {
+                        Some(provider.api_key.clone())
+                    },
+                    config,
+                },
+            )
+            .await?;
+            tracing::info!(
+                provider = %provider.name,
+                "Seeded newly configured embedding provider from environment"
+            );
+            updated += 1;
+            continue;
+        }
+
+        // Only Gemini and Ollama have env base-URL settings
+        // (`GEMINI_EMBEDDING_BASE_URL` and `OLLAMA_URL`); openai/openrouter use
+        // fixed defaults in config.rs, so resetting their stored endpoint would
+        // overwrite an operator's API-set custom proxy.
+        let reconcile_endpoint = provider.name == "gemini" || is_ollama;
+
+        for (id, auth_type, stored_key, stored_config) in rows {
+            if auth_type != "api_key" {
+                continue;
+            }
+
+            let key_differs =
+                !is_ollama && stored_key.as_deref() != Some(provider.api_key.as_str());
 
             let (mut config_map, parsed_ok) =
                 match serde_json::from_str::<JsonValue>(&stored_config) {
@@ -954,18 +1029,32 @@ pub async fn reconcile_embedding_provider_keys_from_env(
                 stored_config
             };
 
-            let result = sqlx::query(
-                r#"
-                UPDATE embedding_providers
-                SET api_key = ?, config = ?, updated_at = datetime('now')
-                WHERE id = ? AND auth_type = 'api_key'
-                "#,
-            )
-            .bind(&provider.api_key)
-            .bind(&new_config)
-            .bind(&id)
-            .execute(pool)
-            .await?;
+            let result = if is_ollama {
+                sqlx::query(
+                    r#"
+                    UPDATE embedding_providers
+                    SET config = ?, updated_at = datetime('now')
+                    WHERE id = ? AND auth_type = 'api_key'
+                    "#,
+                )
+                .bind(&new_config)
+                .bind(&id)
+                .execute(pool)
+                .await?
+            } else {
+                sqlx::query(
+                    r#"
+                    UPDATE embedding_providers
+                    SET api_key = ?, config = ?, updated_at = datetime('now')
+                    WHERE id = ? AND auth_type = 'api_key'
+                    "#,
+                )
+                .bind(&provider.api_key)
+                .bind(&new_config)
+                .bind(&id)
+                .execute(pool)
+                .await?
+            };
 
             if result.rows_affected() > 0 {
                 tracing::warn!(
@@ -1509,6 +1598,160 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(row.endpoint().as_deref(), Some(custom_endpoint));
+    }
+
+    #[tokio::test]
+    async fn reconcile_does_not_seed_new_env_provider_when_another_embedder_is_enabled() {
+        let pool = setup_test_db().await;
+
+        // An Ollama-indexed install already has an enabled ollama provider.
+        create_embedding_provider(
+            &pool,
+            CreateEmbeddingProvider {
+                name: "ollama".to_string(),
+                enabled: true,
+                priority: 10,
+                search_priority: Some(1),
+                auth_type: "api_key".to_string(),
+                api_key: None,
+                config: serde_json::json!({
+                    "model": "nomic-embed-text:latest",
+                    "endpoint": "http://ollama:11434"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Operator later adds GOOGLE_API_KEY (priority 1) while ollama is enabled.
+        // Gemini must NOT be inserted, or it would silently take over indexing
+        // and mix Gemini vectors into the Ollama collection.
+        let env = vec![
+            crate::config::EmbeddingProvider {
+                name: "gemini".to_string(),
+                base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+                model: "gemini-embedding-001".to_string(),
+                api_key: "g-late-key".to_string(),
+                priority: 1,
+                search_priority: Some(5),
+            },
+            crate::config::EmbeddingProvider {
+                name: "ollama".to_string(),
+                base_url: "http://ollama:11434".to_string(),
+                model: "nomic-embed-text:latest".to_string(),
+                api_key: String::new(),
+                priority: 10,
+                search_priority: Some(1),
+            },
+        ];
+
+        let changed = reconcile_embedding_provider_keys_from_env(&pool, &env)
+            .await
+            .unwrap();
+        assert_eq!(changed, 0);
+        assert!(
+            get_embedding_provider_by_name(&pool, "gemini")
+                .await
+                .unwrap()
+                .is_none(),
+            "gemini must not be seeded while ollama is enabled"
+        );
+        let enabled = list_enabled_embedding_providers(&pool).await.unwrap();
+        assert_eq!(enabled.len(), 1);
+        assert_eq!(enabled[0].name, "ollama");
+    }
+
+    #[tokio::test]
+    async fn reconcile_seeds_new_env_providers_when_no_embedder_is_enabled_and_preserves_disabled_rows(
+    ) {
+        let pool = setup_test_db().await;
+
+        // Only a disabled openrouter row exists (e.g. operator disabled old embedder).
+        create_embedding_provider(
+            &pool,
+            CreateEmbeddingProvider {
+                name: "openrouter".to_string(),
+                enabled: false,
+                priority: 3,
+                search_priority: None,
+                auth_type: "api_key".to_string(),
+                api_key: Some("or-key".to_string()),
+                config: serde_json::json!({"model": "openai/text-embedding-3-small"}),
+            },
+        )
+        .await
+        .unwrap();
+
+        // With no enabled embedder, adding GOOGLE_API_KEY and OLLAMA_URL seeds them
+        // while keeping the disabled openrouter row disabled.
+        let env = vec![
+            crate::config::EmbeddingProvider {
+                name: "gemini".to_string(),
+                base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+                model: "gemini-embedding-001".to_string(),
+                api_key: "g-late-key".to_string(),
+                priority: 1,
+                search_priority: Some(5),
+            },
+            crate::config::EmbeddingProvider {
+                name: "openrouter".to_string(),
+                base_url: "https://openrouter.ai/api/v1".to_string(),
+                model: "openai/text-embedding-3-small".to_string(),
+                api_key: "or-key".to_string(),
+                priority: 3,
+                search_priority: None,
+            },
+            crate::config::EmbeddingProvider {
+                name: "ollama".to_string(),
+                base_url: "http://ollama:11434/".to_string(),
+                model: "nomic-embed-text:latest".to_string(),
+                api_key: String::new(),
+                priority: 10,
+                search_priority: Some(1),
+            },
+        ];
+
+        let changed = reconcile_embedding_provider_keys_from_env(&pool, &env)
+            .await
+            .unwrap();
+        assert_eq!(changed, 2, "gemini and ollama seeded, openrouter unchanged");
+
+        let gemini = get_embedding_provider_by_name(&pool, "gemini")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(gemini.is_enabled());
+        assert_eq!(gemini.api_key.as_deref(), Some("g-late-key"));
+
+        let ollama = get_embedding_provider_by_name(&pool, "ollama")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ollama.is_enabled());
+        assert_eq!(ollama.api_key, None);
+        assert_eq!(ollama.endpoint().as_deref(), Some("http://ollama:11434"));
+
+        // Explicitly disabled openrouter row stayed disabled.
+        let openrouter = get_embedding_provider_by_name(&pool, "openrouter")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!openrouter.is_enabled());
+
+        // Deleting gemini via API while ollama remains enabled keeps gemini deleted
+        // on the next boot even if GOOGLE_API_KEY stays in env.
+        delete_embedding_provider(&pool, &gemini.id).await.unwrap();
+        let after_delete = reconcile_embedding_provider_keys_from_env(&pool, &env)
+            .await
+            .unwrap();
+        assert_eq!(after_delete, 0);
+        assert!(
+            get_embedding_provider_by_name(&pool, "gemini")
+                .await
+                .unwrap()
+                .is_none(),
+            "deleted provider must not be resurrected while another embedder is enabled"
+        );
     }
 
     #[tokio::test]

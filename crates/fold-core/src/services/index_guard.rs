@@ -48,6 +48,7 @@
 //! entirely and is never refused: somebody asked, and they can see the
 //! result. It gets an advisory instead, via [`IndexGuard::advise`].
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -75,9 +76,12 @@ pub const UNKNOWN_SCOPE: u64 = u64::MAX;
 
 /// How long a probe result is trusted. Matches the job worker's
 /// `PROVIDER_CHECK_INTERVAL_SECS`, so the 30-second recovery loop, the job
-/// claim gate and every call site share one answer instead of each paying
-/// its own provider call.
+/// claim gate, `GET /health/ready`, and every call site share one answer
+/// instead of each paying its own provider call.
 const PROBE_TTL: Duration = Duration::from_secs(30);
+
+/// Upper bound on a single embedding readiness probe.
+const EMBEDDING_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Which self-initiated path is asking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -302,6 +306,33 @@ pub struct GuardRefusalStatus {
     pub at: DateTime<Utc>,
 }
 
+/// Cached readiness state for the embedding dependency, shared between
+/// `GET /health/ready` and the index guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmbeddingReadiness {
+    /// No embedding provider is configured.
+    Unhealthy,
+    /// A provider is configured, a probe is in flight, and no probe has
+    /// finished yet.
+    Unknown,
+    /// The last cached one-input probe succeeded.
+    Healthy { last_probe_at: DateTime<Utc> },
+    /// A provider is configured, but the last cached one-input probe failed.
+    Degraded {
+        last_probe_at: DateTime<Utc>,
+        error: String,
+    },
+}
+
+/// Detailed record of the most recent completed embedding probe.
+#[derive(Debug, Clone)]
+struct EmbeddingProbeDetail {
+    at: Instant,
+    at_utc: DateTime<Utc>,
+    ok: bool,
+    error: Option<String>,
+}
+
 /// A probe answer and when it was given.
 struct CachedProbe {
     at: Instant,
@@ -320,6 +351,17 @@ struct IndexGuardInner {
     /// One slot per provider kind. The mutex is held across the probe, so
     /// concurrent callers single-flight rather than each issuing one.
     embedding_probe: Mutex<Option<CachedProbe>>,
+    /// Timestamped outcome (and error message on failure) of the last
+    /// completed embedding probe, readable without blocking on an in-flight
+    /// probe so `GET /health/ready` can answer `unknown` while the first
+    /// probe is still running.
+    embedding_probe_detail: RwLock<Option<EmbeddingProbeDetail>>,
+    /// True while a detached readiness probe task is already running, so
+    /// concurrent or cancelled HTTP requests never launch a second probe.
+    embedding_probe_in_flight: AtomicBool,
+    /// Bumped on provider CRUD invalidation so an in-flight probe from an
+    /// earlier provider config cannot write stale results over the cache.
+    embedding_probe_generation: AtomicU64,
     llm_probe: Mutex<Option<CachedProbe>>,
     /// Armed with `llm.real_success_seq()` when a real LLM call failed with
     /// `LlmUnavailable` yet the 1-token probe passed (e.g. a local router
@@ -343,6 +385,9 @@ impl IndexGuard {
                 llm,
                 embeddings,
                 embedding_probe: Mutex::new(None),
+                embedding_probe_detail: RwLock::new(None),
+                embedding_probe_in_flight: AtomicBool::new(false),
+                embedding_probe_generation: AtomicU64::new(0),
                 llm_probe: Mutex::new(None),
                 llm_canary_armed_at_seq: RwLock::new(None),
                 last_refusal: RwLock::new(None),
@@ -391,6 +436,164 @@ impl IndexGuard {
     /// Never refuses and never records a refusal.
     pub async fn advise(&self, needs: ProviderNeeds) -> Option<RefusalReason> {
         self.provider_health(needs).await
+    }
+
+    /// Cached one-input embedding probe for `GET /health/ready`, sharing the
+    /// 30-second probe cache with the index guard and bounding each probe at
+    /// 10 seconds.
+    ///
+    /// Probes run in a detached `tokio::spawn` task so a cancelled HTTP
+    /// request (client timeout, k8s readiness probe timeout) never cancels the
+    /// probe or breaks the 30 s single-flight cap:
+    /// - No provider configured -> [`EmbeddingReadiness::Unhealthy`]
+    /// - Fresh cached probe (< 30 s) -> [`EmbeddingReadiness::Healthy`] or
+    ///   [`EmbeddingReadiness::Degraded`] with `last_probe_at`
+    /// - Stale or no probe finished yet -> spawns at most one detached probe
+    ///   and returns the last cached detail or [`EmbeddingReadiness::Unknown`]
+    ///   immediately.
+    pub async fn embedding_readiness(&self) -> EmbeddingReadiness {
+        self.embedding_readiness_with_timeout(EMBEDDING_PROBE_TIMEOUT)
+            .await
+    }
+
+    /// Testable variant of [`Self::embedding_readiness`] with an explicit probe timeout.
+    pub async fn embedding_readiness_with_timeout(&self, timeout: Duration) -> EmbeddingReadiness {
+        if !self.inner.embeddings.has_providers().await {
+            return EmbeddingReadiness::Unhealthy;
+        }
+
+        let previous = self.inner.embedding_probe_detail.read().await.clone();
+        if let Some(ref detail) = previous {
+            if detail.at.elapsed() < PROBE_TTL {
+                return Self::detail_to_readiness(detail.clone());
+            }
+        }
+
+        // Launch at most one detached probe so a cancelled request cannot drop
+        // the probe future and trigger repeated uncached provider calls.
+        if self
+            .inner
+            .embedding_probe_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let guard = self.clone();
+            tokio::spawn(async move {
+                guard.run_detached_embedding_probe(timeout).await;
+            });
+        }
+
+        match previous {
+            Some(prev) => Self::detail_to_readiness(prev),
+            None => EmbeddingReadiness::Unknown,
+        }
+    }
+
+    async fn run_detached_embedding_probe(&self, timeout: Duration) {
+        struct ClearFlag<'a>(&'a AtomicBool);
+        impl Drop for ClearFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _clear = ClearFlag(&self.inner.embedding_probe_in_flight);
+
+        let generation = self
+            .inner
+            .embedding_probe_generation
+            .load(Ordering::Acquire);
+        let mut cached = self.inner.embedding_probe.lock().await;
+        if let Some(detail) = self.inner.embedding_probe_detail.read().await.as_ref() {
+            if detail.at.elapsed() < PROBE_TTL {
+                return;
+            }
+        }
+        let detail = self.execute_embedding_probe(timeout).await;
+        if self
+            .inner
+            .embedding_probe_generation
+            .load(Ordering::Acquire)
+            == generation
+        {
+            *cached = Some(CachedProbe {
+                at: detail.at,
+                ok: detail.ok,
+            });
+            *self.inner.embedding_probe_detail.write().await = Some(detail);
+        }
+    }
+
+    /// Clear cached embedding probe state (e.g. after embedding provider CRUD
+    /// so the next readiness check probes the updated provider immediately).
+    pub async fn invalidate_embedding_probe(&self) {
+        self.inner
+            .embedding_probe_generation
+            .fetch_add(1, Ordering::AcqRel);
+        *self.inner.embedding_probe_detail.write().await = None;
+        if let Ok(mut cached) = self.inner.embedding_probe.try_lock() {
+            *cached = None;
+        }
+    }
+
+    fn detail_to_readiness(detail: EmbeddingProbeDetail) -> EmbeddingReadiness {
+        if detail.ok {
+            EmbeddingReadiness::Healthy {
+                last_probe_at: detail.at_utc,
+            }
+        } else {
+            EmbeddingReadiness::Degraded {
+                last_probe_at: detail.at_utc,
+                error: detail
+                    .error
+                    .unwrap_or_else(|| "Embedding provider probe failed".to_string()),
+            }
+        }
+    }
+
+    async fn execute_embedding_probe(&self, timeout: Duration) -> EmbeddingProbeDetail {
+        let (ok, error) =
+            match tokio::time::timeout(timeout, self.inner.embeddings.probe_detailed()).await {
+                Ok(Ok(())) => (true, None),
+                Ok(Err(err)) => (false, Some(err)),
+                Err(_) => (
+                    false,
+                    Some(format!(
+                        "Embedding provider probe timed out after {}s",
+                        timeout.as_secs().max(1)
+                    )),
+                ),
+            };
+        EmbeddingProbeDetail {
+            at: Instant::now(),
+            at_utc: Utc::now(),
+            ok,
+            error,
+        }
+    }
+
+    async fn run_and_cache_embedding_probe(
+        &self,
+        cached: &mut Option<CachedProbe>,
+        timeout: Duration,
+    ) -> EmbeddingProbeDetail {
+        let generation = self
+            .inner
+            .embedding_probe_generation
+            .load(Ordering::Acquire);
+        let detail = self.execute_embedding_probe(timeout).await;
+        if self
+            .inner
+            .embedding_probe_generation
+            .load(Ordering::Acquire)
+            == generation
+        {
+            *cached = Some(CachedProbe {
+                at: detail.at,
+                ok: detail.ok,
+            });
+            *self.inner.embedding_probe_detail.write().await = Some(detail.clone());
+        }
+        detail
     }
 
     /// Whether the providers are answering right now (cached). The job
@@ -650,15 +853,22 @@ impl IndexGuard {
                 return previous.ok;
             }
         }
-        let ok = match kind {
-            ProviderKind::Embedding => self.inner.embeddings.probe().await,
-            ProviderKind::Llm => self.inner.llm.probe().await,
-        };
-        *cached = Some(CachedProbe {
-            at: Instant::now(),
-            ok,
-        });
-        ok
+        match kind {
+            ProviderKind::Embedding => {
+                let detail = self
+                    .run_and_cache_embedding_probe(&mut cached, EMBEDDING_PROBE_TIMEOUT)
+                    .await;
+                detail.ok
+            }
+            ProviderKind::Llm => {
+                let ok = self.inner.llm.probe().await;
+                *cached = Some(CachedProbe {
+                    at: Instant::now(),
+                    ok,
+                });
+                ok
+            }
+        }
     }
 
     /// Expire cached probe timestamps (without discarding whether the last
@@ -668,6 +878,9 @@ impl IndexGuard {
     pub(crate) async fn expire_probe_cache(&self) {
         let expired = Instant::now() - PROBE_TTL - Duration::from_secs(1);
         if let Some(prev) = self.inner.embedding_probe.lock().await.as_mut() {
+            prev.at = expired;
+        }
+        if let Some(prev) = self.inner.embedding_probe_detail.write().await.as_mut() {
             prev.at = expired;
         }
         if let Some(prev) = self.inner.llm_probe.lock().await.as_mut() {
@@ -794,6 +1007,196 @@ mod tests {
         }
         assert!(embeddings.is_in_error_state().await);
         hits.store(0, Ordering::SeqCst);
+    }
+
+    // ── Embedding readiness probe ───────────────────────────────────
+
+    #[tokio::test]
+    async fn embedding_readiness_unhealthy_when_unconfigured() {
+        let empty_embeddings = Arc::new(
+            EmbeddingService::from_config(&EmbeddingConfig {
+                providers: vec![],
+                dimension: 768,
+            })
+            .unwrap(),
+        );
+        let guard = IndexGuard::new(no_llm(), empty_embeddings);
+        assert_eq!(
+            guard.embedding_readiness().await,
+            EmbeddingReadiness::Unhealthy
+        );
+    }
+
+    async fn wait_for_readiness(guard: &IndexGuard, timeout: Duration) -> EmbeddingReadiness {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = guard.embedding_readiness_with_timeout(timeout).await;
+            if state != EmbeddingReadiness::Unknown || Instant::now() >= deadline {
+                return state;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn embedding_readiness_probes_once_and_shares_30s_cache_with_guard() {
+        let stub = embedding_stub(true).await;
+        let guard = IndexGuard::new(no_llm(), embeddings_for(stub.address));
+
+        // First call returns Unknown immediately and launches one detached probe.
+        assert_eq!(
+            guard.embedding_readiness().await,
+            EmbeddingReadiness::Unknown
+        );
+        let first = wait_for_readiness(&guard, EMBEDDING_PROBE_TIMEOUT).await;
+        let first_ts = match first {
+            EmbeddingReadiness::Healthy { last_probe_at } => last_probe_at,
+            other => panic!("expected Healthy, got {other:?}"),
+        };
+        assert_eq!(stub.hits.load(Ordering::SeqCst), 1);
+
+        // Second readiness call within 30 s reuses the cached probe.
+        let second = guard.embedding_readiness().await;
+        assert_eq!(
+            second,
+            EmbeddingReadiness::Healthy {
+                last_probe_at: first_ts
+            }
+        );
+        assert_eq!(stub.hits.load(Ordering::SeqCst), 1);
+
+        // IndexGuard::cached_probe shares the exact same cache slot.
+        assert!(guard.cached_probe(ProviderKind::Embedding).await);
+        assert_eq!(stub.hits.load(Ordering::SeqCst), 1);
+
+        // Invalidating the probe forces a fresh probe on the next check.
+        guard.invalidate_embedding_probe().await;
+        assert_eq!(
+            guard.embedding_readiness().await,
+            EmbeddingReadiness::Unknown
+        );
+        let third = wait_for_readiness(&guard, EMBEDDING_PROBE_TIMEOUT).await;
+        assert!(matches!(third, EmbeddingReadiness::Healthy { .. }));
+        assert_eq!(stub.hits.load(Ordering::SeqCst), 2);
+
+        stub.server.abort();
+    }
+
+    #[tokio::test]
+    async fn embedding_readiness_reports_degraded_with_error_on_unreachable_provider() {
+        // Bind and drop a listener so the port refuses connections immediately.
+        let closed_addr = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let guard = IndexGuard::new(no_llm(), embeddings_for(closed_addr));
+
+        assert_eq!(
+            guard.embedding_readiness().await,
+            EmbeddingReadiness::Unknown
+        );
+        let readiness = wait_for_readiness(&guard, EMBEDDING_PROBE_TIMEOUT).await;
+        match readiness {
+            EmbeddingReadiness::Degraded {
+                last_probe_at: _,
+                error,
+            } => {
+                assert!(
+                    !error.is_empty(),
+                    "degraded readiness must carry the probe error"
+                );
+            }
+            other => panic!("expected Degraded on unreachable provider, got {other:?}"),
+        }
+
+        // Probe asymmetry: a failing readiness probe must NOT arm the breaker.
+        assert!(!guard.inner.embeddings.is_in_error_state().await);
+    }
+
+    #[tokio::test]
+    async fn embedding_readiness_dropped_caller_still_caches_single_probe_and_times_out_to_degraded(
+    ) {
+        use axum::{routing::post, Json, Router};
+        use serde_json::json;
+
+        // 1. Detached probe survives a dropped/cancelled caller future and caches 1 stub hit.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let s_started = started.clone();
+        let s_release = release.clone();
+        let s_hits = hits.clone();
+        let app = Router::new().route(
+            "/embeddings",
+            post(move || {
+                let s_started = s_started.clone();
+                let s_release = s_release.clone();
+                let s_hits = s_hits.clone();
+                async move {
+                    s_hits.fetch_add(1, Ordering::SeqCst);
+                    s_started.notify_one();
+                    s_release.notified().await;
+                    Json(json!({"data": [{"embedding": vec![0.01_f32; 768], "index": 0}]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let guard = IndexGuard::new(no_llm(), embeddings_for(addr));
+
+        // Caller wraps first readiness call in a short client-side timeout and drops it.
+        let first = tokio::time::timeout(Duration::from_millis(50), guard.embedding_readiness())
+            .await
+            .expect("readiness returns immediately without blocking on the stub");
+        assert_eq!(first, EmbeddingReadiness::Unknown);
+        drop(first);
+
+        // Wait until the detached probe hits the stub server.
+        started.notified().await;
+
+        // A second poll while the probe is still running gets Unknown and spawns no extra probe.
+        assert_eq!(
+            guard.embedding_readiness().await,
+            EmbeddingReadiness::Unknown
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Release the stub so the detached probe finishes and populates the 30 s cache.
+        release.notify_waiters();
+        let settled = wait_for_readiness(&guard, EMBEDDING_PROBE_TIMEOUT).await;
+        assert!(matches!(settled, EmbeddingReadiness::Healthy { .. }));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "dropped first caller plus follow-up poll must cost exactly 1 probe"
+        );
+
+        // 2. When a detached probe exceeds its timeout, cache records Degraded with timeout message.
+        guard.invalidate_embedding_probe().await;
+        assert_eq!(
+            guard
+                .embedding_readiness_with_timeout(Duration::from_millis(200))
+                .await,
+            EmbeddingReadiness::Unknown
+        );
+        let timed_out = wait_for_readiness(&guard, Duration::from_millis(200)).await;
+        match timed_out {
+            EmbeddingReadiness::Degraded { error, .. } => {
+                assert!(
+                    error.contains("timed out"),
+                    "expected timeout message, got: {error}"
+                );
+            }
+            other => panic!("expected Degraded after timeout, got {other:?}"),
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        release.notify_waiters();
+        server.abort();
     }
 
     // ── Provider health ─────────────────────────────────────────────

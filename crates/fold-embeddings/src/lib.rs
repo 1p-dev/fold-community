@@ -651,26 +651,50 @@ impl EmbeddingService {
     /// retries — this is a health check, not an attempt to get an
     /// embedding. Never call it on a hot path.
     pub async fn probe(&self) -> bool {
+        self.probe_detailed().await.is_ok()
+    }
+
+    /// Issue one tiny live embedding to test provider health, returning the
+    /// last failure message when every credentialed provider fails.
+    ///
+    /// Same asymmetric contract as [`probe`]: a success clears the breaker and
+    /// fires `on_provider_used`, while a failure records nothing.
+    pub async fn probe_detailed(&self) -> std::result::Result<(), String> {
         let providers = {
             let guard = self.inner.providers.read().await;
             guard.clone()
         };
+        let mut last_error: Option<String> = None;
+        let mut tried_any = false;
         for provider in providers.iter().filter(|p| p.has_credentials()) {
-            if self
-                .call_provider_single(provider, PROBE_TEXT)
-                .await
-                .is_ok()
-            {
-                if !provider.id.is_empty() {
-                    if let Some(callbacks) = &self.inner.callbacks {
-                        callbacks.on_provider_used(&provider.id).await;
+            tried_any = true;
+            match self.call_provider_single(provider, PROBE_TEXT).await {
+                Ok(_) => {
+                    if !provider.id.is_empty() {
+                        if let Some(callbacks) = &self.inner.callbacks {
+                            callbacks.on_provider_used(&provider.id).await;
+                        }
                     }
+                    self.clear_error().await;
+                    return Ok(());
                 }
-                self.clear_error().await;
-                return true;
+                Err(e) => {
+                    let msg = e.to_string();
+                    // Defence in depth: strip any `?key=...` query secret if
+                    // an error message ever carried a URL.
+                    let sanitized = match msg.find("?key=") {
+                        Some(idx) => format!("{}?key=[redacted]", &msg[..idx]),
+                        None => msg,
+                    };
+                    last_error = Some(sanitized);
+                }
             }
         }
-        false
+        if !tried_any {
+            Err("No credentialed embedding provider configured".to_string())
+        } else {
+            Err(last_error.unwrap_or_else(|| "Embedding provider probe failed".to_string()))
+        }
     }
 
     /// Last all-provider failure message and the consecutive failure count.

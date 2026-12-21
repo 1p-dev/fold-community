@@ -239,6 +239,8 @@ curl -H "Authorization: Bearer <token>" \
 
 The default response omits token usage. This is the preferred form for frequent polling.
 
+When every credentialed LLM provider is deferred by an upstream `429` `Retry-After` response, Fold caps the deferral at **30 minutes** (1800 s) and reports `status: "llm_not_available"` with `description` (and the `errors.issues` entry) set to `"deferred until <RFC3339 UTC>, reason 429 from <provider>"`. Rate-limit deferrals are held **in memory only** — restarting Fold or updating an LLM provider through the admin API clears them immediately.
+
 ### Response
 
 ```json

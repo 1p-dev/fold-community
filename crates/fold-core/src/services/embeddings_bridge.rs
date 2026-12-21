@@ -17,10 +17,11 @@ use tracing::{info, warn};
 
 use crate::config::EmbeddingConfig;
 use crate::db::{
-    list_enabled_embedding_providers, reconcile_embedding_provider_keys_from_env,
-    record_embedding_provider_error, seed_embedding_providers_from_env,
-    update_embedding_provider_last_used, BackgroundWriteGate, DbPool, EmbeddingProviderRow,
-    NewProjectTokenUsage, ProjectTokenUsageKind, ProjectTokenUsageOperation, QueuedWriteSlot,
+    list_embedding_providers, list_enabled_embedding_providers,
+    reconcile_embedding_provider_keys_from_env, record_embedding_provider_error,
+    seed_embedding_providers_from_env, update_embedding_provider_last_used, BackgroundWriteGate,
+    DbPool, EmbeddingProviderRow, NewProjectTokenUsage, ProjectTokenUsageKind,
+    ProjectTokenUsageOperation, QueuedWriteSlot,
 };
 use crate::error::{Error, Result};
 
@@ -154,50 +155,46 @@ impl EmbeddingService {
     ///
     /// On first run, seeds providers from environment variables.
     pub async fn new(db: DbPool, config: &EmbeddingConfig) -> Result<Self> {
-        // Reconcile stored API keys and endpoints with the environment on every
-        // startup. Seeding only runs when the table is empty, so a rotated env
-        // secret or changed base URL (GEMINI_EMBEDDING_BASE_URL) otherwise
-        // never reaches the stored row (issue #40). Only the credential and
-        // endpoint are reconciled — enabled/priority/model set via the API are
-        // preserved.
+        // Reconcile stored API keys/endpoints with the environment AND seed any
+        // newly configured env providers on every startup (issue #40). Existing
+        // rows keep their API-set enabled/priority/model; OAuth rows and
+        // API-created rows absent from env are left alone.
         match reconcile_embedding_provider_keys_from_env(&db, &config.providers).await {
             Ok(0) => {}
             Ok(n) => info!(
                 reconciled = n,
-                "Embedding provider credentials/endpoints updated from environment"
+                "Embedding providers reconciled/seeded from environment"
             ),
             Err(e) => warn!(error = %e, "Failed to reconcile embedding providers from env"),
         }
 
-        // Try to load providers from database
+        // Load enabled providers from database. Only fall back to bulk env
+        // seeding if the table is completely empty (e.g. reconcile above
+        // failed); never re-enable rows the operator explicitly disabled.
         let db_providers = list_enabled_embedding_providers(&db).await?;
 
-        let (providers, dimension) = if db_providers.is_empty() {
-            // Seed from environment variables on first run
-            if !config.providers.is_empty() {
-                info!("Seeding embedding providers from environment variables");
-                seed_embedding_providers_from_env(&db, &config.providers).await?;
-                let seeded = list_enabled_embedding_providers(&db).await?;
-                let providers: Vec<RuntimeEmbeddingProvider> =
-                    seeded.into_iter().map(row_to_runtime_provider).collect();
+        let (providers, dimension) = if db_providers.is_empty()
+            && !config.providers.is_empty()
+            && list_embedding_providers(&db).await?.is_empty()
+        {
+            info!("Seeding embedding providers from environment variables");
+            seed_embedding_providers_from_env(&db, &config.providers).await?;
+            let seeded = list_enabled_embedding_providers(&db).await?;
+            let providers: Vec<RuntimeEmbeddingProvider> =
+                seeded.into_iter().map(row_to_runtime_provider).collect();
 
-                // Determine dimension from first provider
-                let dim = providers
-                    .first()
-                    .and_then(|p| p.dimension.or_else(|| Some(default_dimension(&p.model))))
-                    .unwrap_or(config.dimension);
+            let dim = providers
+                .first()
+                .and_then(|p| p.dimension.or_else(|| Some(default_dimension(&p.model))))
+                .unwrap_or(config.dimension);
 
-                (providers, dim)
-            } else {
-                (Vec::new(), config.dimension)
-            }
+            (providers, dim)
         } else {
             let providers: Vec<RuntimeEmbeddingProvider> = db_providers
                 .into_iter()
                 .map(row_to_runtime_provider)
                 .collect();
 
-            // Determine dimension from first provider
             let dim = providers
                 .first()
                 .and_then(|p| p.dimension.or_else(|| Some(default_dimension(&p.model))))
@@ -332,6 +329,12 @@ impl EmbeddingService {
     /// the breaker. Only for availability checks, never hot paths.
     pub async fn probe(&self) -> bool {
         self.inner.probe().await
+    }
+
+    /// Issue one tiny live embedding to test provider health, returning the
+    /// failure reason when all credentialed providers fail.
+    pub async fn probe_detailed(&self) -> std::result::Result<(), String> {
+        self.inner.probe_detailed().await
     }
 
     /// Last all-provider failure message and consecutive failure count.
@@ -681,6 +684,81 @@ mod tests {
         let service = EmbeddingService::from_config(&test_config()).unwrap();
         let result = service.embed(vec![]).await.unwrap();
         assert!(result.is_empty());
+    }
+
+    #[tokio::test]
+    async fn keyless_boot_with_empty_env_seeds_nothing_and_later_env_providers_seed_on_restart() {
+        use std::collections::HashMap;
+
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        crate::db::migrate(&pool).await.unwrap();
+
+        // 1. Keyless first boot with empty env vars (as compose files often pass).
+        let empty_env = HashMap::from([
+            ("OPENROUTER_API_KEY", ""),
+            ("GOOGLE_API_KEY", "  "),
+            ("OLLAMA_URL", ""),
+        ]);
+        let empty_cfg = crate::config::Config::parse_embedding_config_from_lookup(|k| {
+            empty_env.get(k).map(ToString::to_string)
+        });
+        let svc1 = EmbeddingService::new(pool.clone(), &empty_cfg)
+            .await
+            .unwrap();
+        assert!(!svc1.has_providers().await);
+        assert!(crate::db::list_embedding_providers(&pool)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // 2. Adding OLLAMA_URL on a subsequent boot when no embedder is enabled seeds ollama.
+        let ollama_env = HashMap::from([
+            ("OPENROUTER_API_KEY", ""),
+            ("OLLAMA_URL", "http://127.0.0.1:11434"),
+        ]);
+        let ollama_cfg = crate::config::Config::parse_embedding_config_from_lookup(|k| {
+            ollama_env.get(k).map(ToString::to_string)
+        });
+        let svc2 = EmbeddingService::new(pool.clone(), &ollama_cfg)
+            .await
+            .unwrap();
+        assert!(svc2.has_providers().await);
+        assert_eq!(svc2.providers().await, vec!["ollama".to_string()]);
+
+        // 3. Adding GOOGLE_API_KEY while ollama is already enabled must NOT seed gemini
+        // (would otherwise silently switch indexing to a different vector space).
+        let both_env = HashMap::from([
+            ("GOOGLE_API_KEY", "g-key"),
+            ("OLLAMA_URL", "http://127.0.0.1:11434"),
+        ]);
+        let both_cfg = crate::config::Config::parse_embedding_config_from_lookup(|k| {
+            both_env.get(k).map(ToString::to_string)
+        });
+        let svc3 = EmbeddingService::new(pool.clone(), &both_cfg)
+            .await
+            .unwrap();
+        assert_eq!(svc3.providers().await, vec!["ollama".to_string()]);
+
+        // 4. Operator disables ollama via API (e.g. --switch-embedding-provider) and restarts
+        // with GOOGLE_API_KEY: ollama stays disabled and gemini is now seeded and active.
+        let ollama_row = crate::db::get_embedding_provider_by_name(&pool, "ollama")
+            .await
+            .unwrap()
+            .unwrap();
+        crate::db::update_embedding_provider(
+            &pool,
+            &ollama_row.id,
+            crate::db::UpdateEmbeddingProvider {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let svc4 = EmbeddingService::new(pool.clone(), &both_cfg)
+            .await
+            .unwrap();
+        assert_eq!(svc4.providers().await, vec!["gemini".to_string()]);
     }
 
     #[tokio::test]

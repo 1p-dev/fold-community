@@ -82,9 +82,9 @@ pub use github::{
 pub use gitlab::GitLabService;
 pub use graph::GraphService;
 pub use index_guard::{
-    GuardRefusalStatus, GuardRequest, GuardVerdict, IndexGuard, IndexPath, ProviderNeeds,
-    RefusalCode, RefusalReason, ScopeEstimate, WorkOrigin, SELF_INITIATED_REEMBED_BOUND,
-    UNKNOWN_SCOPE,
+    EmbeddingReadiness, GuardRefusalStatus, GuardRequest, GuardVerdict, IndexGuard, IndexPath,
+    ProviderNeeds, RefusalCode, RefusalReason, ScopeEstimate, WorkOrigin,
+    SELF_INITIATED_REEMBED_BOUND, UNKNOWN_SCOPE,
 };
 pub use indexer::{
     format_rebuild_requested, FileIndexError, IndexJobCheckpoint, IndexResult, IndexerService,
@@ -93,7 +93,7 @@ pub use indexer::{
 };
 pub use job_worker::{JobWorker, JobWorkerHandle};
 pub use linker::LinkerService;
-pub use llm::LlmService;
+pub use llm::{LlmDeferralInfo, LlmService};
 pub use memory::{MemorySearchFilters, MemoryService};
 pub use meta_storage::MetaStorageService;
 pub use metadata_sync::MetadataSyncService;

@@ -8,7 +8,7 @@
 //! for initial seeding.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -73,9 +73,11 @@ const READ_FAILED_PREFIX: &str = "Failed to read response: ";
 /// (provider account usage windows), not a transient throttle (issue #38).
 const RETRY_AFTER_INLINE_MAX_SECS: u64 = 30;
 
-/// Cap on honouring Retry-After: defer a provider for at most 24 hours,
-/// however large the advertised value.
-const RETRY_AFTER_CAP_SECS: u64 = 24 * 60 * 60;
+/// Cap on honouring Retry-After: defer a provider for at most 30 minutes,
+/// however large the advertised value (e.g. a day-scale Retry-After from a
+/// gateway). Deferrals live in memory only and clear on server restart or
+/// any LLM provider update through the API.
+const RETRY_AFTER_CAP_SECS: u64 = 30 * 60;
 
 /// Minimum interval between health checks (to avoid costs)
 const HEALTH_CHECK_INTERVAL_SECS: u64 = 60;
@@ -91,6 +93,17 @@ const PROBE_PROMPT: &str = "ping";
 /// that opt in (`send_project_header`). A gateway in front of several payers
 /// can use it to bill each project's calls to that project.
 pub const PROJECT_HEADER: &str = "X-Fold-Project";
+
+/// Default output token ceiling for single-item file and chunk summaries.
+/// Replaces the old hardcoded 650-token limit that frequently truncated
+/// JSON summaries behind routers with longer system prompts.
+pub const DEFAULT_SUMMARY_MAX_TOKENS: u32 = 1500;
+
+/// Upper bound on `max_tokens` when retrying a truncated summary once.
+const MAX_SUMMARY_RETRY_TOKENS: u32 = 16_384;
+
+/// Appended to a summary prompt on the one-shot retry after output truncation.
+const TRUNCATION_RETRY_INSTRUCTION: &str = "\n\nYour previous reply was cut off at the output token limit. Be brief (1-2 concise sentences per summary) and return ONLY valid, complete JSON.";
 
 /// Runtime provider configuration (loaded from database)
 #[derive(Debug, Clone)]
@@ -111,6 +124,19 @@ pub struct RuntimeLlmProvider {
     /// a project. Off unless the provider's config sets `send_project_header`,
     /// so a provider that never asked for it never sees project IDs.
     pub send_project_header: bool,
+    /// Optional per-provider HTTP request timeout override in seconds.
+    /// When `None`, falls back to the service default (`LLM_REQUEST_TIMEOUT_SECS`,
+    /// default 120).
+    pub timeout_secs: Option<u64>,
+    /// Opt out of router-injected prompt caching on OpenAI-compatible
+    /// `/chat/completions` requests by adding
+    /// `"prompt_cache_options": {"mode": "explicit"}` to the request body.
+    /// Off by default.
+    pub disable_prompt_caching: bool,
+    /// Optional per-provider output token ceiling for summary calls.
+    /// When `None`, summary calls use [`DEFAULT_SUMMARY_MAX_TOKENS`] (1500)
+    /// or the scaled batch default.
+    pub summary_max_tokens: Option<u32>,
 }
 
 impl RuntimeLlmProvider {
@@ -166,6 +192,19 @@ impl From<LlmProviderRow> for RuntimeLlmProvider {
                 .get("send_project_header")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
+            timeout_secs: config
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .filter(|&secs| secs > 0),
+            disable_prompt_caching: config
+                .get("disable_prompt_caching")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            summary_max_tokens: config
+                .get("summary_max_tokens")
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n > 0)
+                .map(|n| n.min(u32::MAX as u64) as u32),
         }
     }
 }
@@ -177,6 +216,7 @@ fn default_endpoint(name: &str) -> String {
         "anthropic" | "claudecode" => "https://api.anthropic.com/v1".to_string(),
         "openrouter" => "https://openrouter.ai/api/v1".to_string(),
         "openai" => "https://api.openai.com/v1".to_string(),
+        "ollama" => "http://localhost:11434/v1".to_string(),
         "openai_compat" => "http://localhost:8080/v1".to_string(),
         _ => "https://api.openai.com/v1".to_string(),
     }
@@ -231,10 +271,31 @@ pub struct LlmService {
     inner: Arc<LlmServiceInner>,
 }
 
+/// Active rate-limit deferral details for `GET /projects/:id/health`.
+/// Deferrals are held in memory only: restarting Fold or updating an LLM
+/// provider through the API clears them immediately.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmDeferralInfo {
+    pub provider: String,
+    pub until: chrono::DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+struct RateLimitDeferral {
+    until: Instant,
+    until_utc: chrono::DateTime<Utc>,
+    provider_name: String,
+}
+
 struct LlmServiceInner {
     db: Option<DbPool>,
     providers: RwLock<Vec<RuntimeLlmProvider>>,
+    /// True when at least one enabled provider is loaded and every enabled
+    /// provider matches [`crate::config::is_local_llm_provider`].
+    all_providers_local: AtomicBool,
     client: Client,
+    /// Default per-request HTTP timeout when a provider has no `timeout_secs`.
+    default_timeout: Duration,
     /// Last error message from LLM call
     last_error: RwLock<Option<String>>,
     /// When the last error occurred
@@ -249,7 +310,8 @@ struct LlmServiceInner {
     last_health_check: RwLock<Option<Instant>>,
     /// Providers deferred by an upstream 429 Retry-After, keyed by provider
     /// id (name when the id is empty), mapped to when they may be retried.
-    rate_limit_deferrals: RwLock<HashMap<String, Instant>>,
+    /// In-memory only: cleared on restart or provider config refresh.
+    rate_limit_deferrals: RwLock<HashMap<String, RateLimitDeferral>>,
     /// Keeps the independent token-usage retention task alive for this service.
     _token_usage_retention_shutdown: Option<watch::Sender<()>>,
 }
@@ -291,6 +353,101 @@ impl From<LlmUsage> for ReportedTokenUsage {
 struct LlmProviderResponse {
     content: String,
     usage: ReportedTokenUsage,
+    /// True when the provider stopped at `max_tokens` (`finish_reason == "length"`,
+    /// `stop_reason == "max_tokens"`, or `finishReason == "MAX_TOKENS"`).
+    truncated: bool,
+}
+
+#[derive(Debug)]
+struct CompletionOutcome {
+    content: String,
+    truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TokenLimit {
+    /// Exact token ceiling for non-summary prompts.
+    Fixed(u32),
+    /// Summary prompt ceiling, scaled cleanly for both single summaries and
+    /// multi-section batches using `provider.summary_max_tokens.unwrap_or(DEFAULT_SUMMARY_MAX_TOKENS)`:
+    /// - Single-item (`sections == 1`, `!include_file_summary`): uses `single_limit`.
+    /// - Batches (`sections > 1` or `include_file_summary`): scales proportionally
+    ///   (`sections * (single_limit / 3) + headroom`, floored at `single_limit`
+    ///   and capped at [`MAX_SUMMARY_RETRY_TOKENS`]).
+    /// - On truncation retry (`multiplier == 2`): doubles the base ceiling,
+    ///   capped at [`MAX_SUMMARY_RETRY_TOKENS`].
+    Summary {
+        sections: usize,
+        include_file_summary: bool,
+        multiplier: u32,
+    },
+}
+
+impl TokenLimit {
+    fn single(multiplier: u32) -> Self {
+        Self::Summary {
+            sections: 1,
+            include_file_summary: false,
+            multiplier,
+        }
+    }
+
+    fn batch(sections: usize, include_file_summary: bool, multiplier: u32) -> Self {
+        Self::Summary {
+            sections: sections.max(1),
+            include_file_summary,
+            multiplier,
+        }
+    }
+
+    fn for_provider(self, provider: &RuntimeLlmProvider) -> u32 {
+        match self {
+            Self::Fixed(n) => n,
+            Self::Summary {
+                sections,
+                include_file_summary,
+                multiplier,
+            } => {
+                let single_limit = provider
+                    .summary_max_tokens
+                    .unwrap_or(DEFAULT_SUMMARY_MAX_TOKENS)
+                    .max(1);
+                let base = if sections <= 1 && !include_file_summary {
+                    single_limit
+                } else {
+                    let per_section = (single_limit / 3).max(1);
+                    let headroom = if include_file_summary {
+                        (single_limit / 2).max(1)
+                    } else {
+                        per_section
+                    };
+                    (sections as u32)
+                        .saturating_mul(per_section)
+                        .saturating_add(headroom)
+                        .max(single_limit)
+                        .min(MAX_SUMMARY_RETRY_TOKENS)
+                        .max(single_limit)
+                };
+                if multiplier <= 1 {
+                    base
+                } else {
+                    base.saturating_mul(multiplier)
+                        .min(MAX_SUMMARY_RETRY_TOKENS)
+                        .max(base)
+                }
+            }
+        }
+    }
+}
+
+enum BatchSummaryOutcome<T> {
+    Parsed(T),
+    /// Reply completed normally (`truncated == false`) but could not be parsed
+    /// or was missing sections.
+    Unparseable,
+    /// Reply was cut off at the output token ceiling even after the one-shot
+    /// retry with a higher limit and brevity instruction.
+    Truncated,
 }
 
 #[derive(Debug, Deserialize)]
@@ -343,13 +500,31 @@ struct LlmError {
 }
 
 impl LlmService {
+    fn compute_all_local(providers: &[RuntimeLlmProvider]) -> bool {
+        !providers.is_empty()
+            && providers
+                .iter()
+                .all(|p| crate::config::is_local_llm_provider(&p.provider_type, &p.base_url))
+    }
+
     /// Create a new LLM service with database-backed providers.
     ///
     /// On first run, seeds providers from environment variables.
     pub async fn new(db: DbPool, config: &LlmConfig) -> Result<Self> {
+        let default_timeout = Duration::from_secs(crate::config::config().llm_request_timeout_secs);
+        Self::new_with_timeout(db, config, default_timeout).await
+    }
+
+    /// Create a new LLM service with an explicit default per-request timeout.
+    pub async fn new_with_timeout(
+        db: DbPool,
+        config: &LlmConfig,
+        default_timeout: Duration,
+    ) -> Result<Self> {
         let client = Client::builder()
-            .timeout(Duration::from_secs(60))
-            // Identify Fold traffic to proxies and upstream providers
+            // Per-request timeout is applied on each call so per-provider
+            // `timeout_secs` overrides can exceed or shrink the default.
+            // Identify Fold traffic to proxies and upstream providers.
             .user_agent(concat!("fold/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("Failed to create HTTP client");
@@ -438,11 +613,15 @@ impl LlmService {
         let token_usage_retention_shutdown =
             crate::db::start_project_token_usage_retention_task(db.clone());
 
+        let all_local = Self::compute_all_local(&providers);
+
         Ok(Self {
             inner: Arc::new(LlmServiceInner {
                 db: Some(db),
                 providers: RwLock::new(providers),
+                all_providers_local: AtomicBool::new(all_local),
                 client,
+                default_timeout,
                 last_error: RwLock::new(None),
                 last_error_at: RwLock::new(None),
                 error_count: AtomicU32::new(0),
@@ -456,9 +635,18 @@ impl LlmService {
 
     /// Create LLM service from config only (for backwards compatibility)
     pub fn from_config(config: &LlmConfig) -> Self {
+        Self::from_config_with_timeout(
+            config,
+            Duration::from_secs(crate::config::DEFAULT_LLM_REQUEST_TIMEOUT_SECS),
+        )
+    }
+
+    /// Create LLM service from config only with an explicit default timeout.
+    pub fn from_config_with_timeout(config: &LlmConfig, default_timeout: Duration) -> Self {
         let client = Client::builder()
-            .timeout(Duration::from_secs(60))
-            // Identify Fold traffic to proxies and upstream providers
+            // Per-request timeout is applied on each call so per-provider
+            // `timeout_secs` overrides can exceed or shrink the default.
+            // Identify Fold traffic to proxies and upstream providers.
             .user_agent(concat!("fold/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("Failed to create HTTP client");
@@ -481,8 +669,13 @@ impl LlmService {
                 priority: p.priority as i32,
                 extra_headers: p.extra_headers.clone(),
                 send_project_header: false,
+                timeout_secs: None,
+                disable_prompt_caching: false,
+                summary_max_tokens: None,
             })
             .collect();
+
+        let all_local = Self::compute_all_local(&providers);
 
         info!(
             providers = ?providers.iter().map(|p| &p.name).collect::<Vec<_>>(),
@@ -493,7 +686,9 @@ impl LlmService {
             inner: Arc::new(LlmServiceInner {
                 db: None, // Not used in config-only mode
                 providers: RwLock::new(providers),
+                all_providers_local: AtomicBool::new(all_local),
                 client,
+                default_timeout,
                 last_error: RwLock::new(None),
                 last_error_at: RwLock::new(None),
                 error_count: AtomicU32::new(0),
@@ -503,6 +698,12 @@ impl LlmService {
                 _token_usage_retention_shutdown: None,
             }),
         }
+    }
+
+    /// True when at least one enabled LLM provider is loaded and every enabled
+    /// provider is local (see [`crate::config::is_local_llm_provider`]).
+    pub fn all_providers_local(&self) -> bool {
+        self.inner.all_providers_local.load(Ordering::Relaxed)
     }
 
     /// Reload providers from the database.
@@ -523,9 +724,13 @@ impl LlmService {
             "Refreshed LLM providers from database"
         );
 
+        let all_local = Self::compute_all_local(&providers);
         let mut guard = self.inner.providers.write().await;
         *guard = providers;
         drop(guard);
+        self.inner
+            .all_providers_local
+            .store(all_local, Ordering::Relaxed);
 
         // A config edit is human intervention: give every provider a fresh
         // chance rather than holding a stale day-scale Retry-After deferral.
@@ -558,26 +763,49 @@ impl LlmService {
     /// provider carries credentials at all: that is a configuration
     /// problem, not a deferral.
     pub async fn all_credentialed_providers_deferred(&self) -> bool {
+        self.active_deferral().await.is_some()
+    }
+
+    /// When every credentialed provider is deferred by an upstream 429
+    /// Retry-After, return the provider whose deferral expires soonest and its
+    /// UTC resume time. Returns `None` if any credentialed provider is usable
+    /// or if no credentialed provider is configured.
+    ///
+    /// Deferrals are in memory only and clear on server restart or on any LLM
+    /// provider update via the admin API.
+    pub async fn active_deferral(&self) -> Option<LlmDeferralInfo> {
         let guard = self.inner.providers.read().await;
         let deferrals = self.inner.rate_limit_deferrals.read().await;
         let now = Instant::now();
+        let mut earliest: Option<(Instant, LlmDeferralInfo)> = None;
         let mut has_credentialed = false;
         for provider in guard.iter() {
             if !provider.has_credentials() {
                 continue;
             }
             has_credentialed = true;
-            let deferred = match deferrals.get(provider_key(provider)) {
-                Some(until) => {
-                    until.saturating_duration_since(now).as_secs() > RETRY_AFTER_INLINE_MAX_SECS
-                }
-                None => false,
-            };
-            if !deferred {
-                return false;
+            let entry = deferrals.get(provider_key(provider))?;
+            if entry.until.saturating_duration_since(now).as_secs() <= RETRY_AFTER_INLINE_MAX_SECS {
+                return None;
+            }
+            let replace = earliest
+                .as_ref()
+                .is_none_or(|(best_until, _)| entry.until < *best_until);
+            if replace {
+                earliest = Some((
+                    entry.until,
+                    LlmDeferralInfo {
+                        provider: entry.provider_name.clone(),
+                        until: entry.until_utc,
+                    },
+                ));
             }
         }
-        has_credentialed
+        if has_credentialed {
+            earliest.map(|(_, info)| info)
+        } else {
+            None
+        }
     }
 
     /// Issue one tiny completion to test provider health.
@@ -684,20 +912,33 @@ impl LlmService {
     /// How long the provider's Retry-After deferral still has to run.
     async fn deferral_remaining(&self, provider: &RuntimeLlmProvider) -> Option<Duration> {
         let deferrals = self.inner.rate_limit_deferrals.read().await;
-        let until = deferrals.get(provider_key(provider))?;
-        until.checked_duration_since(Instant::now())
+        let entry = deferrals.get(provider_key(provider))?;
+        entry.until.checked_duration_since(Instant::now())
     }
 
-    /// Defer a provider for the upstream's advertised Retry-After, capped at 24h.
+    /// Defer a provider for the upstream's advertised Retry-After, capped at
+    /// [`RETRY_AFTER_CAP_SECS`] (30 minutes).
     async fn defer_provider(&self, provider: &RuntimeLlmProvider, retry_after: Duration) {
         let capped = retry_after.min(Duration::from_secs(RETRY_AFTER_CAP_SECS));
+        let until = Instant::now() + capped;
+        let until_utc = Utc::now()
+            + chrono::Duration::from_std(capped)
+                .unwrap_or_else(|_| chrono::Duration::seconds(RETRY_AFTER_CAP_SECS as i64));
         let mut deferrals = self.inner.rate_limit_deferrals.write().await;
-        deferrals.insert(provider_key(provider).to_string(), Instant::now() + capped);
+        deferrals.insert(
+            provider_key(provider).to_string(),
+            RateLimitDeferral {
+                until,
+                until_utc,
+                provider_name: provider.name.clone(),
+            },
+        );
         if capped.as_secs() > RETRY_AFTER_INLINE_MAX_SECS {
             warn!(
                 provider = %provider.name,
                 retry_after_secs = retry_after.as_secs(),
                 deferred_secs = capped.as_secs(),
+                until = %until_utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 "Provider rate-limited with long Retry-After; deferring instead of retrying"
             );
         }
@@ -722,9 +963,10 @@ impl LlmService {
             None,
             ProjectTokenUsageOperation::Other,
             prompt,
-            max_tokens,
+            TokenLimit::Fixed(max_tokens),
         )
         .await
+        .map(|o| o.content)
     }
 
     /// Complete a prompt and attribute the successful provider call to one canonical project ID.
@@ -744,9 +986,10 @@ impl LlmService {
             None,
             ProjectTokenUsageOperation::Other,
             prompt,
-            max_tokens,
+            TokenLimit::Fixed(max_tokens),
         )
         .await
+        .map(|o| o.content)
     }
 
     /// Complete an indexing prompt and add its usage to the durable job total.
@@ -768,7 +1011,31 @@ impl LlmService {
             Some(job_id),
             ProjectTokenUsageOperation::Indexing,
             prompt,
-            max_tokens,
+            TokenLimit::Fixed(max_tokens),
+        )
+        .await
+        .map(|o| o.content)
+    }
+
+    async fn complete_summary_for_indexing_job(
+        &self,
+        project_id: &str,
+        job_id: &str,
+        prompt: &str,
+        limit: TokenLimit,
+    ) -> Result<CompletionOutcome> {
+        if project_id.trim().is_empty() || job_id.trim().is_empty() {
+            return Err(Error::InvalidInput(
+                "Canonical project and job IDs are required for indexing token accounting"
+                    .to_string(),
+            ));
+        }
+        self.complete_with_project(
+            Some(project_id),
+            Some(job_id),
+            ProjectTokenUsageOperation::Indexing,
+            prompt,
+            limit,
         )
         .await
     }
@@ -779,8 +1046,8 @@ impl LlmService {
         job_id: Option<&str>,
         operation: ProjectTokenUsageOperation,
         prompt: &str,
-        max_tokens: u32,
-    ) -> Result<String> {
+        max_tokens: TokenLimit,
+    ) -> Result<CompletionOutcome> {
         let providers = {
             let guard = self.inner.providers.read().await;
             guard.clone()
@@ -804,8 +1071,9 @@ impl LlmService {
             tried_any = true;
 
             let call_start = Instant::now();
+            let effective_max_tokens = max_tokens.for_provider(provider);
             match self
-                .try_provider(provider, project_id, prompt, max_tokens)
+                .try_provider(provider, project_id, prompt, effective_max_tokens)
                 .await
             {
                 Ok(response) => {
@@ -815,7 +1083,8 @@ impl LlmService {
                         latency_ms = call_start.elapsed().as_millis() as u64,
                         prompt_chars = prompt.len(),
                         response_chars = response.content.len(),
-                        max_tokens,
+                        max_tokens = effective_max_tokens,
+                        truncated = response.truncated,
                         "LLM completion succeeded"
                     );
                     // Update last used timestamp
@@ -851,8 +1120,12 @@ impl LlmService {
                     }
                     // Clear error state on success and record a real completion.
                     self.inner.real_success_seq.fetch_add(1, Ordering::Relaxed);
+                    let outcome = CompletionOutcome {
+                        content: response.content,
+                        truncated: response.truncated,
+                    };
                     self.clear_error().await;
-                    return Ok(response.content);
+                    return Ok(outcome);
                 }
                 Err(e) => {
                     if !Self::is_provider_unavailable_error(&e) {
@@ -1076,10 +1349,17 @@ impl LlmService {
             _ => self.build_openai_request(provider, prompt, max_tokens),
         };
 
+        let timeout = provider
+            .timeout_secs
+            .filter(|&secs| secs > 0)
+            .map(Duration::from_secs)
+            .unwrap_or(self.inner.default_timeout);
+
         let mut request = self
             .inner
             .client
             .post(&url)
+            .timeout(timeout)
             .header("Content-Type", "application/json");
 
         // Add authentication header based on provider type
@@ -1260,6 +1540,12 @@ impl LlmService {
             body["x_title"] = json!("Fold Memory System");
         }
 
+        // Opt out of router-injected prompt caching when explicitly configured
+        // on this provider (off by default; harmless for routers that strip it).
+        if provider.disable_prompt_caching {
+            body["prompt_cache_options"] = json!({"mode": "explicit"});
+        }
+
         (url, body)
     }
 
@@ -1309,12 +1595,14 @@ impl LlmService {
         // Try Anthropic format first
         if let Some(content) = response.content {
             if let Some(content_block) = content.first() {
-                if response.stop_reason.as_deref() == Some("max_tokens") {
+                let truncated = response.stop_reason.as_deref() == Some("max_tokens");
+                if truncated {
                     warn_truncated("max_tokens");
                 }
                 return Ok(LlmProviderResponse {
                     content: content_block.text.clone(),
                     usage,
+                    truncated,
                 });
             }
         }
@@ -1323,12 +1611,14 @@ impl LlmService {
         if let Some(candidates) = response.candidates {
             if let Some(candidate) = candidates.first() {
                 if let Some(part) = candidate.content.parts.first() {
-                    if candidate.finish_reason.as_deref() == Some("MAX_TOKENS") {
+                    let truncated = candidate.finish_reason.as_deref() == Some("MAX_TOKENS");
+                    if truncated {
                         warn_truncated("MAX_TOKENS");
                     }
                     return Ok(LlmProviderResponse {
                         content: part.text.clone(),
                         usage,
+                        truncated,
                     });
                 }
             }
@@ -1337,19 +1627,22 @@ impl LlmService {
         // Try OpenAI format
         if let Some(choices) = response.choices {
             if let Some(choice) = choices.first() {
-                if choice.finish_reason.as_deref() == Some("length") {
+                let truncated = choice.finish_reason.as_deref() == Some("length");
+                if truncated {
                     warn_truncated("length");
                 }
                 if let Some(message) = &choice.message {
                     return Ok(LlmProviderResponse {
                         content: message.content.clone(),
                         usage,
+                        truncated,
                     });
                 }
                 if let Some(text) = &choice.text {
                     return Ok(LlmProviderResponse {
                         content: text.clone(),
                         usage,
+                        truncated,
                     });
                 }
             }
@@ -1455,9 +1748,42 @@ ONLY valid JSON."#,
             content = &content[..floor_char_boundary(content, content.len().min(4000))]
         );
 
-        let response = self.complete(&prompt, 500).await?;
+        let outcome = self
+            .complete_with_project(
+                None,
+                None,
+                ProjectTokenUsageOperation::Other,
+                &prompt,
+                TokenLimit::single(1),
+            )
+            .await?;
 
-        let json = self.extract_json(&response).unwrap_or_else(|| json!({}));
+        let json = match self
+            .extract_json(&outcome.content)
+            .filter(|v| v.is_object())
+        {
+            Some(v) => v,
+            None if outcome.truncated => {
+                warn!(
+                    file = %path,
+                    "File summary cut off at max_tokens; retrying once with a higher limit and brevity instruction"
+                );
+                let retry_prompt = format!("{prompt}{TRUNCATION_RETRY_INSTRUCTION}");
+                let retry = self
+                    .complete_with_project(
+                        None,
+                        None,
+                        ProjectTokenUsageOperation::Other,
+                        &retry_prompt,
+                        TokenLimit::single(2),
+                    )
+                    .await?;
+                self.extract_json(&retry.content)
+                    .filter(|v| v.is_object())
+                    .unwrap_or_else(|| json!({}))
+            }
+            None => json!({}),
+        };
 
         Ok(CodeSummary {
             title: json["title"].as_str().unwrap_or("").to_string(),
@@ -1528,10 +1854,40 @@ ONLY valid JSON."#,
             content = truncated,
         );
 
-        let response = self
-            .complete_for_indexing_job(project_id, job_id, &prompt, 650)
+        let outcome = self
+            .complete_summary_for_indexing_job(
+                project_id,
+                job_id,
+                &prompt,
+                TokenLimit::single(1),
+            )
             .await?;
-        let json = self.extract_json(&response).unwrap_or_else(|| json!({}));
+        let json = match self
+            .extract_json(&outcome.content)
+            .filter(|v| v.is_object())
+        {
+            Some(v) => v,
+            None if outcome.truncated => {
+                warn!(
+                    file = %file_path,
+                    chunk_index = chunk_index + 1,
+                    "Chunk summary cut off at max_tokens; retrying once with a higher limit and brevity instruction"
+                );
+                let retry_prompt = format!("{prompt}{TRUNCATION_RETRY_INSTRUCTION}");
+                let retry = self
+                    .complete_summary_for_indexing_job(
+                        project_id,
+                        job_id,
+                        &retry_prompt,
+                        TokenLimit::single(2),
+                    )
+                    .await?;
+                self.extract_json(&retry.content)
+                    .filter(|v| v.is_object())
+                    .unwrap_or_else(|| json!({}))
+            }
+            None => json!({}),
+        };
 
         let title = json["title"]
             .as_str()
@@ -1580,9 +1936,10 @@ ONLY valid JSON."#,
                 return Ok(vec![pair]);
             }
 
-            // Provider errors propagate (they already went through retry);
-            // None means the reply itself was unusable.
-            if let Some(parsed) = self
+            // Provider errors propagate (they already went through retry).
+            // Truncation is retried once inside try_summarize_batch and never
+            // split into ever-smaller batches.
+            match self
                 .try_summarize_batch(
                     project_id,
                     job_id,
@@ -1593,7 +1950,15 @@ ONLY valid JSON."#,
                 )
                 .await?
             {
-                return Ok(parsed);
+                BatchSummaryOutcome::Parsed(parsed) => return Ok(parsed),
+                BatchSummaryOutcome::Truncated => {
+                    return Err(Error::Llm(format!(
+                        "Batch summary for {} ({} sections) was cut off at the output token limit even after retry",
+                        file_path,
+                        chunk_contents.len()
+                    )));
+                }
+                BatchSummaryOutcome::Unparseable => {}
             }
 
             // Model confusion: resend in smaller batches.
@@ -1685,96 +2050,122 @@ One sections object per section, in order."#,
             sections = sections,
         );
 
-        // ~250 output tokens per section plus the file object.
-        let max_tokens = (chunk_contents.len() as u32) * 320 + 500;
-        let response = self
-            .complete_for_indexing_job(project_id, job_id, &prompt, max_tokens)
+        // Scale ceiling with section count (from provider.summary_max_tokens or default 1500).
+        let outcome = self
+            .complete_summary_for_indexing_job(
+                project_id,
+                job_id,
+                &prompt,
+                TokenLimit::batch(chunk_contents.len(), true, 1),
+            )
             .await?;
 
-        let Some(json) = self.extract_json(&response).filter(|v| v.is_object()) else {
-            warn!(file = %file_path, "CHUNK_FAIL: combined file summary reply was not a JSON object");
-            return Ok(None);
-        };
-
-        let Some(items) = json["sections"].as_array() else {
-            warn!(file = %file_path, "CHUNK_FAIL: combined reply missing sections array");
-            return Ok(None);
-        };
-
-        let mut out: Vec<Option<(String, String)>> = vec![None; chunk_contents.len()];
-        for (pos, item) in items.iter().enumerate() {
-            let idx = item["id"]
-                .as_u64()
-                .map(|id| id as usize)
-                .filter(|id| (1..=chunk_contents.len()).contains(id))
-                .map(|id| id - 1)
-                .unwrap_or(pos);
-            if idx < out.len() && out[idx].is_none() {
-                let title = item["title"]
-                    .as_str()
-                    .unwrap_or("Untitled section")
-                    .to_string();
-                let summary = item["summary"].as_str().unwrap_or("").to_string();
-                out[idx] = Some((title, summary));
+        let parse_combined = |text: &str| -> Option<(Vec<(String, String)>, CodeSummary)> {
+            let json = self.extract_json(text).filter(|v| v.is_object())?;
+            let items = json["sections"].as_array()?;
+            let mut out: Vec<Option<(String, String)>> = vec![None; chunk_contents.len()];
+            for (pos, item) in items.iter().enumerate() {
+                let idx = item["id"]
+                    .as_u64()
+                    .map(|id| id as usize)
+                    .filter(|id| (1..=chunk_contents.len()).contains(id))
+                    .map(|id| id - 1)
+                    .unwrap_or(pos);
+                if idx < out.len() && out[idx].is_none() {
+                    let title = item["title"]
+                        .as_str()
+                        .unwrap_or("Untitled section")
+                        .to_string();
+                    let summary = item["summary"].as_str().unwrap_or("").to_string();
+                    out[idx] = Some((title, summary));
+                }
             }
+            if !out.iter().all(|o| o.is_some()) {
+                return None;
+            }
+            let file_obj = &json["file"];
+            let summary = file_obj["summary"].as_str().unwrap_or("").to_string();
+            if summary.trim().is_empty() {
+                return None;
+            }
+            let code_summary = CodeSummary {
+                title: file_obj["title"].as_str().unwrap_or("").to_string(),
+                summary,
+                keywords: file_obj["keywords"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                tags: file_obj["tags"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                language: if language.is_empty() {
+                    None
+                } else {
+                    Some(language.to_string())
+                },
+                created_date: file_obj["created_date"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && *s != "null")
+                    .map(String::from),
+            };
+            Some((out.into_iter().flatten().collect(), code_summary))
+        };
+
+        if let Some(result) = parse_combined(&outcome.content) {
+            debug!(
+                file = %file_path,
+                sections = chunk_contents.len(),
+                "Combined file and section summaries in one call"
+            );
+            return Ok(Some(result));
         }
-        if !out.iter().all(|o| o.is_some()) {
+
+        if outcome.truncated {
             warn!(
                 file = %file_path,
-                expected = chunk_contents.len(),
-                got = items.len(),
-                "CHUNK_FAIL: combined reply has incomplete sections"
+                sections = chunk_contents.len(),
+                "Combined file summary cut off at max_tokens; retrying once with a higher limit and brevity instruction"
             );
-            return Ok(None);
+            let retry_prompt = format!("{prompt}{TRUNCATION_RETRY_INSTRUCTION}");
+            let retry = self
+                .complete_summary_for_indexing_job(
+                    project_id,
+                    job_id,
+                    &retry_prompt,
+                    TokenLimit::batch(chunk_contents.len(), true, 2),
+                )
+                .await?;
+            if let Some(result) = parse_combined(&retry.content) {
+                return Ok(Some(result));
+            }
+            if !retry.truncated {
+                warn!(
+                    file = %file_path,
+                    "CHUNK_FAIL: combined file summary retry was not truncated but remained unusable"
+                );
+                return Ok(None);
+            }
+            return Err(Error::Llm(format!(
+                "Combined summary for {} was cut off at the output token limit even after retry",
+                file_path
+            )));
         }
 
-        let file_obj = &json["file"];
-        let summary = file_obj["summary"].as_str().unwrap_or("").to_string();
-        if summary.trim().is_empty() {
-            warn!(file = %file_path, "CHUNK_FAIL: combined reply missing file summary");
-            return Ok(None);
-        }
-
-        let code_summary = CodeSummary {
-            title: file_obj["title"].as_str().unwrap_or("").to_string(),
-            summary,
-            keywords: file_obj["keywords"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            tags: file_obj["tags"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            language: if language.is_empty() {
-                None
-            } else {
-                Some(language.to_string())
-            },
-            created_date: file_obj["created_date"]
-                .as_str()
-                .filter(|s| !s.is_empty() && *s != "null")
-                .map(String::from),
-        };
-
-        debug!(
-            file = %file_path,
-            sections = chunk_contents.len(),
-            "Combined file and section summaries in one call"
-        );
-        Ok(Some((out.into_iter().flatten().collect(), code_summary)))
+        warn!(file = %file_path, "CHUNK_FAIL: combined file summary reply unusable");
+        Ok(None)
     }
 
-    /// One attempt at a batched summary. `Ok(None)` = reply unusable
-    /// (malformed JSON or wrong section count); `Err` = provider failure.
+    /// One attempt at a batched summary (plus a single retry with a higher
+    /// limit and brevity instruction if cut off at `max_tokens`).
     async fn try_summarize_batch(
         &self,
         project_id: &str,
@@ -1783,7 +2174,7 @@ One sections object per section, in order."#,
         first_index: usize,
         total_chunks: usize,
         file_path: &str,
-    ) -> Result<Option<Vec<(String, String)>>> {
+    ) -> Result<BatchSummaryOutcome<Vec<(String, String)>>> {
         // Per-section truncation matches summarize_chunk's input cap.
         let mut sections = String::new();
         for (i, content) in chunk_contents.iter().enumerate() {
@@ -1816,53 +2207,86 @@ ONLY valid JSON."#,
             sections = sections,
         );
 
-        // ~320 output tokens per section plus headroom: the summaries keep the specifics now.
-        let max_tokens = (chunk_contents.len() as u32) * 320 + 200;
-        let response = self
-            .complete_for_indexing_job(project_id, job_id, &prompt, max_tokens)
+        let outcome = self
+            .complete_summary_for_indexing_job(
+                project_id,
+                job_id,
+                &prompt,
+                TokenLimit::batch(chunk_contents.len(), false, 1),
+            )
             .await?;
 
-        let Some(parsed) = self.extract_json(&response).filter(|v| v.is_array()) else {
-            warn!(file = %file_path, "CHUNK_FAIL: batch summary response was not a JSON array");
-            return Ok(None);
-        };
-        let items = parsed.as_array().expect("checked is_array");
-
-        let mut out: Vec<Option<(String, String)>> = vec![None; chunk_contents.len()];
-        for (pos, item) in items.iter().enumerate() {
-            // Prefer the declared id (1-based); fall back to position.
-            let idx = item["id"]
-                .as_u64()
-                .map(|id| id as usize)
-                .filter(|id| (1..=chunk_contents.len()).contains(id))
-                .map(|id| id - 1)
-                .unwrap_or(pos);
-            if idx < out.len() && out[idx].is_none() {
-                let title = item["title"]
-                    .as_str()
-                    .unwrap_or("Untitled section")
-                    .to_string();
-                let summary = item["summary"].as_str().unwrap_or("").to_string();
-                out[idx] = Some((title, summary));
+        let parse_batch = |text: &str| -> Option<Vec<(String, String)>> {
+            let parsed = self.extract_json(text).filter(|v| v.is_array())?;
+            let items = parsed.as_array()?;
+            let mut out: Vec<Option<(String, String)>> = vec![None; chunk_contents.len()];
+            for (pos, item) in items.iter().enumerate() {
+                let idx = item["id"]
+                    .as_u64()
+                    .map(|id| id as usize)
+                    .filter(|id| (1..=chunk_contents.len()).contains(id))
+                    .map(|id| id - 1)
+                    .unwrap_or(pos);
+                if idx < out.len() && out[idx].is_none() {
+                    let title = item["title"]
+                        .as_str()
+                        .unwrap_or("Untitled section")
+                        .to_string();
+                    let summary = item["summary"].as_str().unwrap_or("").to_string();
+                    out[idx] = Some((title, summary));
+                }
             }
-        }
+            if out.iter().all(|o| o.is_some()) {
+                Some(out.into_iter().flatten().collect())
+            } else {
+                None
+            }
+        };
 
-        if out.iter().all(|o| o.is_some()) {
+        if let Some(parsed) = parse_batch(&outcome.content) {
             debug!(
                 file = %file_path,
                 sections = chunk_contents.len(),
                 "Batch summarised sections"
             );
-            Ok(Some(out.into_iter().flatten().collect()))
-        } else {
+            return Ok(BatchSummaryOutcome::Parsed(parsed));
+        }
+
+        if outcome.truncated {
             warn!(
                 file = %file_path,
-                expected = chunk_contents.len(),
-                got = items.len(),
-                "CHUNK_FAIL: batch summary response incomplete"
+                sections = chunk_contents.len(),
+                "Batch summary cut off at max_tokens; retrying once with a higher limit and brevity instruction"
             );
-            Ok(None)
+            let retry_prompt = format!("{prompt}{TRUNCATION_RETRY_INSTRUCTION}");
+            let retry = self
+                .complete_summary_for_indexing_job(
+                    project_id,
+                    job_id,
+                    &retry_prompt,
+                    TokenLimit::batch(chunk_contents.len(), false, 2),
+                )
+                .await?;
+            if let Some(parsed) = parse_batch(&retry.content) {
+                return Ok(BatchSummaryOutcome::Parsed(parsed));
+            }
+            if !retry.truncated {
+                warn!(
+                    file = %file_path,
+                    expected = chunk_contents.len(),
+                    "CHUNK_FAIL: batch summary retry was not truncated but remained unusable"
+                );
+                return Ok(BatchSummaryOutcome::Unparseable);
+            }
+            return Ok(BatchSummaryOutcome::Truncated);
         }
+
+        warn!(
+            file = %file_path,
+            expected = chunk_contents.len(),
+            "CHUNK_FAIL: batch summary response unusable"
+        );
+        Ok(BatchSummaryOutcome::Unparseable)
     }
 
     /// Produce an overall file summary from per-chunk summaries.
@@ -1920,10 +2344,39 @@ ONLY valid JSON."#,
             outline = outline_truncated,
         );
 
-        let response = self
-            .complete_for_indexing_job(project_id, job_id, &prompt, 500)
+        let outcome = self
+            .complete_summary_for_indexing_job(
+                project_id,
+                job_id,
+                &prompt,
+                TokenLimit::single(1),
+            )
             .await?;
-        let json = self.extract_json(&response).unwrap_or_else(|| json!({}));
+        let json = match self
+            .extract_json(&outcome.content)
+            .filter(|v| v.is_object())
+        {
+            Some(v) => v,
+            None if outcome.truncated => {
+                warn!(
+                    file = %path,
+                    "Large-file summary cut off at max_tokens; retrying once with a higher limit and brevity instruction"
+                );
+                let retry_prompt = format!("{prompt}{TRUNCATION_RETRY_INSTRUCTION}");
+                let retry = self
+                    .complete_summary_for_indexing_job(
+                        project_id,
+                        job_id,
+                        &retry_prompt,
+                        TokenLimit::single(2),
+                    )
+                    .await?;
+                self.extract_json(&retry.content)
+                    .filter(|v| v.is_object())
+                    .unwrap_or_else(|| json!({}))
+            }
+            None => json!({}),
+        };
 
         Ok(CodeSummary {
             title: json["title"].as_str().unwrap_or("").to_string(),
@@ -2472,8 +2925,15 @@ mod tests {
                     priority: 1,
                     extra_headers: None,
                     send_project_header: false,
+                    timeout_secs: None,
+                    disable_prompt_caching: false,
+                    summary_max_tokens: None,
                 }]),
+                all_providers_local: AtomicBool::new(true),
                 client: Client::new(),
+                default_timeout: Duration::from_secs(
+                    crate::config::DEFAULT_LLM_REQUEST_TIMEOUT_SECS,
+                ),
                 last_error: RwLock::new(None),
                 last_error_at: RwLock::new(None),
                 error_count: AtomicU32::new(0),
@@ -2648,6 +3108,458 @@ mod tests {
         );
     }
 
+    #[test]
+    fn timeout_secs_is_parsed_from_provider_config_and_ignores_non_positive() {
+        let row = |config: &str| LlmProviderRow {
+            id: "prov-1".to_string(),
+            name: "local".to_string(),
+            enabled: 1,
+            priority: 1,
+            auth_type: "api_key".to_string(),
+            api_key: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_access_token: None,
+            oauth_refresh_token: None,
+            oauth_token_expires_at: None,
+            oauth_scopes: None,
+            config: config.to_string(),
+            request_count: 0,
+            token_count: 0,
+            error_count: 0,
+            last_error: None,
+            last_error_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            last_used_at: None,
+        };
+        assert_eq!(RuntimeLlmProvider::from(row(r#"{}"#)).timeout_secs, None);
+        assert_eq!(
+            RuntimeLlmProvider::from(row(r#"{"timeout_secs":0}"#)).timeout_secs,
+            None
+        );
+        assert_eq!(
+            RuntimeLlmProvider::from(row(r#"{"timeout_secs":300}"#)).timeout_secs,
+            Some(300)
+        );
+    }
+
+    #[tokio::test]
+    async fn per_provider_timeout_secs_overrides_service_default_timeout() {
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|| async {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                Json(json!({"choices": [{"message": {"content": "slow-ok"}}]}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // Service default timeout of 1s times out a 1.2s response (single call_provider).
+        let short_default = LlmService {
+            inner: Arc::new(LlmServiceInner {
+                db: None,
+                providers: RwLock::new(vec![RuntimeLlmProvider {
+                    id: String::new(),
+                    name: "slow".to_string(),
+                    provider_type: "openai_compat".to_string(),
+                    base_url: format!("http://{address}"),
+                    model: "test".to_string(),
+                    api_key: None,
+                    oauth_access_token: None,
+                    priority: 1,
+                    extra_headers: None,
+                    send_project_header: false,
+                    timeout_secs: None,
+                    disable_prompt_caching: false,
+                    summary_max_tokens: None,
+                }]),
+                all_providers_local: AtomicBool::new(true),
+                client: Client::new(),
+                default_timeout: Duration::from_millis(300),
+                last_error: RwLock::new(None),
+                last_error_at: RwLock::new(None),
+                error_count: AtomicU32::new(0),
+                real_success_seq: AtomicU64::new(0),
+                last_health_check: RwLock::new(None),
+                rate_limit_deferrals: RwLock::new(HashMap::new()),
+                _token_usage_retention_shutdown: None,
+            }),
+        };
+        let provider_default = short_default.inner.providers.read().await[0].clone();
+        assert!(short_default
+            .call_provider(&provider_default, None, "hi", 10)
+            .await
+            .is_err());
+
+        // Per-provider timeout_secs=5 overrides the 300ms default so the 1.2s call succeeds.
+        let mut provider_override = provider_default;
+        provider_override.timeout_secs = Some(5);
+        let reply = short_default
+            .call_provider(&provider_override, None, "hi", 10)
+            .await
+            .unwrap();
+        assert_eq!(reply.content, "slow-ok");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn disable_prompt_caching_sends_explicit_mode_only_when_opted_in() {
+        use std::sync::Mutex;
+
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = captured.clone();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(body);
+                    Json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let make_row = |cfg: &str| LlmProviderRow {
+            id: "prov-router".to_string(),
+            name: "router".to_string(),
+            enabled: 1,
+            priority: 1,
+            auth_type: "api_key".to_string(),
+            api_key: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_access_token: None,
+            oauth_refresh_token: None,
+            oauth_token_expires_at: None,
+            oauth_scopes: None,
+            config: cfg.to_string(),
+            request_count: 0,
+            token_count: 0,
+            error_count: 0,
+            last_error: None,
+            last_error_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            last_used_at: None,
+        };
+
+        let base_url = format!("http://{address}");
+        let default_provider = RuntimeLlmProvider::from(make_row(&format!(
+            r#"{{"provider_type":"openai_compat","endpoint":"{base_url}","model":"haiku"}}"#
+        )));
+        assert!(!default_provider.disable_prompt_caching);
+
+        let opt_out_provider = RuntimeLlmProvider::from(make_row(&format!(
+            r#"{{"provider_type":"openai_compat","endpoint":"{base_url}","model":"haiku","disable_prompt_caching":true}}"#
+        )));
+        assert!(opt_out_provider.disable_prompt_caching);
+
+        let service = service_for(address);
+        service
+            .call_provider(&default_provider, None, "hello", 10)
+            .await
+            .unwrap();
+        service
+            .call_provider(&opt_out_provider, None, "hello", 10)
+            .await
+            .unwrap();
+
+        let bodies = captured.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(
+            bodies[0].get("prompt_cache_options").is_none(),
+            "prompt_cache_options must be omitted by default"
+        );
+        assert_eq!(
+            bodies[1]["prompt_cache_options"],
+            json!({"mode": "explicit"})
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn summary_max_tokens_is_configurable_per_provider_with_sane_default() {
+        use std::sync::Mutex;
+
+        let seen_limits: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = seen_limits.clone();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let captured = captured.clone();
+                async move {
+                    captured
+                        .lock()
+                        .unwrap()
+                        .push(body["max_tokens"].as_u64().unwrap_or(0));
+                    Json(json!({
+                        "choices": [{
+                            "message": {"content": r#"{"title":"Sec","summary":"Summary."}"#},
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // Default summary ceiling is DEFAULT_SUMMARY_MAX_TOKENS (1500), not 650.
+        let service = service_for(address);
+        let (title, summary) = service
+            .summarize_chunk("proj-1", "job-1", "fn main() {}", 0, 1, "src/main.rs")
+            .await
+            .unwrap();
+        assert_eq!(title, "Sec");
+        assert_eq!(summary, "Summary.");
+
+        // Per-provider summary_max_tokens overrides the default.
+        {
+            let mut guard = service.inner.providers.write().await;
+            guard[0].summary_max_tokens = Some(2400);
+        }
+        service
+            .summarize_chunk("proj-1", "job-1", "fn main() {}", 0, 1, "src/main.rs")
+            .await
+            .unwrap();
+
+        let limits = seen_limits.lock().unwrap();
+        assert_eq!(
+            limits.as_slice(),
+            &[DEFAULT_SUMMARY_MAX_TOKENS as u64, 2400]
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn summary_max_tokens_override_scales_up_for_multi_section_batches() {
+        let provider = RuntimeLlmProvider {
+            id: String::new(),
+            name: "router".to_string(),
+            provider_type: "openai_compat".to_string(),
+            base_url: "http://127.0.0.1:1".to_string(),
+            model: "haiku".to_string(),
+            api_key: None,
+            oauth_access_token: None,
+            priority: 1,
+            extra_headers: None,
+            send_project_header: false,
+            timeout_secs: None,
+            disable_prompt_caching: false,
+            summary_max_tokens: Some(1000),
+        };
+
+        let single = TokenLimit::single(1).for_provider(&provider);
+        let batch_7 = TokenLimit::batch(7, false, 1).for_provider(&provider);
+        let combined_7 = TokenLimit::batch(7, true, 1).for_provider(&provider);
+        let batch_7_retry = TokenLimit::batch(7, false, 2).for_provider(&provider);
+
+        assert_eq!(single, 1000);
+        assert!(
+            batch_7 > single && batch_7 >= 2440,
+            "7-section batch with summary_max_tokens=1000 must scale above single limit (got {batch_7})"
+        );
+        assert!(
+            combined_7 > batch_7,
+            "combined 7-section file summary must include file headroom (got {combined_7} vs {batch_7})"
+        );
+        assert_eq!(batch_7_retry, batch_7 * 2);
+    }
+
+    #[tokio::test]
+    async fn truncated_mid_json_summary_is_retried_once_with_higher_limit_and_never_split() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let c_calls = calls.clone();
+        let c_bodies = seen_bodies.clone();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let c_calls = c_calls.clone();
+                let c_bodies = c_bodies.clone();
+                async move {
+                    let n = c_calls.fetch_add(1, Ordering::SeqCst);
+                    c_bodies.lock().unwrap().push(body);
+                    if n == 0 {
+                        // Cut off mid-JSON at the output token ceiling
+                        Json(json!({
+                            "choices": [{
+                                "message": {"content": r#"[{"id":1,"title":"A","summary":"Cut off mid-sent"#},
+                                "finish_reason": "length"
+                            }]
+                        }))
+                    } else {
+                        // Retry succeeds with complete JSON for all 4 sections
+                        Json(json!({
+                            "choices": [{
+                                "message": {"content": r#"[
+                                    {"id":1,"title":"A","summary":"One."},
+                                    {"id":2,"title":"B","summary":"Two."},
+                                    {"id":3,"title":"C","summary":"Three."},
+                                    {"id":4,"title":"D","summary":"Four."}
+                                ]"#},
+                                "finish_reason": "stop"
+                            }]
+                        }))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let service = service_for(address);
+        {
+            let mut guard = service.inner.providers.write().await;
+            guard[0].summary_max_tokens = Some(1000);
+        }
+
+        let chunks = ["c1", "c2", "c3", "c4"];
+        let result = service
+            .summarize_chunks_batch("proj-1", "job-1", &chunks, 0, 4, "src/big.rs")
+            .await
+            .unwrap();
+        assert_eq!(result.len(), 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "retried once, never split");
+
+        let bodies = seen_bodies.lock().unwrap();
+        let first_limit = bodies[0]["max_tokens"].as_u64().unwrap();
+        let retry_limit = bodies[1]["max_tokens"].as_u64().unwrap();
+        assert!(
+            first_limit > 1000,
+            "4-section batch must scale above single summary_max_tokens=1000 (got {first_limit})"
+        );
+        assert_eq!(retry_limit, first_limit * 2);
+        let retry_prompt = bodies[1]["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            retry_prompt.contains("Be brief"),
+            "retry prompt should include brevity instruction"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn non_truncated_unparseable_retry_falls_back_instead_of_reporting_truncation() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c_calls = calls.clone();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                let c_calls = c_calls.clone();
+                async move {
+                    let n = c_calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // First call is cut off mid-JSON.
+                        Json(json!({
+                            "choices": [{
+                                "message": {"content": r#"{"sections":[{"id":1,"title":"Cut"#},
+                                "finish_reason": "length"
+                            }]
+                        }))
+                    } else {
+                        // Retry completes normally (`stop`) but returns non-JSON prose.
+                        Json(json!({
+                            "choices": [{
+                                "message": {"content": "Sorry, I cannot summarise this."},
+                                "finish_reason": "stop"
+                            }]
+                        }))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let service = service_for(address);
+        let chunks = ["c1", "c2"];
+
+        // Combined single-batch path returns Ok(None) (so caller falls back) instead of Err("cut off").
+        let combined = service
+            .try_summarize_file_single_batch("proj-1", "job-1", &chunks, "src/a.rs", "rust", 50)
+            .await
+            .unwrap();
+        assert!(combined.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Batch path returns Unparseable (not Truncated).
+        calls.store(0, Ordering::SeqCst);
+        let batch = service
+            .try_summarize_batch("proj-1", "job-1", &chunks, 0, 2, "src/a.rs")
+            .await
+            .unwrap();
+        assert!(matches!(batch, BatchSummaryOutcome::Unparseable));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn persistently_truncated_batch_fails_after_single_retry_without_splitting() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c_calls = calls.clone();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                let c_calls = c_calls.clone();
+                async move {
+                    c_calls.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "choices": [{
+                            "message": {"content": r#"{"sections":[{"id":1,"title":"Cut"#},
+                            "finish_reason": "length"
+                        }]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let service = service_for(address);
+        let chunks = ["c1", "c2", "c3", "c4"];
+
+        // Batch path: exactly 2 calls (initial + 1 retry), NEVER split into 2+2 or 1+1+1+1.
+        let err = service
+            .summarize_chunks_batch("proj-1", "job-1", &chunks, 0, 4, "src/big.rs")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cut off"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Single-batch combined file path: also exactly 2 calls, returns Err (not Ok(None)).
+        calls.store(0, Ordering::SeqCst);
+        let err = service
+            .try_summarize_file_single_batch("proj-1", "job-1", &chunks, "src/big.rs", "rust", 100)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cut off"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        server.abort();
+    }
+
     fn service_for(address: std::net::SocketAddr) -> LlmService {
         LlmService {
             inner: Arc::new(LlmServiceInner {
@@ -2663,8 +3575,15 @@ mod tests {
                     priority: 1,
                     extra_headers: None,
                     send_project_header: false,
+                    timeout_secs: None,
+                    disable_prompt_caching: false,
+                    summary_max_tokens: None,
                 }]),
+                all_providers_local: AtomicBool::new(true),
                 client: Client::new(),
+                default_timeout: Duration::from_secs(
+                    crate::config::DEFAULT_LLM_REQUEST_TIMEOUT_SECS,
+                ),
                 last_error: RwLock::new(None),
                 last_error_at: RwLock::new(None),
                 error_count: AtomicU32::new(0),
@@ -2862,20 +3781,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_after_deferral_is_capped_at_24_hours() {
+    async fn retry_after_deferral_is_capped_at_30_minutes_and_reports_active_deferral() {
+        assert_eq!(RETRY_AFTER_CAP_SECS, 30 * 60);
         let service = service_for("127.0.0.1:1".parse().unwrap());
         let provider = {
             let guard = service.inner.providers.read().await;
             guard[0].clone()
         };
 
+        assert!(service.active_deferral().await.is_none());
+
+        // A day-scale Retry-After (86400s) is capped at 30 minutes (1800s).
         service
-            .defer_provider(&provider, Duration::from_secs(30 * 24 * 60 * 60))
+            .defer_provider(&provider, Duration::from_secs(24 * 60 * 60))
             .await;
 
         let remaining = service.deferral_remaining(&provider).await.unwrap();
         assert!(remaining <= Duration::from_secs(RETRY_AFTER_CAP_SECS));
         assert!(remaining > Duration::from_secs(RETRY_AFTER_CAP_SECS - 60));
+
+        let active = service
+            .active_deferral()
+            .await
+            .expect("all credentialed providers are deferred");
+        assert_eq!(active.provider, "test");
+        let delta_secs = (active.until - Utc::now()).num_seconds();
+        assert!(
+            delta_secs <= RETRY_AFTER_CAP_SECS as i64
+                && delta_secs > (RETRY_AFTER_CAP_SECS - 60) as i64,
+            "unexpected deferral timestamp delta: {delta_secs}s"
+        );
     }
 
     #[tokio::test]

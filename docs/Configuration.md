@@ -245,6 +245,10 @@ curl -X POST http://localhost:8765/providers/embedding \
 
 ```bash
 # Use Ollama for embeddings (local/self-hosted)
+# Reconciled on startup: when set, OLLAMA_URL overwrites config.endpoint on an
+# existing `ollama` row (matching GEMINI_EMBEDDING_BASE_URL for `gemini`).
+# New env embedding providers are seeded automatically only when no enabled
+# embedding provider already exists in the database.
 OLLAMA_URL=http://localhost:11434
 OLLAMA_EMBEDDING_MODEL=nomic-embed-text
 OLLAMA_PRIORITY=1
@@ -452,6 +456,38 @@ OPENROUTER_API_KEY=sk-...
 # Access to multiple models
 # Useful for load balancing
 ```
+
+### Dynamic LLM Providers (`LLM_PROVIDER_{LABEL}_{FIELD}`)
+
+You can declare multiple named LLM providers using the pattern `LLM_PROVIDER_{LABEL}_{FIELD}`:
+
+```bash
+LLM_PROVIDER_PLAYER_ONE_TYPE=openai_compat
+LLM_PROVIDER_PLAYER_ONE_BASE_URL=http://gateway:18789/v1
+LLM_PROVIDER_PLAYER_ONE_MODEL=default
+LLM_PROVIDER_PLAYER_ONE_API_KEY=your-token
+LLM_PROVIDER_PLAYER_ONE_PRIORITY=10
+LLM_PROVIDER_PLAYER_ONE_EXTRA_HEADERS='{"X-Custom":"value"}'
+```
+
+Supported field suffixes are `_TYPE` (required: `anthropic`, `openai`, `openrouter`, `openai_compat`, `ollama`, `gemini`), `_BASE_URL` (required for `openai_compat`), `_MODEL`, `_API_KEY`, `_PRIORITY` (default `10`), and `_EXTRA_HEADERS` (JSON object). Labels are extracted by matching these known suffixes, so labels may contain underscores (e.g. `PLAYER_ONE` becomes `player_one`). Any `LLM_PROVIDER_*` variable with an unknown field suffix or a missing `TYPE` logs a startup warning and is ignored.
+
+### LLM Request Timeout and Local-Model Concurrency
+
+```bash
+# Default HTTP request timeout for every LLM call, in seconds (default: 120).
+# Raise this for slow CPU-only local models (e.g. Ollama on a small host).
+LLM_REQUEST_TIMEOUT_SECS=120
+
+# Indexing concurrency (defaults: 4 files, 6 summary calls)
+INDEXING_CONCURRENCY=4
+CHUNK_SUMMARY_CONCURRENCY=6
+```
+
+- **Per-provider timeout override:** set `timeout_secs` (positive integer seconds) in an LLM provider's `config` object via `POST /providers/llm` or `PUT /providers/llm/:id` to override `LLM_REQUEST_TIMEOUT_SECS` for that provider.
+- **Opt out of router-injected prompt caching:** set `"disable_prompt_caching": true` in an OpenAI-compatible LLM provider's `config` object via `POST /providers/llm` or `PUT /providers/llm/:id`. Off by default; when enabled, Fold adds `"prompt_cache_options": {"mode": "explicit"}` to `/chat/completions` request bodies so routers like CLIProxyAPI skip automatic cache-breakpoint injection for one-off file summary prompts.
+- **Per-provider summary output limit:** set `"summary_max_tokens"` (positive integer) in an LLM provider's `config` object to override the single-item summary output ceiling (default `1500` tokens; multi-section batches scale proportionally from this value). Replies cut off at the output limit (`finish_reason: "length"` / `stop_reason: "max_tokens"` / `finishReason: "MAX_TOKENS"`) are recognised as truncated and retried once with double the limit (up to 16,384) and a brevity instruction, rather than being split into smaller batches.
+- **Automatic local-provider summary concurrency:** when every enabled LLM provider is local — type `ollama`, or a base URL whose host is literally `localhost` or a loopback IP (`127.0.0.0/8`, `::1`, checked without DNS) — and `CHUNK_SUMMARY_CONCURRENCY` is unset, Fold defaults summary concurrency to `1`. Container hostnames (e.g. `http://gateway:18789/v1`) and private IP addresses are not treated as local and keep the default `6`. An explicit `CHUNK_SUMMARY_CONCURRENCY` always wins.
 
 ---
 

@@ -100,6 +100,14 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json
   http://localhost:8765/providers/llm/$ID
 ```
 
+### Opt out of router prompt caching
+
+Routers such as CLIProxyAPI may inject prompt-cache breakpoints on `/v1/chat/completions` calls when no `cache_control` is present. Fold's file-summary prompts rarely repeat, so cache writes add cost without read hits. Set `"disable_prompt_caching": true` in the provider's stored `config` JSON (off by default) to include `"prompt_cache_options": {"mode": "explicit"}` in the request body so the router skips cache-breakpoint injection.
+
+### Per-provider summary output limit
+
+Set `"summary_max_tokens": 2048` (positive integer) in an LLM provider's stored `config` JSON to override the single-item summary output ceiling (default `1500` tokens; multi-section batches scale proportionally from this value). When a summary is cut off at the output limit, Fold recognises the truncation and retries once with double the limit and a brevity instruction instead of splitting the batch.
+
 ### Inspect at runtime
 
 ```bash

@@ -118,7 +118,7 @@ pub fn oauth_authorize_routes() -> Router<AppState> {
 /// Request to create a new LLM provider.
 #[derive(Debug, Deserialize)]
 pub struct CreateLlmProviderRequest {
-    /// Provider name: gemini, openai, anthropic, openrouter
+    /// Provider name: gemini, openai, anthropic, openrouter, claudecode, ollama, openai_compat
     pub name: String,
     /// Whether the provider is enabled
     #[serde(default = "default_true")]
@@ -131,6 +131,9 @@ pub struct CreateLlmProviderRequest {
     pub auth_type: String,
     /// API key (for api_key auth type)
     pub api_key: Option<String>,
+    /// Optional per-provider HTTP request timeout in seconds (overrides `LLM_REQUEST_TIMEOUT_SECS`).
+    /// May also be passed as `config.timeout_secs`.
+    pub timeout_secs: Option<u64>,
     /// Provider-specific configuration
     #[serde(default = "default_config")]
     pub config: JsonValue,
@@ -142,6 +145,9 @@ pub struct UpdateLlmProviderRequest {
     pub enabled: Option<bool>,
     pub priority: Option<i32>,
     pub api_key: Option<String>,
+    /// Optional per-provider HTTP request timeout in seconds (overrides `LLM_REQUEST_TIMEOUT_SECS`).
+    /// May also be passed as `config.timeout_secs`.
+    pub timeout_secs: Option<u64>,
     pub config: Option<JsonValue>,
 }
 
@@ -333,11 +339,59 @@ async fn list_llm(State(state): State<AppState>) -> Result<Json<Vec<LlmProviderR
     Ok(Json(responses))
 }
 
+/// Validate optional LLM provider config fields (such as `timeout_secs`).
+fn validate_llm_config(config: &mut JsonValue, top_level_timeout_secs: Option<u64>) -> Result<()> {
+    if let Some(secs) = top_level_timeout_secs {
+        if secs == 0 {
+            return Err(Error::Validation(
+                "Invalid timeout_secs: must be a positive integer".into(),
+            ));
+        }
+        if let Some(obj) = config.as_object_mut() {
+            obj.insert("timeout_secs".to_string(), json!(secs));
+        }
+    }
+    if let Some(obj) = config.as_object() {
+        if let Some(val) = obj.get("timeout_secs") {
+            if !val.is_null() {
+                match val.as_u64() {
+                    Some(secs) if secs > 0 => {}
+                    _ => {
+                        return Err(Error::Validation(
+                            "Invalid config.timeout_secs: must be a positive integer".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(val) = obj.get("disable_prompt_caching") {
+            if !val.is_null() && !val.is_boolean() {
+                return Err(Error::Validation(
+                    "Invalid config.disable_prompt_caching: must be a boolean".into(),
+                ));
+            }
+        }
+        if let Some(val) = obj.get("summary_max_tokens") {
+            if !val.is_null() {
+                match val.as_u64() {
+                    Some(n) if n > 0 && n <= u32::MAX as u64 => {}
+                    _ => {
+                        return Err(Error::Validation(
+                            "Invalid config.summary_max_tokens: must be a positive integer".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Create a new LLM provider.
 #[axum::debug_handler]
 async fn create_llm(
     State(state): State<AppState>,
-    Json(req): Json<CreateLlmProviderRequest>,
+    Json(mut req): Json<CreateLlmProviderRequest>,
 ) -> Result<Json<LlmProviderResponse>> {
     // Validate provider name
     let valid_names = [
@@ -346,6 +400,7 @@ async fn create_llm(
         "anthropic",
         "openrouter",
         "claudecode",
+        "ollama",
         "openai_compat",
     ];
     if !valid_names.contains(&req.name.as_str()) {
@@ -354,6 +409,8 @@ async fn create_llm(
             req.name, valid_names
         )));
     }
+
+    validate_llm_config(&mut req.config, req.timeout_secs)?;
 
     let provider = create_llm_provider(
         &state.db,
@@ -446,8 +503,28 @@ async fn get_llm(
 async fn update_llm(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(req): Json<UpdateLlmProviderRequest>,
+    Json(mut req): Json<UpdateLlmProviderRequest>,
 ) -> Result<Json<LlmProviderResponse>> {
+    if let Some(secs) = req.timeout_secs {
+        if secs == 0 {
+            return Err(Error::Validation(
+                "Invalid timeout_secs: must be a positive integer".into(),
+            ));
+        }
+        let mut cfg = match req.config.take() {
+            Some(c) => c,
+            None => get_llm_provider(&state.db, &id)
+                .await?
+                .ok_or_else(|| Error::NotFound(format!("LLM provider not found: {}", id)))?
+                .config_json()
+                .unwrap_or(json!({})),
+        };
+        validate_llm_config(&mut cfg, Some(secs))?;
+        req.config = Some(cfg);
+    } else if let Some(ref mut cfg) = req.config {
+        validate_llm_config(cfg, None)?;
+    }
+
     let provider = update_llm_provider(
         &state.db,
         &id,
@@ -566,7 +643,16 @@ async fn test_llm(
         .model()
         .unwrap_or_else(|| default_model_for_provider(&provider_type_for_cred));
 
-    let client = reqwest::Client::new();
+    let timeout_secs = provider
+        .config_json()
+        .ok()
+        .and_then(|c| c.get("timeout_secs").and_then(|v| v.as_u64()))
+        .filter(|&secs| secs > 0)
+        .unwrap_or_else(|| crate::config::config().llm_request_timeout_secs);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     let start = Instant::now();
 
     // Test based on provider type
@@ -576,6 +662,12 @@ async fn test_llm(
         "anthropic" => test_anthropic_llm(&client, api_key, &model).await,
         "claudecode" => test_claudecode_llm(&client, api_key, &model).await,
         "openrouter" => test_openrouter_llm(&client, api_key, &model).await,
+        "ollama" => {
+            let base_url = provider
+                .endpoint()
+                .unwrap_or_else(|| "http://localhost:11434/v1".to_string());
+            test_openai_compat_llm(&client, &base_url, api_key, &model).await
+        }
         "openai_compat" => {
             let base_url = provider
                 .endpoint()
@@ -1065,6 +1157,7 @@ async fn create_embedding(
     if let Err(e) = state.embeddings.refresh_providers().await {
         warn!(error = %e, "Failed to refresh embedding provider cache");
     }
+    state.index_guard.invalidate_embedding_probe().await;
 
     // Capture borrowed values before moving
     let enabled = provider.is_enabled();
@@ -1173,6 +1266,7 @@ async fn update_embedding(
     if let Err(e) = state.embeddings.refresh_providers().await {
         warn!(error = %e, "Failed to refresh embedding provider cache");
     }
+    state.index_guard.invalidate_embedding_probe().await;
 
     // Capture borrowed values before moving
     let enabled = provider.is_enabled();
@@ -1217,6 +1311,7 @@ async fn delete_embedding(
     if let Err(e) = state.embeddings.refresh_providers().await {
         warn!(error = %e, "Failed to refresh embedding provider cache");
     }
+    state.index_guard.invalidate_embedding_probe().await;
 
     Ok(Json(json!({ "deleted": true })))
 }

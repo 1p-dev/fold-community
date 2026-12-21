@@ -93,6 +93,10 @@ pub struct Config {
     pub embedding: EmbeddingConfig,
     pub auth: AuthConfig,
     pub llm: LlmConfig,
+    /// Default HTTP request timeout for every LLM call, in seconds.
+    /// Configured via `LLM_REQUEST_TIMEOUT_SECS` (default: 120).
+    /// Can be overridden per provider via `timeout_secs` on the LLM provider row.
+    pub llm_request_timeout_secs: u64,
     pub session: SessionConfig,
     pub storage: StorageConfig,
     pub indexing: IndexingConfig,
@@ -247,8 +251,12 @@ pub struct IndexingConfig {
     pub file_watcher_enabled: bool,
     /// Maximum summary LLM calls in flight across all files and project jobs.
     /// A single file or job may use every available slot.
-    /// (default: 6, env: CHUNK_SUMMARY_CONCURRENCY)
+    /// (default: 6, or 1 when every enabled LLM provider is local and unset;
+    /// env: CHUNK_SUMMARY_CONCURRENCY)
     pub chunk_summary_concurrency: usize,
+    /// True when `CHUNK_SUMMARY_CONCURRENCY` was explicitly set in env.
+    /// An explicit value always wins over the local-provider default of 1.
+    pub chunk_summary_concurrency_explicit: bool,
     /// Number of chunks summarised per LLM call (batched prompt with
     /// numbered sections). Cuts per-call overhead roughly by this factor.
     /// (default: 7, env: CHUNK_SUMMARY_BATCH)
@@ -272,11 +280,64 @@ pub struct IndexingConfig {
     pub max_chunk_bytes: usize,
 }
 
+/// Default HTTP request timeout for LLM calls (seconds).
+pub const DEFAULT_LLM_REQUEST_TIMEOUT_SECS: u64 = 120;
+
+/// Default summary LLM concurrency when at least one non-local provider is enabled
+/// (or no LLM provider is configured yet).
+pub const DEFAULT_CHUNK_SUMMARY_CONCURRENCY: usize = 6;
+
 /// Fallback ceiling on the size of a file the indexer will read.
 pub const DEFAULT_MAX_FILE_BYTES: usize = 25 * 1024 * 1024;
 
 /// Fallback ceiling on the size of a single chunk.
 pub const DEFAULT_MAX_CHUNK_BYTES: usize = 16_000;
+
+/// Literal check (with no DNS lookup) for whether an LLM provider is local.
+///
+/// A provider counts as local iff:
+/// - its `provider_type` is `"ollama"` (case-insensitive), or
+/// - its `base_url` parses with a host that is literally `localhost`
+///   (case-insensitive) or a loopback IP literal (`127.0.0.0/8`, `::1`).
+///
+/// Container hostnames (e.g. `http://gateway:18789/v1`) and private IP
+/// literals (`10.x`, `172.16-31.x`, `192.168.x`) are NOT local.
+pub fn is_local_llm_provider(provider_type: &str, base_url: &str) -> bool {
+    if provider_type.eq_ignore_ascii_case("ollama") {
+        return true;
+    }
+    let Ok(parsed) = url::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+/// True when at least one LLM provider is present and every provider is local.
+pub fn all_llm_providers_local(providers: &[LlmProvider]) -> bool {
+    !providers.is_empty()
+        && providers.iter().all(|p| {
+            let pt = p.provider_type.as_deref().unwrap_or(&p.name);
+            is_local_llm_provider(pt, &p.base_url)
+        })
+}
+
+/// Parse `LLM_REQUEST_TIMEOUT_SECS` from an arbitrary lookup (for testing).
+/// Unset, empty, zero, or non-numeric values fall back to
+/// [`DEFAULT_LLM_REQUEST_TIMEOUT_SECS`] (120).
+pub fn parse_llm_request_timeout_secs_from_lookup<F>(lookup: F) -> u64
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup("LLM_REQUEST_TIMEOUT_SECS")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .unwrap_or(DEFAULT_LLM_REQUEST_TIMEOUT_SECS)
+}
 
 /// Resolve a project's index size cap from its stored override.
 ///
@@ -292,26 +353,57 @@ pub fn effective_max_file_bytes(override_bytes: Option<i64>) -> u64 {
 }
 
 impl IndexingConfig {
-    fn from_env() -> Self {
-        Self::from_lookup_with_profile(|key| env::var(key).ok(), use_low_memory_profile())
+    fn from_env_with_local_llm(all_llm_local: bool) -> Self {
+        Self::from_lookup_with_options(
+            |key| env::var(key).ok(),
+            use_low_memory_profile(),
+            all_llm_local,
+        )
     }
 
+    /// Resolve effective summary concurrency given whether every currently
+    /// enabled LLM provider is local. An explicit `CHUNK_SUMMARY_CONCURRENCY`
+    /// always wins; otherwise all-local defaults to 1 and non-local/empty
+    /// defaults to [`DEFAULT_CHUNK_SUMMARY_CONCURRENCY`] (6).
+    pub fn effective_chunk_summary_concurrency(&self, all_llm_local: bool) -> usize {
+        if self.chunk_summary_concurrency_explicit {
+            self.chunk_summary_concurrency.max(1)
+        } else if all_llm_local {
+            1
+        } else {
+            DEFAULT_CHUNK_SUMMARY_CONCURRENCY
+        }
+    }
+
+    #[cfg(test)]
     fn from_lookup<F>(lookup: F) -> Self
     where
         F: FnMut(&str) -> Option<String>,
     {
-        Self::from_lookup_with_profile(lookup, false)
+        Self::from_lookup_with_options(lookup, false, false)
     }
 
-    fn from_lookup_with_profile<F>(mut lookup: F, _low_memory: bool) -> Self
+    #[cfg(test)]
+    fn from_lookup_with_profile<F>(lookup: F, low_memory: bool) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        Self::from_lookup_with_options(lookup, low_memory, false)
+    }
+
+    fn from_lookup_with_options<F>(mut lookup: F, _low_memory: bool, all_llm_local: bool) -> Self
     where
         F: FnMut(&str) -> Option<String>,
     {
         // The low-memory profile previously used 2 files per project and 1
         // summary call per file. Process-wide gates retain the four-file
         // ceiling while allowing a modest increase to six total summary calls.
-        let (default_file_concurrency, default_project_concurrency, default_summary_concurrency) =
-            (4, 2, 6);
+        let (default_file_concurrency, default_project_concurrency) = (4, 2);
+        let default_summary_concurrency = if all_llm_local {
+            1
+        } else {
+            DEFAULT_CHUNK_SUMMARY_CONCURRENCY
+        };
 
         let concurrency_limit = parse_positive_usize(
             lookup_config_value(&mut lookup, "INDEXING_CONCURRENCY", None),
@@ -333,10 +425,16 @@ impl IndexingConfig {
             ),
             true,
         );
-        let chunk_summary_concurrency = parse_positive_usize(
-            lookup_config_value(&mut lookup, "CHUNK_SUMMARY_CONCURRENCY", None),
-            default_summary_concurrency,
-        );
+        let raw_chunk_summary = lookup_config_value(&mut lookup, "CHUNK_SUMMARY_CONCURRENCY", None);
+        let parsed_chunk_summary = raw_chunk_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .and_then(|v| v.parse::<usize>().ok());
+        let chunk_summary_concurrency_explicit = parsed_chunk_summary.is_some();
+        let chunk_summary_concurrency = parsed_chunk_summary
+            .unwrap_or(default_summary_concurrency)
+            .max(1);
         let chunk_summary_batch = parse_positive_usize(
             lookup_config_value(&mut lookup, "CHUNK_SUMMARY_BATCH", None),
             7,
@@ -358,6 +456,7 @@ impl IndexingConfig {
             max_concurrent_indexing,
             file_watcher_enabled,
             chunk_summary_concurrency,
+            chunk_summary_concurrency_explicit,
             chunk_summary_batch,
             min_file_chars,
             max_file_bytes,
@@ -387,6 +486,11 @@ impl Config {
             }
         }
 
+        let llm_providers = Self::parse_llm_providers();
+        let all_llm_local = all_llm_providers_local(&llm_providers);
+        let llm_request_timeout_secs =
+            parse_llm_request_timeout_secs_from_lookup(|key| env::var(key).ok());
+
         Self {
             server: ServerConfig {
                 host: env_or("HOST", "0.0.0.0"),
@@ -409,8 +513,9 @@ impl Config {
                 admin_api_key: env::var("ADMIN_API_KEY").ok(),
             },
             llm: LlmConfig {
-                providers: Self::parse_llm_providers(),
+                providers: llm_providers,
             },
+            llm_request_timeout_secs,
             session: SessionConfig {
                 secret: env::var("SESSION_SECRET").unwrap_or_else(|_| nanoid::nanoid!(32)),
                 max_age_seconds: env_or("SESSION_MAX_AGE", "604800")
@@ -426,7 +531,7 @@ impl Config {
                 fold_path: env_or("FOLD_PATH", "fold"),
                 repos_path: env_or("REPOS_PATH", "/data/repos"),
             },
-            indexing: IndexingConfig::from_env(),
+            indexing: IndexingConfig::from_env_with_local_llm(all_llm_local),
         }
     }
 
@@ -542,22 +647,47 @@ impl Config {
     /// 1. **Legacy shorthand**: `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`,
     ///    `OPENAI_COMPAT_BASE_URL` -- each creates one provider of the named type.
     /// 2. **Dynamic pattern**: `LLM_PROVIDER_{LABEL}_{FIELD}` -- allows multiple providers
-    ///    of the same type with different models/endpoints. Fields:
-    ///    - `TYPE` (required): anthropic, openai, openrouter, openai_compat, gemini
+    ///    of the same type with different models/endpoints. Labels may contain underscores
+    ///    because fields are matched by known suffixes:
+    ///    - `TYPE` (required): anthropic, openai, openrouter, openai_compat, ollama, gemini
     ///    - `BASE_URL`: endpoint URL (defaults based on type)
     ///    - `MODEL`: model name (defaults based on type)
-    ///    - `API_KEY`: authentication key (optional for openai_compat)
+    ///    - `API_KEY`: authentication key (optional for openai_compat / ollama)
     ///    - `PRIORITY`: fallback order, lower = higher priority (default: 10)
+    ///    - `EXTRA_HEADERS`: JSON object of additional HTTP headers
     fn parse_llm_providers() -> Vec<LlmProvider> {
+        Self::parse_llm_providers_from_iter(env::vars())
+    }
+
+    /// Parse LLM providers from an arbitrary key-value iterator (for testing).
+    pub fn parse_llm_providers_from_iter<I>(vars: I) -> Vec<LlmProvider>
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        const LLM_PROVIDER_FIELDS: &[&str] = &[
+            "_EXTRA_HEADERS",
+            "_BASE_URL",
+            "_PRIORITY",
+            "_API_KEY",
+            "_MODEL",
+            "_TYPE",
+        ];
+
+        let env_map: HashMap<String, String> = vars.into_iter().collect();
+        let lookup_non_empty =
+            |key: &str| env_map.get(key).filter(|v| !v.trim().is_empty()).cloned();
+        let lookup_or =
+            |key: &str, default: &str| lookup_non_empty(key).unwrap_or_else(|| default.to_string());
+
         let mut providers = Vec::new();
 
         // Anthropic/Claude (priority 1)
-        if let Ok(api_key) = env::var("ANTHROPIC_API_KEY") {
+        if let Some(api_key) = lookup_non_empty("ANTHROPIC_API_KEY") {
             providers.push(LlmProvider {
                 name: "anthropic".to_string(),
                 provider_type: None,
                 base_url: "https://api.anthropic.com/v1".to_string(),
-                model: env_or("ANTHROPIC_MODEL", "claude-3-5-haiku-20241022"),
+                model: lookup_or("ANTHROPIC_MODEL", "claude-3-5-haiku-20241022"),
                 api_key,
                 priority: 1,
                 extra_headers: None,
@@ -565,16 +695,16 @@ impl Config {
         }
 
         // OpenRouter (priority 2) - disable with OPENROUTER_LLM_ENABLED=false
-        if let Ok(api_key) = env::var("OPENROUTER_API_KEY") {
-            let enabled = env::var("OPENROUTER_LLM_ENABLED")
-                .map(|v| v.to_lowercase() != "false")
+        if let Some(api_key) = lookup_non_empty("OPENROUTER_API_KEY") {
+            let enabled = lookup_non_empty("OPENROUTER_LLM_ENABLED")
+                .map(|v| v.trim().to_lowercase() != "false")
                 .unwrap_or(true);
             if enabled {
                 providers.push(LlmProvider {
                     name: "openrouter".to_string(),
                     provider_type: None,
                     base_url: "https://openrouter.ai/api/v1".to_string(),
-                    model: env_or("OPENROUTER_MODEL", "meta-llama/llama-3-8b-instruct:free"),
+                    model: lookup_or("OPENROUTER_MODEL", "meta-llama/llama-3-8b-instruct:free"),
                     api_key,
                     priority: 2,
                     extra_headers: None,
@@ -583,12 +713,12 @@ impl Config {
         }
 
         // OpenAI (priority 3)
-        if let Ok(api_key) = env::var("OPENAI_API_KEY") {
+        if let Some(api_key) = lookup_non_empty("OPENAI_API_KEY") {
             providers.push(LlmProvider {
                 name: "openai".to_string(),
                 provider_type: None,
                 base_url: "https://api.openai.com/v1".to_string(),
-                model: env_or("OPENAI_MODEL", "gpt-4o-mini"),
+                model: lookup_or("OPENAI_MODEL", "gpt-4o-mini"),
                 api_key,
                 priority: 3,
                 extra_headers: None,
@@ -597,17 +727,18 @@ impl Config {
 
         // OpenAI-compatible / generic v1 endpoint (priority 4)
         // Works with CLI Proxy API, LiteLLM, LocalAI, vLLM, etc.
-        if let Ok(base_url) = env::var("OPENAI_COMPAT_BASE_URL") {
-            let api_key = env::var("OPENAI_COMPAT_API_KEY").unwrap_or_default();
-            let priority = env_or("OPENAI_COMPAT_PRIORITY", "4").parse().unwrap_or(4);
-            let extra_headers = env::var("OPENAI_COMPAT_EXTRA_HEADERS")
-                .ok()
+        if let Some(base_url) = lookup_non_empty("OPENAI_COMPAT_BASE_URL") {
+            let api_key = lookup_non_empty("OPENAI_COMPAT_API_KEY").unwrap_or_default();
+            let priority = lookup_or("OPENAI_COMPAT_PRIORITY", "4")
+                .parse()
+                .unwrap_or(4);
+            let extra_headers = lookup_non_empty("OPENAI_COMPAT_EXTRA_HEADERS")
                 .and_then(|v| serde_json::from_str(&v).ok());
             providers.push(LlmProvider {
                 name: "openai_compat".to_string(),
                 provider_type: Some("openai_compat".to_string()),
-                base_url,
-                model: env_or("OPENAI_COMPAT_MODEL", "default"),
+                base_url: base_url.trim().to_string(),
+                model: lookup_or("OPENAI_COMPAT_MODEL", "default"),
                 api_key,
                 priority,
                 extra_headers,
@@ -615,13 +746,39 @@ impl Config {
         }
 
         // Dynamic providers: LLM_PROVIDER_{LABEL}_{FIELD}
+        // Match known field suffixes so labels may contain underscores
+        // (e.g. LLM_PROVIDER_PLAYER_ONE_TYPE -> label "player_one").
         let mut label_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut label_has_non_empty: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
 
-        for (key, _) in env::vars() {
-            if let Some(rest) = key.strip_prefix("LLM_PROVIDER_") {
-                if let Some(idx) = rest.find('_') {
-                    let label = rest[..idx].to_lowercase();
-                    label_names.insert(label);
+        for (key, value) in &env_map {
+            let Some(rest) = key.strip_prefix("LLM_PROVIDER_") else {
+                continue;
+            };
+            let matched_label = LLM_PROVIDER_FIELDS
+                .iter()
+                .find_map(|suffix| rest.strip_suffix(suffix))
+                .filter(|label| {
+                    !label.is_empty() && !label.starts_with('_') && !label.ends_with('_')
+                });
+
+            match matched_label {
+                Some(raw_label) => {
+                    let label = raw_label.to_lowercase();
+                    label_names.insert(label.clone());
+                    if !value.trim().is_empty() {
+                        label_has_non_empty.insert(label);
+                    }
+                }
+                None => {
+                    if !value.trim().is_empty() {
+                        tracing::warn!(
+                            env_var = %key,
+                            known_fields = ?LLM_PROVIDER_FIELDS,
+                            "Ignoring unrecognised LLM_PROVIDER_* variable (unknown field suffix)"
+                        );
+                    }
                 }
             }
         }
@@ -629,9 +786,17 @@ impl Config {
         for label in label_names {
             let prefix = format!("LLM_PROVIDER_{}_", label.to_uppercase());
 
-            let provider_type = match env::var(format!("{}TYPE", prefix)) {
-                Ok(t) => t.to_lowercase(),
-                Err(_) => continue, // TYPE is required
+            let Some(provider_type) =
+                lookup_non_empty(&format!("{}TYPE", prefix)).map(|t| t.trim().to_lowercase())
+            else {
+                if label_has_non_empty.contains(&label) {
+                    tracing::warn!(
+                        label = %label,
+                        missing_var = %format!("{}TYPE", prefix),
+                        "Skipping incomplete LLM provider: required TYPE variable is missing or empty"
+                    );
+                }
+                continue;
             };
 
             let default_base_url = match provider_type.as_str() {
@@ -639,16 +804,19 @@ impl Config {
                 "anthropic" => "https://api.anthropic.com/v1",
                 "openrouter" => "https://openrouter.ai/api/v1",
                 "openai" => "https://api.openai.com/v1",
+                "ollama" => "http://localhost:11434/v1",
                 _ => "", // openai_compat and others: must provide BASE_URL
             };
 
-            let base_url =
-                env::var(format!("{}BASE_URL", prefix)).unwrap_or(default_base_url.to_string());
+            let base_url = lookup_non_empty(&format!("{}BASE_URL", prefix))
+                .map(|u| u.trim().to_string())
+                .unwrap_or_else(|| default_base_url.to_string());
 
             if base_url.is_empty() {
                 tracing::warn!(
                     label = %label,
                     provider_type = %provider_type,
+                    missing_var = %format!("{}BASE_URL", prefix),
                     "Skipping LLM provider: BASE_URL is required"
                 );
                 continue;
@@ -662,18 +830,29 @@ impl Config {
                 _ => "default",
             };
 
-            let model = env::var(format!("{}MODEL", prefix)).unwrap_or(default_model.to_string());
+            let model = lookup_or(&format!("{}MODEL", prefix), default_model);
 
-            let api_key = env::var(format!("{}API_KEY", prefix)).unwrap_or_default();
+            let api_key = lookup_non_empty(&format!("{}API_KEY", prefix)).unwrap_or_default();
 
-            let priority: u8 = env::var(format!("{}PRIORITY", prefix))
-                .ok()
-                .and_then(|v| v.parse().ok())
+            let priority: u8 = lookup_non_empty(&format!("{}PRIORITY", prefix))
+                .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(10);
 
-            let extra_headers = env::var(format!("{}EXTRA_HEADERS", prefix))
-                .ok()
-                .and_then(|v| serde_json::from_str(&v).ok());
+            let extra_headers =
+                lookup_non_empty(&format!("{}EXTRA_HEADERS", prefix)).and_then(|v| {
+                    match serde_json::from_str(&v) {
+                        Ok(headers) => Some(headers),
+                        Err(err) => {
+                            tracing::warn!(
+                                label = %label,
+                                env_var = %format!("{}EXTRA_HEADERS", prefix),
+                                error = %err,
+                                "Ignoring invalid JSON in LLM provider EXTRA_HEADERS"
+                            );
+                            None
+                        }
+                    }
+                });
 
             providers.push(LlmProvider {
                 name: label,
@@ -702,12 +881,13 @@ impl Config {
     where
         F: Fn(&str) -> Option<String>,
     {
+        let lookup_non_empty = |key: &str| lookup(key).filter(|v| !v.trim().is_empty());
         let lookup_or =
-            |key: &str, default: &str| lookup(key).unwrap_or_else(|| default.to_string());
+            |key: &str, default: &str| lookup_non_empty(key).unwrap_or_else(|| default.to_string());
         let mut providers = Vec::new();
 
         // Gemini embeddings (priority 1 - free tier, good quality)
-        if let Some(api_key) = lookup("GOOGLE_API_KEY") {
+        if let Some(api_key) = lookup_non_empty("GOOGLE_API_KEY") {
             match parse_gemini_embedding_base_url(lookup("GEMINI_EMBEDDING_BASE_URL")) {
                 Ok(base_url) => {
                     providers.push(EmbeddingProvider {
@@ -729,7 +909,7 @@ impl Config {
         }
 
         // OpenAI embeddings (priority 2)
-        if let Some(api_key) = lookup("OPENAI_API_KEY") {
+        if let Some(api_key) = lookup_non_empty("OPENAI_API_KEY") {
             providers.push(EmbeddingProvider {
                 name: "openai".to_string(),
                 base_url: "https://api.openai.com/v1".to_string(),
@@ -742,9 +922,9 @@ impl Config {
 
         // OpenRouter embeddings (priority 3 - OpenAI-compatible)
         // Disable with OPENROUTER_EMBEDDING_ENABLED=false
-        if let Some(api_key) = lookup("OPENROUTER_API_KEY") {
-            let enabled = lookup("OPENROUTER_EMBEDDING_ENABLED")
-                .map(|v| v.to_lowercase() != "false")
+        if let Some(api_key) = lookup_non_empty("OPENROUTER_API_KEY") {
+            let enabled = lookup_non_empty("OPENROUTER_EMBEDDING_ENABLED")
+                .map(|v| v.trim().to_lowercase() != "false")
                 .unwrap_or(true);
             if enabled {
                 providers.push(EmbeddingProvider {
@@ -762,14 +942,14 @@ impl Config {
         }
 
         // Ollama embeddings - local/self-hosted (priority 10 for index, 1 for search)
-        if let Some(ollama_url) = lookup("OLLAMA_URL") {
+        if let Some(ollama_url) = lookup_non_empty("OLLAMA_URL") {
             let priority = lookup_or("OLLAMA_PRIORITY", "10").parse().unwrap_or(10);
             let search_priority = lookup_or("OLLAMA_SEARCH_PRIORITY", "1")
                 .parse()
                 .unwrap_or(1);
             providers.push(EmbeddingProvider {
                 name: "ollama".to_string(),
-                base_url: ollama_url,
+                base_url: ollama_url.trim().to_string(),
                 model: lookup_or("OLLAMA_EMBEDDING_MODEL", "nomic-embed-text:latest"),
                 api_key: String::new(), // No authentication needed
                 priority,
@@ -1072,6 +1252,38 @@ mod tests {
     }
 
     #[test]
+    fn empty_embedding_env_vars_count_as_unset() {
+        let values = HashMap::from([
+            ("GOOGLE_API_KEY", ""),
+            ("OPENAI_API_KEY", "   "),
+            ("OPENROUTER_API_KEY", ""),
+            ("OLLAMA_URL", "  "),
+            ("GEMINI_EMBEDDING_MODEL", ""),
+            ("OLLAMA_EMBEDDING_MODEL", ""),
+        ]);
+        let cfg =
+            Config::parse_embedding_config_from_lookup(|k| values.get(k).map(ToString::to_string));
+        assert!(
+            cfg.providers.is_empty(),
+            "empty env vars must not seed placeholder embedding providers"
+        );
+        assert_eq!(cfg.dimension, 768);
+
+        // Blank model override still falls back to default model when key is set
+        let values_with_key = HashMap::from([
+            ("GOOGLE_API_KEY", "real-key"),
+            ("GEMINI_EMBEDDING_MODEL", "  "),
+            ("OPENROUTER_API_KEY", ""),
+        ]);
+        let cfg = Config::parse_embedding_config_from_lookup(|k| {
+            values_with_key.get(k).map(ToString::to_string)
+        });
+        assert_eq!(cfg.providers.len(), 1);
+        assert_eq!(cfg.providers[0].name, "gemini");
+        assert_eq!(cfg.providers[0].model, "gemini-embedding-001");
+    }
+
+    #[test]
     fn gemini_embedding_base_url_defaults_when_unset_or_blank() {
         for raw in [None, Some(""), Some("   ")] {
             let mut values = HashMap::from([("GOOGLE_API_KEY", "test-key")]);
@@ -1121,6 +1333,233 @@ mod tests {
             assert_eq!(cfg.providers.len(), 1, "raw={raw:?}");
             assert_eq!(cfg.providers[0].base_url, expected, "raw={raw:?}");
         }
+    }
+
+    #[test]
+    fn llm_provider_labels_with_underscores_are_parsed_by_known_suffixes() {
+        let vars = vec![
+            (
+                "LLM_PROVIDER_PLAYER_ONE_TYPE".into(),
+                "openai_compat".into(),
+            ),
+            (
+                "LLM_PROVIDER_PLAYER_ONE_BASE_URL".into(),
+                "http://gateway:18789/v1".into(),
+            ),
+            ("LLM_PROVIDER_PLAYER_ONE_MODEL".into(), "default".into()),
+            ("LLM_PROVIDER_PLAYER_ONE_API_KEY".into(), "p1-secret".into()),
+            ("LLM_PROVIDER_PLAYER_ONE_PRIORITY".into(), "5".into()),
+            (
+                "LLM_PROVIDER_PLAYER_ONE_EXTRA_HEADERS".into(),
+                r#"{"X-Route":"primary"}"#.into(),
+            ),
+            ("LLM_PROVIDER_MY_LOCAL_OLLAMA_TYPE".into(), "ollama".into()),
+            (
+                "LLM_PROVIDER_MY_LOCAL_OLLAMA_MODEL".into(),
+                "qwen2.5:1.5b".into(),
+            ),
+            // Unknown suffix and incomplete provider must be ignored cleanly
+            ("LLM_PROVIDER_BROKEN_URL".into(), "http://bad".into()),
+            (
+                "LLM_PROVIDER_MISSING_TYPE_BASE_URL".into(),
+                "http://no-type".into(),
+            ),
+            // Empty legacy vars must count as unset
+            ("OPENROUTER_API_KEY".into(), "".into()),
+            ("ANTHROPIC_API_KEY".into(), "   ".into()),
+        ];
+
+        let providers = Config::parse_llm_providers_from_iter(vars);
+        assert_eq!(providers.len(), 2);
+
+        let p1 = &providers[0];
+        assert_eq!(p1.name, "player_one");
+        assert_eq!(p1.provider_type.as_deref(), Some("openai_compat"));
+        assert_eq!(p1.base_url, "http://gateway:18789/v1");
+        assert_eq!(p1.model, "default");
+        assert_eq!(p1.api_key, "p1-secret");
+        assert_eq!(p1.priority, 5);
+        assert_eq!(
+            p1.extra_headers
+                .as_ref()
+                .and_then(|h| h.get("X-Route"))
+                .map(String::as_str),
+            Some("primary")
+        );
+
+        let ollama = &providers[1];
+        assert_eq!(ollama.name, "my_local_ollama");
+        assert_eq!(ollama.provider_type.as_deref(), Some("ollama"));
+        assert_eq!(ollama.base_url, "http://localhost:11434/v1");
+        assert_eq!(ollama.model, "qwen2.5:1.5b");
+        assert_eq!(ollama.priority, 10);
+    }
+
+    #[test]
+    fn arc_exact_llm_provider_env_stays_at_default_summary_concurrency_6() {
+        let vars = vec![
+            ("LLM_PROVIDER_ARC_TYPE".into(), "openai_compat".into()),
+            (
+                "LLM_PROVIDER_ARC_BASE_URL".into(),
+                "http://gateway:18789/v1".into(),
+            ),
+        ];
+        let providers = Config::parse_llm_providers_from_iter(vars);
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].name, "arc");
+        assert!(!all_llm_providers_local(&providers));
+        let indexing = IndexingConfig::from_lookup_with_options(
+            |_| None,
+            false,
+            all_llm_providers_local(&providers),
+        );
+        assert_eq!(indexing.chunk_summary_concurrency, 6);
+    }
+
+    #[test]
+    fn llm_request_timeout_secs_defaults_to_120_and_honours_positive_override() {
+        assert_eq!(parse_llm_request_timeout_secs_from_lookup(|_| None), 120);
+        for blank_or_invalid in ["", "   ", "0", "-5", "abc"] {
+            let v = HashMap::from([("LLM_REQUEST_TIMEOUT_SECS", blank_or_invalid)]);
+            assert_eq!(
+                parse_llm_request_timeout_secs_from_lookup(|k| v.get(k).map(ToString::to_string)),
+                120,
+                "value {blank_or_invalid:?} should fall back to 120"
+            );
+        }
+        let v = HashMap::from([("LLM_REQUEST_TIMEOUT_SECS", "300")]);
+        assert_eq!(
+            parse_llm_request_timeout_secs_from_lookup(|k| v.get(k).map(ToString::to_string)),
+            300
+        );
+    }
+
+    #[test]
+    fn local_llm_provider_test_is_literal_without_dns() {
+        // Local providers: ollama type or literal localhost / loopback IP
+        assert!(is_local_llm_provider("ollama", "http://ollama:11434/v1"));
+        assert!(is_local_llm_provider("OLLAMA", "http://remote-host:11434"));
+        assert!(is_local_llm_provider(
+            "openai_compat",
+            "http://localhost:11434/v1"
+        ));
+        assert!(is_local_llm_provider(
+            "openai_compat",
+            "http://LOCALHOST:8080/v1"
+        ));
+        assert!(is_local_llm_provider(
+            "openai_compat",
+            "http://127.0.0.1:11434/v1"
+        ));
+        assert!(is_local_llm_provider(
+            "openai_compat",
+            "http://127.0.1.5:8080/v1"
+        ));
+        assert!(is_local_llm_provider(
+            "openai_compat",
+            "http://[::1]:11434/v1"
+        ));
+
+        // Non-local providers: container hostnames, private IP literals, remote URLs
+        assert!(!is_local_llm_provider(
+            "openai_compat",
+            "http://gateway:18789/v1"
+        ));
+        assert!(!is_local_llm_provider(
+            "openai_compat",
+            "http://10.0.0.5:11434/v1"
+        ));
+        assert!(!is_local_llm_provider(
+            "openai_compat",
+            "http://172.17.0.1:11434/v1"
+        ));
+        assert!(!is_local_llm_provider(
+            "openai_compat",
+            "http://192.168.1.10:11434/v1"
+        ));
+        assert!(!is_local_llm_provider(
+            "openai_compat",
+            "http://localhost.localdomain:11434/v1"
+        ));
+        assert!(!is_local_llm_provider(
+            "openrouter",
+            "https://openrouter.ai/api/v1"
+        ));
+    }
+
+    #[test]
+    fn chunk_summary_concurrency_defaults_to_1_only_when_all_llm_providers_are_local() {
+        // All local + unset -> 1
+        let cfg = IndexingConfig::from_lookup_with_options(|_| None, false, true);
+        assert_eq!(cfg.chunk_summary_concurrency, 1);
+        assert!(!cfg.chunk_summary_concurrency_explicit);
+        assert_eq!(cfg.effective_chunk_summary_concurrency(true), 1);
+        assert_eq!(cfg.effective_chunk_summary_concurrency(false), 6);
+
+        // Explicit value always wins even when all providers are local
+        let values = HashMap::from([("CHUNK_SUMMARY_CONCURRENCY", "4")]);
+        let explicit = IndexingConfig::from_lookup_with_options(
+            |k| values.get(k).map(ToString::to_string),
+            false,
+            true,
+        );
+        assert_eq!(explicit.chunk_summary_concurrency, 4);
+        assert!(explicit.chunk_summary_concurrency_explicit);
+        assert_eq!(explicit.effective_chunk_summary_concurrency(true), 4);
+
+        // Empty CHUNK_SUMMARY_CONCURRENCY counts as unset
+        let empty = HashMap::from([("CHUNK_SUMMARY_CONCURRENCY", "")]);
+        let empty_cfg = IndexingConfig::from_lookup_with_options(
+            |k| empty.get(k).map(ToString::to_string),
+            false,
+            true,
+        );
+        assert_eq!(empty_cfg.chunk_summary_concurrency, 1);
+        assert!(!empty_cfg.chunk_summary_concurrency_explicit);
+
+        // Empty provider list -> not local -> default 6
+        assert!(!all_llm_providers_local(&[]));
+
+        // Mixed local + remote -> not all local -> default 6
+        let mixed = vec![
+            LlmProvider {
+                name: "local".into(),
+                provider_type: Some("ollama".into()),
+                base_url: "http://localhost:11434/v1".into(),
+                model: "qwen2.5:1.5b".into(),
+                api_key: String::new(),
+                priority: 1,
+                extra_headers: None,
+            },
+            LlmProvider {
+                name: "openrouter".into(),
+                provider_type: Some("openrouter".into()),
+                base_url: "https://openrouter.ai/api/v1".into(),
+                model: "anthropic/claude-haiku-4.5".into(),
+                api_key: "sk-test".into(),
+                priority: 2,
+                extra_headers: None,
+            },
+        ];
+        assert!(!all_llm_providers_local(&mixed));
+
+        // Pin Arc's exact gateway provider: container hostname is NOT local -> stays at 6
+        let arc_provider = vec![LlmProvider {
+            name: "arc".into(),
+            provider_type: Some("openai_compat".into()),
+            base_url: "http://gateway:18789/v1".into(),
+            model: "default".into(),
+            api_key: "token".into(),
+            priority: 10,
+            extra_headers: None,
+        }];
+        assert!(!all_llm_providers_local(&arc_provider));
+        let arc_indexing = IndexingConfig::from_lookup_with_options(
+            |_| None,
+            false,
+            all_llm_providers_local(&arc_provider),
+        );
+        assert_eq!(arc_indexing.chunk_summary_concurrency, 6);
     }
 
     #[test]

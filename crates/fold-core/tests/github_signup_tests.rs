@@ -149,6 +149,7 @@ fn test_config_with_vars(vars: Vec<(String, String)>) -> Config {
             admin_api_key: None,
         },
         llm: LlmConfig { providers: vec![] },
+        llm_request_timeout_secs: 120,
         session: SessionConfig {
             secret: "test-session-secret".to_string(),
             max_age_seconds: 3600,
@@ -165,6 +166,7 @@ fn test_config_with_vars(vars: Vec<(String, String)>) -> Config {
             max_concurrent_indexing: 2,
             file_watcher_enabled: false,
             chunk_summary_concurrency: 6,
+            chunk_summary_concurrency_explicit: false,
             chunk_summary_batch: 7,
             min_file_chars: 20,
             max_file_bytes: 25 * 1024 * 1024,

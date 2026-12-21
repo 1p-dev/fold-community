@@ -73,7 +73,14 @@ impl AppState {
             fold_qdrant::QdrantConfig::new(&config.qdrant.url, &config.qdrant.collection_prefix);
         let qdrant = Arc::new(QdrantService::new(&qdrant_config).await?);
         let embeddings = Arc::new(EmbeddingService::new(db.clone(), &config.embedding).await?);
-        let llm = Arc::new(LlmService::new(db.clone(), &config.llm).await?);
+        let llm = Arc::new(
+            LlmService::new_with_timeout(
+                db.clone(),
+                &config.llm,
+                std::time::Duration::from_secs(config.llm_request_timeout_secs),
+            )
+            .await?,
+        );
         // Built before any worker or handler that could start indexing, so
         // every path shares one probe cache (issue #54).
         let index_guard = IndexGuard::new(llm.clone(), embeddings.clone());
@@ -176,7 +183,14 @@ impl AppState {
             fold_qdrant::QdrantConfig::new(&config.qdrant.url, &config.qdrant.collection_prefix);
         let qdrant = Arc::new(QdrantService::new(&qdrant_config).await?);
         let embeddings = Arc::new(EmbeddingService::new(db.clone(), &config.embedding).await?);
-        let llm = Arc::new(LlmService::new(db.clone(), &config.llm).await?);
+        let llm = Arc::new(
+            LlmService::new_with_timeout(
+                db.clone(),
+                &config.llm,
+                std::time::Duration::from_secs(config.llm_request_timeout_secs),
+            )
+            .await?,
+        );
         // Built before any worker or handler that could start indexing, so
         // every path shares one probe cache (issue #54).
         let index_guard = IndexGuard::new(llm.clone(), embeddings.clone());

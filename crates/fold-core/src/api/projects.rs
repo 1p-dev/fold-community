@@ -1690,6 +1690,21 @@ fn project_health_description(status: ProjectHealthStatus) -> &'static str {
     }
 }
 
+/// Format the LLM-unavailable health message. When every credentialed LLM
+/// provider is deferred by an upstream 429 Retry-After, show the deferral
+/// expiry time and provider name; otherwise return the generic description.
+fn llm_unavailable_description(deferral: Option<&crate::services::LlmDeferralInfo>) -> String {
+    match deferral {
+        Some(info) => format!(
+            "deferred until {}, reason 429 from {}",
+            info.until
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            info.provider
+        ),
+        None => project_health_description(ProjectHealthStatus::LlmNotAvailable).to_string(),
+    }
+}
+
 /// Default and maximum page sizes for the unindexed-file list.
 const UNINDEXED_FILES_DEFAULT_LIMIT: u32 = 50;
 const UNINDEXED_FILES_MAX_LIMIT: u32 = 200;
@@ -2000,10 +2015,16 @@ async fn get_project_health(
             description: project_health_description(ProjectHealthStatus::IndexingPaused).into(),
         });
     }
+    let llm_deferral = if !llm_available {
+        state.llm.active_deferral().await
+    } else {
+        None
+    };
+
     if !llm_available {
         issues.push(ProjectHealthIssue {
             status: ProjectHealthStatus::LlmNotAvailable,
-            description: project_health_description(ProjectHealthStatus::LlmNotAvailable).into(),
+            description: llm_unavailable_description(llm_deferral.as_ref()),
         });
     }
     if !semantic_available {
@@ -2094,6 +2115,12 @@ async fn get_project_health(
         },
     };
 
+    let description = if status == ProjectHealthStatus::LlmNotAvailable {
+        llm_unavailable_description(llm_deferral.as_ref())
+    } else {
+        project_health_description(status).into()
+    };
+
     Ok(Json(ProjectHealthResponse {
         project: ProjectHealthIdentity {
             id: project.id,
@@ -2102,7 +2129,7 @@ async fn get_project_health(
         },
         status,
         activity,
-        description: project_health_description(status).into(),
+        description,
         pause,
         queue: ProjectHealthQueue {
             pending,
@@ -6098,6 +6125,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn deferred_llm_health_description_shows_expiry_and_provider() {
+        let until = Utc.with_ymd_and_hms(2026, 12, 20, 16, 30, 0).unwrap();
+        let deferral = crate::services::LlmDeferralInfo {
+            provider: "gateway".to_string(),
+            until,
+        };
+        assert_eq!(
+            llm_unavailable_description(Some(&deferral)),
+            "deferred until 2026-12-20T16:30:00Z, reason 429 from gateway"
+        );
+        assert_eq!(
+            llm_unavailable_description(None),
+            "The language service is unavailable, so indexing cannot continue."
+        );
     }
 
     #[test]
