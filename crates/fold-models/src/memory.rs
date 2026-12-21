@@ -21,7 +21,7 @@ pub const SKIP_MARKER_CONTENT: &str = "(no indexable content)";
 /// `skipped_by_reason` breakdown on project stats, and the healing sweeps.
 /// A file the indexer passes over with no marker at all is invisible — the
 /// project reads as fully indexed when it is not (#43).
-pub const SKIP_MARKER_REASONS: [&str; 5] = [
+pub const SKIP_MARKER_REASONS: [&str; 6] = [
     // Below INDEXING_MIN_FILE_CHARS — no indexable signal.
     "tiny_file",
     // Not valid UTF-8.
@@ -30,6 +30,10 @@ pub const SKIP_MARKER_REASONS: [&str; 5] = [
     "no_chunks",
     // Above the project's max_file_bytes.
     "file_too_large",
+    // Permission denied or otherwise unopenable on disk. Settled skip: the
+    // marker hashes file stat identity (mode, owner, size, mtime), so the
+    // file is retried only when one of those changes.
+    "unreadable",
     // Chunking, summarisation, or embedding failed. Unlike the others this
     // is not a settled state: the marker stores no content hash, so the
     // next pass retries the file instead of trusting the marker.

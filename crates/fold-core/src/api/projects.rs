@@ -815,9 +815,10 @@ pub struct ProjectStatsResponse {
     pub files_skipped: u64,
     /// Skipped-file counts keyed by reason: every entry of
     /// `SKIP_MARKER_REASONS` ("tiny_file", "binary_file", "no_chunks",
-    /// "file_too_large", "index_failed") that the project has at least one
-    /// of. `index_failed` files are retried on the next pass; the rest are
-    /// settled until their bytes change.
+    /// "file_too_large", "unreadable", "index_failed") that the project has at
+    /// least one of. `index_failed` files are retried on the next pass;
+    /// `unreadable` files retry when their mode, owner, size or mtime changes;
+    /// the rest are settled until their bytes change.
     pub skipped_by_reason: std::collections::HashMap<String, u64>,
     /// Files whose rows carry an index_version older than the current
     /// format. Left as is on purpose (rebuilds are opt-in, issue #42);
@@ -1050,22 +1051,27 @@ pub struct UnindexedFileEntry {
     /// Path relative to the project root, forward slashes.
     pub path: String,
     /// Size in bytes when the skip record carries one: $.file_size on
-    /// issue #43 oversize markers, the reported size on client rows.
+    /// oversize and unreadable markers, the reported size on client rows.
     /// Older markers read as null.
     pub size: Option<u64>,
     /// Reason string as recorded. Indexer markers use "tiny_file",
-    /// "binary_file", "no_chunks" and, once issue #43 lands,
-    /// "file_too_large" and "index_failed"; client reports may also use
-    /// "summary_failed", "embedding_failed" and "excluded_by_pattern".
+    /// "binary_file", "no_chunks", "file_too_large", "unreadable" and
+    /// "index_failed"; client reports may also use "summary_failed",
+    /// "embedding_failed" and "excluded_by_pattern".
     pub reason: String,
     /// Failure stage for failed files: an index_failed marker's
     /// failure_stage ("summary", "embedding", "vector_store", "storage",
     /// "other"), or the stage a client-reported reason names. Null for
     /// deliberate skips and stage-less records.
     pub failure_stage: Option<String>,
+    /// Stored error text for `index_failed` and `unreadable` markers (capped
+    /// at 500 characters; relative paths only for unreadable files). Null for
+    /// deliberate skips and client-reported skips.
+    pub error: Option<String>,
     /// True when the next indexing pass retries the file on its own:
     /// index_failed markers store no content hash, so the next pass picks
-    /// the file up again. Settled skips and client reports read false.
+    /// the file up again. Settled skips (`unreadable` included) and client
+    /// reports read false.
     pub transient: bool,
     /// When the file was last seen and left out: the marker's update time,
     /// or when the client reported the skip.
@@ -1130,7 +1136,8 @@ pub struct ProjectIndexHealth {
     /// Distinct files with real indexed rows.
     pub files_indexed: u64,
     /// Files deliberately left out (tiny, binary, no chunks, oversize,
-    /// excluded by pattern, and any reason this build does not know yet).
+    /// unreadable, excluded by pattern, and any reason this build does not
+    /// know yet).
     pub files_skipped: u64,
     /// Files that should be in the index and are not: index_failed
     /// markers, plus client-reported summary_failed, embedding_failed and
@@ -1797,6 +1804,7 @@ pub async fn project_index_health(
         transient: row.origin == "indexer" && crate::db::is_transient_reason(&row.reason),
         reason: row.reason,
         failure_stage: row.failure_stage,
+        error: row.error,
         last_attempt: parse_datetime(&row.last_attempt),
         job_id: row.job_id,
         origin: row.origin,
@@ -5853,6 +5861,94 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(health.verdict, IndexHealthVerdict::Degraded);
+    }
+
+    /// A project whose only unindexed files are settled `unreadable` skips
+    /// reports `files_failed: 0`, counts them under `files_skipped` and
+    /// `unindexed_by_reason["unreadable"]`, keeps `verdict: Healthy`, and
+    /// exposes each row's stored error text with `transient: false`.
+    /// Callers (such as boot reindex triggers reading `files_failed`) see
+    /// nothing failed to re-walk.
+    #[tokio::test]
+    async fn index_health_treats_unreadable_as_settled_skip_with_zero_failures() {
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        crate::db::migrate(&pool).await.unwrap();
+        seed_health_project(&pool, "proj-unreadable").await;
+        seed_health_project(&pool, "proj-failed-err").await;
+
+        sqlx::query(
+            "INSERT INTO memories (id, project_id, type, source, content, file_path, metadata) \
+             VALUES ('m-u1', 'proj-unreadable', 'codebase', 'file', ?, 'notes/a.md', \
+             '{\"content_hash\":\"h1\",\"unreadable\":true,\"file_size\":420,\"error\":\"Failed to open notes/a.md: Permission denied (os error 13)\",\"job_id\":\"job-u1\"}')",
+        )
+        .bind(crate::models::SKIP_MARKER_CONTENT)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO memories (id, project_id, type, source, content, file_path, metadata) \
+             VALUES ('m-u2', 'proj-unreadable', 'codebase', 'file', ?, 'notes/b.md', \
+             '{\"content_hash\":\"h2\",\"unreadable\":true,\"file_size\":88,\"error\":\"Failed to open notes/b.md: Permission denied (os error 13)\",\"job_id\":\"job-u1\"}')",
+        )
+        .bind(crate::models::SKIP_MARKER_CONTENT)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let health = project_index_health(&pool, "proj-unreadable", 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(health.verdict, IndexHealthVerdict::Healthy);
+        assert_eq!(health.files_failed, 0);
+        assert_eq!(health.files_skipped, 2);
+        assert_eq!(health.files_seen, 2);
+        assert_eq!(health.unindexed_by_reason.get("unreadable"), Some(&2));
+        assert!(!health.unindexed_by_reason.contains_key("index_failed"));
+        assert!(health.failed_by_stage.is_empty());
+        assert_eq!(health.unindexed_files.files.len(), 2);
+        let row = &health.unindexed_files.files[0];
+        assert_eq!(row.path, "notes/a.md");
+        assert_eq!(row.size, Some(420));
+        assert_eq!(row.reason, "unreadable");
+        assert_eq!(row.failure_stage, None);
+        assert!(!row.transient);
+        assert_eq!(
+            row.error.as_deref(),
+            Some("Failed to open notes/a.md: Permission denied (os error 13)")
+        );
+        assert_eq!(row.job_id.as_deref(), Some("job-u1"));
+        assert_eq!(row.origin, "indexer");
+
+        // Contrast with an index_failed row: counts as failed, degrades
+        // verdict, transient: true, and also surfaces its stored error text.
+        sqlx::query(
+            "INSERT INTO memories (id, project_id, type, source, content, file_path, metadata) \
+             VALUES ('m-f1', 'proj-failed-err', 'codebase', 'file', ?, 'docs/pushed.md', \
+             '{\"index_failed\":true,\"failure_stage\":\"embedding\",\"error\":\"Embedding error: invalid input\",\"job_id\":\"job-f1\"}')",
+        )
+        .bind(crate::models::SKIP_MARKER_CONTENT)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let failed_health = project_index_health(&pool, "proj-failed-err", 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(failed_health.verdict, IndexHealthVerdict::Degraded);
+        assert_eq!(failed_health.files_failed, 1);
+        assert_eq!(failed_health.files_skipped, 0);
+        assert_eq!(
+            failed_health.unindexed_by_reason.get("index_failed"),
+            Some(&1)
+        );
+        let frow = &failed_health.unindexed_files.files[0];
+        assert_eq!(frow.path, "docs/pushed.md");
+        assert_eq!(frow.reason, "index_failed");
+        assert_eq!(frow.failure_stage.as_deref(), Some("embedding"));
+        assert!(frow.transient);
+        assert_eq!(
+            frow.error.as_deref(),
+            Some("Embedding input rejected by provider")
+        );
     }
 
     /// Issue #51: the last-attempt leg judges the most recent finished

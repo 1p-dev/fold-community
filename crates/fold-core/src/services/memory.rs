@@ -1072,6 +1072,29 @@ Return JSON:
         insert_memory_row(&self.db, &memory).await
     }
 
+    /// Delete a single `source = 'file'` marker row by its deterministic id
+    /// without touching `source = 'agent'` rows or files on disk.
+    ///
+    /// Used when a `fold/*.md` file that previously carried an `unreadable` or
+    /// `index_failed` marker is imported as an agent memory under its
+    /// frontmatter id. Markers carry no Qdrant vector (issue #37), so SQLite
+    /// deletion is complete.
+    pub(crate) async fn delete_file_marker_by_id(
+        &self,
+        project_id: &str,
+        marker_id: &str,
+    ) -> Result<bool> {
+        let res = sqlx::query(
+            "DELETE FROM memories WHERE id = ? AND project_id = ? AND source = 'file' AND content = ?",
+        )
+        .bind(marker_id)
+        .bind(project_id)
+        .bind(SKIP_MARKER_CONTENT)
+        .execute(&self.db)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     /// Paths that currently carry an `index_failed` marker for a project.
     ///
     /// Snapshot taken before an index pass starts (issue #48), so the

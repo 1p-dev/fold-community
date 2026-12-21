@@ -373,12 +373,21 @@ The `errors.issues` array can contain more than one issue. For example, a paused
 
 The health response is safe for ordinary project consumers:
 
-- It does not return provider names, model names, credentials, or raw provider errors.
-- It does not return raw job errors.
-- It reports recent failure counts, the last failure time, stable keys, and consumer-facing descriptions.
+- It does not return provider names, model names, credentials, raw provider error bodies, or absolute host paths.
+- It does not return raw job errors (`last_index_job`, `last_reindex_job`, `heal_history` carry status and counts only).
+- It reports recent failure counts, the last failure time, stable keys, consumer-facing descriptions, and sanitised per-file error classes on `index.unindexed_files.files[].error`.
 - Provider availability is read from current in-memory service state. The health request does not make an outbound provider call.
 
-Use the authorised job log endpoints when an operator needs diagnostic details. Do not attempt to extract a provider identity from a health description.
+Use the authorised job log endpoints when an operator needs full diagnostic details. Do not attempt to extract a provider identity from a health description.
+
+### Index health (`index`)
+
+The `index` block reports per-file indexing state derived from skip markers, client-reported skips, and recent jobs:
+
+- `files_skipped` counts settled skips (`tiny_file`, `binary_file`, `no_chunks`, `file_too_large`, `unreadable`, `excluded_by_pattern`, and any unknown future reason). `unreadable` covers permission-denied or unopenable files; it is non-transient (`transient: false`), does not increment `files_failed`, does not degrade `index.verdict`, and is retried only when the file's mode, owner, size, mtime, Unix ctime, or server process identity changes.
+- `files_failed` counts failed files (`index_failed`, plus client-reported `summary_failed` and `embedding_failed`). Indexer `index_failed` rows are marked `transient: true` and retried on the next pass.
+- `unindexed_by_reason` groups counts across both skips and failures by exact reason string (`tiny_file`, `binary_file`, `no_chunks`, `file_too_large`, `unreadable`, `index_failed`, etc.).
+- Each entry in `unindexed_files.files` carries `path`, `size`, `reason`, `failure_stage`, `error`, `transient`, `last_attempt`, `job_id`, and `origin`. `error` surfaces sanitised per-file error text (up to 500 characters) for `index_failed` and `unreadable` rows: a short error class for provider failures (for example `LLM provider returned 429` or `Embedding input rejected by provider`, never raw provider bodies, credentials, or host paths) and a project-relative filesystem message for `unreadable` rows (for example `Failed to open notes/secret.md: Permission denied (os error 13)`). Deliberate skips and client-reported rows report `error: null`. Job summaries (`last_index_job`, `last_reindex_job`, `heal_history`) carry no error text.
 
 ## Include token usage in health
 

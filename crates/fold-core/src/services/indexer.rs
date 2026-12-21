@@ -293,16 +293,89 @@ pub(crate) fn bounded_embedding_text(chunk: &str, summary: &str, budget: usize) 
     )
 }
 
+/// Seconds and nanoseconds since the Unix epoch for a file's mtime, or
+/// `(0, 0)` when the platform or filesystem does not report one. Only ever
+/// compared with itself, as part of a synthetic stat hash standing in for
+/// unread content.
+fn file_mtime_secs_nanos(metadata: &std::fs::Metadata) -> (i64, u32) {
+    match metadata.modified() {
+        Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+            Err(e) => {
+                let d = e.duration();
+                (-(d.as_secs() as i64), d.subsec_nanos())
+            }
+        },
+        Err(_) => (0, 0),
+    }
+}
+
 /// Seconds since the Unix epoch for a file's mtime, or 0 when the platform
 /// or filesystem does not report one. Only ever compared with itself, as
 /// part of the synthetic hash standing in for unread content.
 fn file_mtime_secs(metadata: &std::fs::Metadata) -> i64 {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    file_mtime_secs_nanos(metadata).0
+}
+
+/// True for filesystem errors that mean this file cannot be opened or read
+/// as things stand and will not heal on its own (permission denied / EACCES
+/// / EPERM, or unsupported filesystem objects). Transient server or race
+/// errors (not found, interrupted, too many open files, I/O errors) stay
+/// ordinary failures so they are retried.
+fn is_unreadable_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+    )
+}
+
+/// Process UID/GID/supplementary-groups string read once from
+/// `/proc/self/status` on Unix (empty on platforms without procfs).
+///
+/// Folded into `unreadable` fingerprints so changing the Fold container's own
+/// UID/GID or group membership invalidates settled `unreadable` markers on
+/// the next pass even though file inode metadata did not change.
+#[cfg(unix)]
+fn process_unix_identity() -> &'static str {
+    static IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    IDENTITY.get_or_init(|| {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .map(|status| {
+                status
+                    .lines()
+                    .filter(|l| {
+                        l.starts_with("Uid:")
+                            || l.starts_with("Gid:")
+                            || l.starts_with("Groups:")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// Unix-specific inode and process fields included in an `unreadable` marker's
+/// synthetic fingerprint.
+#[derive(Debug, Clone, Copy)]
+struct UnixStatFingerprint<'a> {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    ctime_secs: i64,
+    ctime_nanos: i64,
+    process_identity: &'a str,
+}
+
+/// Format the error text stored on an `unreadable` marker. Uses the
+/// project-relative path (never the server's absolute filesystem path) and
+/// bounds the stored length to 500 characters, matching `mark_file_failed`.
+fn unreadable_error_message(op: &str, rel_path: &str, err: &std::io::Error) -> String {
+    format!("Failed to {op} {rel_path}: {err}")
+        .chars()
+        .take(500)
+        .collect()
 }
 
 /// Version of the indexing format (chunking strategy + summary style).
@@ -450,6 +523,10 @@ pub struct IndexerService {
     /// Shared index guard so the summariser gate sees cached probe failures
     /// before spending a provider call.
     guard: Option<IndexGuard>,
+    /// Counts `File::open` attempts in tests so we can prove unchanged
+    /// `unreadable` files are skipped without re-opening them on later passes.
+    #[cfg(test)]
+    open_attempts: Arc<AtomicUsize>,
 }
 
 /// Progress callback for indexing
@@ -788,6 +865,8 @@ impl IndexerService {
             throttle: Arc::new(LlmThrottle::default()),
             job_log_db: None,
             guard: None,
+            #[cfg(test)]
+            open_attempts: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -811,6 +890,8 @@ impl IndexerService {
             throttle: Arc::new(LlmThrottle::default()),
             job_log_db: None,
             guard: None,
+            #[cfg(test)]
+            open_attempts: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -1435,7 +1516,8 @@ impl IndexerService {
                                 // not read as healthy until it is retried
                                 // (#43). Skipped for a provider outage
                                 // above: that says nothing about the file.
-                                self.mark_file_failed(&project, &rel_path, &e).await;
+                                self.mark_file_failed(&project, &rel_path, &e, &job_id)
+                                    .await;
                             }
                             warn!(
                                 file = %file_path.display(),
@@ -1812,6 +1894,11 @@ impl IndexerService {
     ///
     /// `force` re-summarises and re-embeds the file even when its content
     /// hash is unchanged — used for full re-chunks after chunker changes.
+    ///
+    /// On a per-file error (anything other than a provider outage or a path
+    /// validation error), writes the same `index_failed` marker that the
+    /// project walk writes so pushed files that fail are visible in project
+    /// health and counted by issue #48's known-failure rule.
     pub async fn index_file(
         &self,
         file_path: &Path,
@@ -1823,10 +1910,32 @@ impl IndexerService {
         checkpoint: Option<&IndexJobCheckpoint>,
     ) -> Result<bool> {
         let _file_permit = self.acquire_file_slot().await;
-        self.index_file_inner(
-            file_path, project, root, author, force, job_id, checkpoint, None, None, None,
-        )
-        .await
+        let result = self
+            .index_file_inner(
+                file_path, project, root, author, force, job_id, checkpoint, None, None, None,
+            )
+            .await;
+        if let Err(ref e) = result {
+            if !matches!(
+                e,
+                Error::EmbeddingUnavailable(_) | Error::LlmUnavailable(_) | Error::Validation(_)
+            ) {
+                if let Some(rel_path) = Self::plain_relative_path(root, file_path) {
+                    self.mark_file_failed(project, &rel_path, e, job_id).await;
+                }
+            }
+        }
+        result
+    }
+
+    /// Plain relative, forward-slashed path under `root`, or `None` when
+    /// `file_path` is outside `root` or contains traversal segments.
+    fn plain_relative_path(root: &Path, file_path: &Path) -> Option<String> {
+        file_path
+            .strip_prefix(root)
+            .ok()
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .filter(|rel| Self::is_plain_relative_path(rel))
     }
 
     /// Index a single file after the caller has acquired a global file slot.
@@ -1857,17 +1966,12 @@ impl IndexerService {
         // itself is called. A given path that is not a plain relative path
         // under the root (`..`, an absolute path) can only come from a
         // forged or unvalidated queue payload, and stays a loud error.
-        let given_rel = file_path
-            .strip_prefix(root)
-            .ok()
-            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-            .filter(|rel| Self::is_plain_relative_path(rel))
-            .ok_or_else(|| {
-                Error::Validation(format!(
-                    "File is outside the project root: {}",
-                    file_path.display()
-                ))
-            })?;
+        let given_rel = Self::plain_relative_path(root, file_path).ok_or_else(|| {
+            Error::Validation(format!(
+                "File is outside the project root: {}",
+                file_path.display()
+            ))
+        })?;
         if fs::symlink_metadata(file_path)
             .await
             .is_ok_and(|meta| meta.file_type().is_symlink())
@@ -1888,9 +1992,40 @@ impl IndexerService {
                 canonical_root.display()
             )));
         }
-        let canonical_file = fs::canonicalize(file_path).await.map_err(|e| {
-            Error::Internal(format!("Failed to resolve {}: {}", file_path.display(), e))
-        })?;
+        let canonical_file = match fs::canonicalize(file_path).await {
+            Ok(path) => path,
+            Err(e) if is_unreadable_io_error(&e) => {
+                // Only record an unreadable skip when the given relative path
+                // is not excluded by patterns or `.foldignore`, so ignored
+                // files inside an unsearchable directory never leak into health.
+                if Self::is_path_excluded(
+                    &given_rel,
+                    &project.index_patterns_vec(),
+                    &project.effective_ignore_patterns(),
+                ) || Self::is_under_foldignore(&canonical_root, &given_rel).await
+                {
+                    return Ok(false);
+                }
+                let stat = fs::symlink_metadata(file_path).await.ok();
+                self.mark_file_unreadable(
+                    project,
+                    &given_rel,
+                    stat.as_ref(),
+                    &e,
+                    "open",
+                    job_id,
+                    checkpoint,
+                )
+                .await?;
+                return Ok(false);
+            }
+            Err(e) => {
+                return Err(Error::Internal(format!(
+                    "Failed to resolve {}: {}",
+                    given_rel, e
+                )));
+            }
+        };
         if !canonical_file.starts_with(&canonical_root)
             || Self::relative_path(&canonical_root, &canonical_file) != given_rel
         {
@@ -1918,24 +2053,98 @@ impl IndexerService {
             return Ok(false);
         }
 
+        // Generate stable memory ID from path (consistent across machines, survives content changes)
+        let memory_id = Self::path_hash(&project.slug, &rel_path);
+
+        // Stat before opening so a previously settled `unreadable` file whose
+        // mode, owner, size and mtime have not changed is skipped without
+        // calling `File::open` again (one attempt per distinct stat state,
+        // never one per pass). Normal files whose content hash is already
+        // cached skip the DB read; on a cache miss, the fetched state is
+        // reused below so normal files do not pay a second SQLite query.
+        let pre_open_meta = fs::metadata(&canonical_file).await.ok();
+        let mut prefetched_index_state: Option<Option<(Option<String>, Option<u32>)>> = None;
+        if let Some(meta) = pre_open_meta.as_ref().filter(|m| !force && m.is_file()) {
+            let unreadable_hash = Self::unreadable_fingerprint(meta);
+            let cached_hash = {
+                let hashes = self.file_hashes.read().await;
+                hashes
+                    .get(&project.slug)
+                    .and_then(|h| h.get(&rel_path))
+                    .cloned()
+            };
+            match cached_hash {
+                Some(ref h) if h == &unreadable_hash => {
+                    debug!(
+                        file = %rel_path,
+                        "Skipping unchanged unreadable file (cache hit)"
+                    );
+                    return Ok(false);
+                }
+                Some(_) => {}
+                None => {
+                    match self
+                        .memory_service
+                        .get_index_state(&project.id, &memory_id)
+                        .await
+                    {
+                        Ok(Some((Some(existing), _))) if existing == unreadable_hash => {
+                            debug!(
+                                file = %rel_path,
+                                "Skipping unchanged unreadable file (db hit)"
+                            );
+                            let mut hashes = self.file_hashes.write().await;
+                            hashes
+                                .entry(project.slug.clone())
+                                .or_default()
+                                .insert(rel_path, unreadable_hash);
+                            return Ok(false);
+                        }
+                        Ok(state) => {
+                            prefetched_index_state = Some(state);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+
         // Open, then make sure the handle holds the file just checked: a
         // path swapped for a link between the checks above and the open
         // must not hand the indexer another file's bytes. Size, type and
         // identity all come from the open handle.
-        let mut handle = fs::File::open(&canonical_file).await.map_err(|e| {
-            Error::Internal(format!(
-                "Failed to open {}: {}",
-                canonical_file.display(),
-                e
-            ))
-        })?;
-        let metadata = handle.metadata().await.map_err(|e| {
-            Error::Internal(format!(
-                "Failed to stat {}: {}",
-                canonical_file.display(),
-                e
-            ))
-        })?;
+        #[cfg(test)]
+        self.open_attempts.fetch_add(1, Ordering::Relaxed);
+        let mut handle = match fs::File::open(&canonical_file).await {
+            Ok(handle) => handle,
+            Err(e) if is_unreadable_io_error(&e) => {
+                // Re-stat after the failed open so a race where permissions
+                // changed between `pre_open_meta` and `File::open` cannot
+                // record the stale readable fingerprint on the marker.
+                let err_meta = fs::metadata(&canonical_file).await.ok().or(pre_open_meta);
+                self.mark_file_unreadable(
+                    project,
+                    &rel_path,
+                    err_meta.as_ref(),
+                    &e,
+                    "open",
+                    job_id,
+                    checkpoint,
+                )
+                .await?;
+                return Ok(false);
+            }
+            Err(e) => {
+                return Err(Error::Internal(format!(
+                    "Failed to open {}: {}",
+                    rel_path, e
+                )));
+            }
+        };
+        let metadata = handle
+            .metadata()
+            .await
+            .map_err(|e| Error::Internal(format!("Failed to stat {}: {}", rel_path, e)))?;
         if !metadata.is_file()
             || !Self::path_still_leads_to(file_path, &canonical_root, &rel_path, &metadata).await
         {
@@ -1985,18 +2194,31 @@ impl IndexerService {
         // one byte past the cap so a file growing under the reader cannot
         // pull more than that into memory.
         let mut raw = Vec::with_capacity(file_size as usize);
-        tokio::io::AsyncReadExt::read_to_end(
+        if let Err(e) = tokio::io::AsyncReadExt::read_to_end(
             &mut tokio::io::AsyncReadExt::take(&mut handle, max_file_bytes + 1),
             &mut raw,
         )
         .await
-        .map_err(|e| {
-            Error::Internal(format!(
+        {
+            if is_unreadable_io_error(&e) {
+                let err_meta = fs::metadata(&canonical_file).await.ok().or(Some(metadata));
+                self.mark_file_unreadable(
+                    project,
+                    &rel_path,
+                    err_meta.as_ref(),
+                    &e,
+                    "read",
+                    job_id,
+                    checkpoint,
+                )
+                .await?;
+                return Ok(false);
+            }
+            return Err(Error::Internal(format!(
                 "Failed to read {}: {}",
-                canonical_file.display(),
-                e
-            ))
-        })?;
+                rel_path, e
+            )));
+        }
         drop(handle);
 
         // Re-check after reading in case the file grew between stat and read
@@ -2063,7 +2285,6 @@ impl IndexerService {
         let content = match decoded {
             Some(content) => content,
             None => {
-                let memory_id = Self::path_hash(&project.slug, &rel_path);
                 {
                     let hashes = self.file_hashes.read().await;
                     if hashes
@@ -2073,11 +2294,15 @@ impl IndexerService {
                         return Ok(false);
                     }
                 }
-                if let Ok(Some((existing_hash, _))) = self
-                    .memory_service
-                    .get_index_state(&project.id, &memory_id)
-                    .await
-                {
+                let index_state = match prefetched_index_state.take() {
+                    Some(state) => Ok(state),
+                    None => {
+                        self.memory_service
+                            .get_index_state(&project.id, &memory_id)
+                            .await
+                    }
+                };
+                if let Ok(Some((existing_hash, _))) = index_state {
                     if existing_hash.as_deref() == Some(content_hash_value.as_str()) {
                         let mut hashes = self.file_hashes.write().await;
                         hashes
@@ -2123,15 +2348,33 @@ impl IndexerService {
                 .index_fold_memory(&content, &rel_path, project, root, job_id, cancel)
                 .await;
             if result.is_ok() {
+                // Remove any stale `source = 'file'` skip/failure marker written
+                // while this file was unreadable or failed, without touching
+                // `source = 'agent'` rows imported under frontmatter ids.
+                if let Err(e) = self
+                    .memory_service
+                    .delete_file_marker_by_id(&project.id, &memory_id)
+                    .await
+                {
+                    warn!(
+                        file = %rel_path,
+                        error = %e,
+                        "Failed to clear stale file marker for fold memory"
+                    );
+                }
+                {
+                    let mut hashes = self.file_hashes.write().await;
+                    hashes
+                        .entry(project.slug.clone())
+                        .or_default()
+                        .insert(rel_path.clone(), content_hash_value.clone());
+                }
                 Self::record_checkpoint(checkpoint, &rel_path, &content_hash_value).await?;
             }
             return result;
         }
 
         let language = Self::detect_language(&rel_path);
-
-        // Generate stable memory ID from path (consistent across machines, survives content changes)
-        let memory_id = Self::path_hash(&project.slug, &rel_path);
 
         if force {
             debug!(file = %rel_path, "Force mode: bypassing content-hash change detection");
@@ -2152,11 +2395,15 @@ impl IndexerService {
             // (unlike the in-memory cache above). A version mismatch means the
             // chunking or summary format changed since the file was indexed,
             // so it re-indexes even though its content is unchanged.
-            match self
-                .memory_service
-                .get_index_state(&project.id, &memory_id)
-                .await
-            {
+            let index_state = match prefetched_index_state.take() {
+                Some(state) => Ok(state),
+                None => {
+                    self.memory_service
+                        .get_index_state(&project.id, &memory_id)
+                        .await
+                }
+            };
+            match index_state {
                 Ok(Some((existing_hash, stored_version))) => {
                     if existing_hash.as_deref() == Some(content_hash_value.as_str()) {
                         // Rebuilds are opt-in (issue #42): only an explicit
@@ -2559,6 +2806,158 @@ impl IndexerService {
         Ok(())
     }
 
+    /// Pure helper for [`Self::unreadable_fingerprint`] so unit tests can
+    /// verify sensitivity to mode, owner (uid/gid), size, mtime, Unix ctime,
+    /// and process identity directly.
+    fn unreadable_fingerprint_parts(
+        size: u64,
+        mtime_secs: i64,
+        mtime_nanos: u32,
+        unix: Option<UnixStatFingerprint<'_>>,
+        readonly: bool,
+    ) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"unreadable:");
+        hasher.update(size.to_le_bytes());
+        hasher.update(mtime_secs.to_le_bytes());
+        hasher.update(mtime_nanos.to_le_bytes());
+        if let Some(u) = unix {
+            hasher.update(u.mode.to_le_bytes());
+            hasher.update(u.uid.to_le_bytes());
+            hasher.update(u.gid.to_le_bytes());
+            hasher.update(u.ctime_secs.to_le_bytes());
+            hasher.update(u.ctime_nanos.to_le_bytes());
+            hasher.update(u.process_identity.as_bytes());
+        } else {
+            hasher.update([u8::from(readonly)]);
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    /// Synthetic hash standing in for an unreadable file's stat identity.
+    ///
+    /// Covers mode, owner (uid/gid on Unix; readonly flag elsewhere), size,
+    /// mtime (seconds and nanoseconds), Unix ctime (seconds and nanoseconds,
+    /// catching POSIX ACL grants), and the server process's own UID/GID/groups
+    /// (catching container UID changes). Any change invalidates the settled
+    /// `unreadable` skip marker so the next pass tries to open the file again.
+    fn unreadable_fingerprint(metadata: &std::fs::Metadata) -> String {
+        let (mtime_secs, mtime_nanos) = file_mtime_secs_nanos(metadata);
+        #[cfg(unix)]
+        let unix_parts = {
+            use std::os::unix::fs::MetadataExt;
+            Some(UnixStatFingerprint {
+                mode: metadata.mode(),
+                uid: metadata.uid(),
+                gid: metadata.gid(),
+                ctime_secs: metadata.ctime(),
+                ctime_nanos: metadata.ctime_nsec(),
+                process_identity: process_unix_identity(),
+            })
+        };
+        #[cfg(not(unix))]
+        let unix_parts = None;
+        Self::unreadable_fingerprint_parts(
+            metadata.len(),
+            mtime_secs,
+            mtime_nanos,
+            unix_parts,
+            metadata.permissions().readonly(),
+        )
+    }
+
+    #[cfg(test)]
+    fn open_attempts(&self) -> usize {
+        self.open_attempts.load(Ordering::Relaxed)
+    }
+
+    /// Record a file the indexer cannot open or read due to a persistent
+    /// filesystem error (e.g. EACCES / permission denied).
+    ///
+    /// Settled skip (`transient: false` in health): unlike `index_failed`,
+    /// the marker stores a synthetic `content_hash` derived from the file's
+    /// mode, owner, size and mtime (`unreadable_fingerprint`). Subsequent
+    /// passes skip the file before calling `File::open` until one of those
+    /// stat fields changes (such as `chmod` or `chown`), at which point the
+    /// next pass retries and indexes it.
+    #[allow(clippy::too_many_arguments)]
+    async fn mark_file_unreadable(
+        &self,
+        project: &Project,
+        rel_path: &str,
+        stat: Option<&std::fs::Metadata>,
+        error: &std::io::Error,
+        op: &str,
+        job_id: &str,
+        checkpoint: Option<&IndexJobCheckpoint>,
+    ) -> Result<()> {
+        let content_hash_value = match stat {
+            Some(meta) => Self::unreadable_fingerprint(meta),
+            None => {
+                let mut hasher = Sha256::new();
+                hasher.update(b"unreadable:no_stat:");
+                hasher.update(error.to_string().as_bytes());
+                #[cfg(unix)]
+                hasher.update(process_unix_identity().as_bytes());
+                hex::encode(hasher.finalize())
+            }
+        };
+        let memory_id = Self::path_hash(&project.slug, rel_path);
+
+        // Unchanged since the last pass (e.g. a force pass over a file that
+        // is still unreadable): leave the existing marker alone rather than
+        // rewriting it on every scan.
+        {
+            let hashes = self.file_hashes.read().await;
+            if hashes
+                .get(&project.slug)
+                .is_some_and(|h| h.get(rel_path) == Some(&content_hash_value))
+            {
+                return Ok(());
+            }
+        }
+        if let Ok(Some((existing_hash, _))) = self
+            .memory_service
+            .get_index_state(&project.id, &memory_id)
+            .await
+        {
+            if existing_hash.as_deref() == Some(content_hash_value.as_str()) {
+                let mut hashes = self.file_hashes.write().await;
+                hashes
+                    .entry(project.slug.clone())
+                    .or_default()
+                    .insert(rel_path.to_string(), content_hash_value);
+                return Ok(());
+            }
+        }
+
+        let error_text = unreadable_error_message(op, rel_path, error);
+        warn!(
+            file = %rel_path,
+            error = %error_text,
+            "File is unreadable, recording it as a settled skip"
+        );
+        let mut extra: Vec<(&str, serde_json::Value)> =
+            vec![("error", serde_json::Value::String(error_text))];
+        if let Some(meta) = stat {
+            extra.push(("file_size", serde_json::json!(meta.len())));
+        }
+        if !job_id.is_empty() {
+            extra.push(("job_id", serde_json::json!(job_id)));
+        }
+        self.write_skip_marker(
+            project,
+            &memory_id,
+            rel_path,
+            &content_hash_value,
+            "unreadable",
+            &extra,
+        )
+        .await;
+        Self::record_checkpoint(checkpoint, rel_path, &content_hash_value).await?;
+        Ok(())
+    }
+
     /// SHA-256 of an open file, read in fixed-size blocks on the blocking
     /// pool: the same hash `content_hash` gives the decoded text (a UTF-8
     /// string's bytes are the file's bytes) and the binary marker gives
@@ -2600,8 +2999,10 @@ impl IndexerService {
     /// question. It is excluded from search (it holds no content), and it
     /// is replaced by the real memories as soon as a pass succeeds.
     ///
-    /// Not written for [`Error::EmbeddingUnavailable`]: that means the
-    /// provider is down, not that the file is bad. Those files must be left
+    /// Not written for [`Error::EmbeddingUnavailable`] or
+    /// [`Error::LlmUnavailable`]: those mean the provider is down, not that
+    /// the file is bad. Those files must be left exactly as they were for the
+    /// retry, and the job pauses until recovery.
     /// exactly as they were for the retry, and the walk stops anyway.
     ///
     /// Durability (issue #48): once written, the marker survives the start
@@ -2609,7 +3010,16 @@ impl IndexerService {
     /// resolution replaces it: the real rows upsert over its id on
     /// success, and this function rewrites it (same id, upsert) on another
     /// failure.
-    async fn mark_file_failed(&self, project: &Project, rel_path: &str, error: &Error) {
+    async fn mark_file_failed(
+        &self,
+        project: &Project,
+        rel_path: &str,
+        error: &Error,
+        job_id: &str,
+    ) {
+        if let Some(hashes) = self.file_hashes.write().await.get_mut(&project.slug) {
+            hashes.remove(rel_path);
+        }
         let memory_id = Self::path_hash(&project.slug, rel_path);
         let mut metadata = HashMap::new();
         metadata.insert("index_failed".to_string(), serde_json::Value::Bool(true));
@@ -2619,12 +3029,21 @@ impl IndexerService {
         );
         metadata.insert(
             "error".to_string(),
-            serde_json::Value::String(error.to_string().chars().take(500).collect()),
+            serde_json::Value::String(crate::db::sanitise_index_error(
+                error,
+                project.root_path.as_deref(),
+            )),
         );
         metadata.insert(
             "failed_at".to_string(),
             serde_json::Value::String(Utc::now().to_rfc3339()),
         );
+        if !job_id.is_empty() {
+            metadata.insert(
+                "job_id".to_string(),
+                serde_json::Value::String(job_id.to_string()),
+            );
+        }
         if let Err(e) = self
             .memory_service
             .add_index_skip_marker(&project.id, &memory_id, rel_path, metadata)
@@ -4273,6 +4692,1034 @@ mod tests {
         assert!(!embeddings.is_in_error_state().await);
         assert!(embeddings.get_error_info().await.is_none());
         assert!(embeddings.is_available().await);
+
+        server.abort();
+    }
+
+    // ── Unreadable files (settled skip) and single-file failure markers ──
+
+    #[test]
+    fn unreadable_io_error_classification_matches_persistent_open_errors() {
+        assert!(is_unreadable_io_error(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied",
+        )));
+        assert!(is_unreadable_io_error(&std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unsupported",
+        )));
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::Other,
+        ] {
+            assert!(
+                !is_unreadable_io_error(&std::io::Error::new(kind, "transient")),
+                "{kind:?} must remain retryable"
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_fingerprint_changes_on_mode_owner_size_or_mtime() {
+        let base_unix = UnixStatFingerprint {
+            mode: 0o100000,
+            uid: 1000,
+            gid: 1000,
+            ctime_secs: 1_700_000_000,
+            ctime_nanos: 123,
+            process_identity: "Uid:\t999\t999\t999\t999",
+        };
+        let base = IndexerService::unreadable_fingerprint_parts(
+            100,
+            1_700_000_000,
+            500,
+            Some(base_unix),
+            false,
+        );
+        let same = IndexerService::unreadable_fingerprint_parts(
+            100,
+            1_700_000_000,
+            500,
+            Some(base_unix),
+            false,
+        );
+        assert_eq!(base, same);
+
+        // Size change
+        assert_ne!(
+            base,
+            IndexerService::unreadable_fingerprint_parts(
+                101,
+                1_700_000_000,
+                500,
+                Some(base_unix),
+                false,
+            )
+        );
+        // Mtime seconds change
+        assert_ne!(
+            base,
+            IndexerService::unreadable_fingerprint_parts(
+                100,
+                1_700_000_001,
+                500,
+                Some(base_unix),
+                false,
+            )
+        );
+        // Mtime nanos change
+        assert_ne!(
+            base,
+            IndexerService::unreadable_fingerprint_parts(
+                100,
+                1_700_000_000,
+                501,
+                Some(base_unix),
+                false,
+            )
+        );
+        // Mode change
+        assert_ne!(
+            base,
+            IndexerService::unreadable_fingerprint_parts(
+                100,
+                1_700_000_000,
+                500,
+                Some(UnixStatFingerprint {
+                    mode: 0o100644,
+                    ..base_unix
+                }),
+                false,
+            )
+        );
+        // Owner uid change
+        assert_ne!(
+            base,
+            IndexerService::unreadable_fingerprint_parts(
+                100,
+                1_700_000_000,
+                500,
+                Some(UnixStatFingerprint {
+                    uid: 999,
+                    ..base_unix
+                }),
+                false,
+            )
+        );
+        // Owner gid change
+        assert_ne!(
+            base,
+            IndexerService::unreadable_fingerprint_parts(
+                100,
+                1_700_000_000,
+                500,
+                Some(UnixStatFingerprint {
+                    gid: 999,
+                    ..base_unix
+                }),
+                false,
+            )
+        );
+        // Unix ctime change (e.g. POSIX ACL grant via setfacl)
+        assert_ne!(
+            base,
+            IndexerService::unreadable_fingerprint_parts(
+                100,
+                1_700_000_000,
+                500,
+                Some(UnixStatFingerprint {
+                    ctime_secs: 1_700_000_001,
+                    ..base_unix
+                }),
+                false,
+            )
+        );
+        assert_ne!(
+            base,
+            IndexerService::unreadable_fingerprint_parts(
+                100,
+                1_700_000_000,
+                500,
+                Some(UnixStatFingerprint {
+                    ctime_nanos: 124,
+                    ..base_unix
+                }),
+                false,
+            )
+        );
+        // Server process UID/GID change (e.g. container uid 999 -> 1000)
+        assert_ne!(
+            base,
+            IndexerService::unreadable_fingerprint_parts(
+                100,
+                1_700_000_000,
+                500,
+                Some(UnixStatFingerprint {
+                    process_identity: "Uid:\t1000\t1000\t1000\t1000",
+                    ..base_unix
+                }),
+                false,
+            )
+        );
+
+        // Real filesystem metadata check (size, mtime, and Unix mode).
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("probe.md");
+        std::fs::write(&file, "initial content").unwrap();
+        let fp1 = IndexerService::unreadable_fingerprint(&std::fs::metadata(&file).unwrap());
+        let fp2 = IndexerService::unreadable_fingerprint(&std::fs::metadata(&file).unwrap());
+        assert_eq!(fp1, fp2);
+
+        std::fs::write(&file, "initial content extended").unwrap();
+        let fp_size = IndexerService::unreadable_fingerprint(&std::fs::metadata(&file).unwrap());
+        assert_ne!(fp1, fp_size);
+
+        let f = std::fs::File::options().write(true).open(&file).unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+            .unwrap();
+        drop(f);
+        let fp_mtime = IndexerService::unreadable_fingerprint(&std::fs::metadata(&file).unwrap());
+        assert_ne!(fp_size, fp_mtime);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let fp_mode =
+                IndexerService::unreadable_fingerprint(&std::fs::metadata(&file).unwrap());
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_ne!(fp_mtime, fp_mode);
+        }
+    }
+
+    async fn build_stub_indexer(
+        project_id: &str,
+        root: &str,
+        embed_ok: bool,
+    ) -> (DbPool, IndexerService, Project, tokio::task::JoinHandle<()>) {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use serde_json::json;
+
+        let db = crate::db::init_pool(":memory:").await.unwrap();
+        crate::db::migrate(&db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO projects (id, slug, name, provider, root_path) VALUES (?, ?, ?, 'local', ?)",
+        )
+        .bind(project_id)
+        .bind(project_id)
+        .bind(project_id)
+        .bind(root)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let app = if embed_ok {
+            Router::new().route(
+                "/embeddings",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "data": [{"embedding": vec![0.1_f32; 768], "index": 0}]
+                        })),
+                    )
+                }),
+            )
+        } else {
+            Router::new().route(
+                "/embeddings",
+                post(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": {
+                                "message": "Invalid 'input': rejected by embedding provider",
+                                "type": "invalid_request_error"
+                            }
+                        })),
+                    )
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let embeddings = Arc::new(
+            crate::services::EmbeddingService::from_config(&crate::config::EmbeddingConfig {
+                providers: vec![crate::config::EmbeddingProvider {
+                    name: "openai".to_string(),
+                    base_url: format!("http://{address}"),
+                    model: "text-embedding-3-small".to_string(),
+                    api_key: "test-key".to_string(),
+                    priority: 1,
+                    search_priority: None,
+                }],
+                dimension: 768,
+            })
+            .unwrap(),
+        );
+        let llm = Arc::new(crate::services::LlmService::from_config(
+            &crate::config::LlmConfig {
+                providers: vec![crate::config::LlmProvider {
+                    name: "test".to_string(),
+                    provider_type: Some("openai_compat".to_string()),
+                    base_url: "http://127.0.0.1:9".to_string(),
+                    model: "test".to_string(),
+                    api_key: "unused".to_string(),
+                    priority: 1,
+                    extra_headers: None,
+                }],
+            },
+        ));
+        let qdrant = Arc::new(
+            crate::services::QdrantService::new_stub_store(&fold_qdrant::QdrantConfig::new(
+                "http://127.0.0.1:1",
+                "test_unreadable_",
+            ))
+            .unwrap(),
+        );
+        let memory = MemoryService::new(
+            db.clone(),
+            qdrant,
+            embeddings,
+            llm.clone(),
+            Arc::new(FoldStorageService::new()),
+        );
+        let indexer = IndexerService::new(memory, llm);
+        let mut project = Project::new(project_id.to_string());
+        project.id = project_id.to_string();
+        project.slug = project_id.to_string();
+        project.root_path = Some(root.to_string());
+        (db, indexer, project, server)
+    }
+
+    /// A mode-000 file becomes a settled `unreadable` skip: repeated passes
+    /// (even with a cleared hash cache, as a full reindex or restart runs)
+    /// make ONE open attempt, not one per pass; changing permissions to
+    /// another unreadable mode retries once and re-settles; `chmod`-ing it
+    /// readable makes the next pass index it and clear the skip marker.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_mode_000_file_attempts_once_and_reindexes_after_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePerms(PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret_path = dir.path().join("secret.md");
+        let content =
+            "A single-line secret note long enough to pass the minimum character threshold cleanly.";
+        std::fs::write(&secret_path, content).unwrap();
+        let _guard = RestorePerms(secret_path.clone());
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Skip only if the test runner has CAP_DAC_OVERRIDE (e.g. uid 0),
+        // where the kernel lets mode-000 files be opened.
+        if std::fs::File::open(&secret_path).is_ok() {
+            return;
+        }
+
+        let root = dir.path().to_string_lossy().to_string();
+        let (db, indexer, project, server) = build_stub_indexer("proj-u000", &root, true).await;
+
+        // Pass 1: attempts open once, hits EACCES, writes settled unreadable marker.
+        let r1 = indexer
+            .index_project(&project, None, None, None, false, "job-u1", None)
+            .await
+            .unwrap();
+        assert_eq!(r1.errors, 0);
+        assert_eq!(r1.indexed_files, 0);
+        assert_eq!(r1.skipped_files, 1);
+        assert_eq!(indexer.open_attempts(), 1);
+
+        assert!(
+            crate::db::list_index_failed_paths(&db, "proj-u000")
+                .await
+                .unwrap()
+                .is_empty(),
+            "unreadable must not count as index_failed"
+        );
+        let rows = crate::db::list_unindexed_files(&db, "proj-u000", 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, "secret.md");
+        assert_eq!(rows[0].reason, "unreadable");
+        assert_eq!(rows[0].failure_stage, None);
+        assert_eq!(rows[0].size_bytes, Some(content.len() as i64));
+        assert_eq!(rows[0].job_id.as_deref(), Some("job-u1"));
+        let err_text = rows[0].error.as_deref().expect("error text stored");
+        assert!(
+            err_text.starts_with("Failed to open secret.md: "),
+            "unexpected error text: {err_text}"
+        );
+        assert!(
+            !err_text.contains(&root),
+            "error text must not leak host root path: {err_text}"
+        );
+
+        // Pass 2 (cold cache, simulating restart / reindex_repo): zero new open attempts.
+        indexer.clear_cache(&project.slug).await;
+        let r2 = indexer
+            .index_project(&project, None, None, None, false, "job-u2", None)
+            .await
+            .unwrap();
+        assert_eq!(r2.errors, 0);
+        assert_eq!(r2.skipped_files, 1);
+        assert_eq!(
+            indexer.open_attempts(),
+            1,
+            "unchanged mode-000 file must not be re-opened on repeated passes"
+        );
+
+        // Pass 3 (hot cache): still zero new open attempts.
+        let r3 = indexer
+            .index_project(&project, None, None, None, false, "job-u3", None)
+            .await
+            .unwrap();
+        assert_eq!(r3.errors, 0);
+        assert_eq!(r3.skipped_files, 1);
+        assert_eq!(indexer.open_attempts(), 1);
+
+        // Mode changes to another unreadable mode (0o200 write-only):
+        // fingerprint changes -> one new open attempt, then settles again.
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        indexer.clear_cache(&project.slug).await;
+        let r4 = indexer
+            .index_project(&project, None, None, None, false, "job-u4", None)
+            .await
+            .unwrap();
+        assert_eq!(r4.errors, 0);
+        assert_eq!(r4.skipped_files, 1);
+        assert_eq!(indexer.open_attempts(), 2);
+
+        let r5 = indexer
+            .index_project(&project, None, None, None, false, "job-u5", None)
+            .await
+            .unwrap();
+        assert_eq!(r5.errors, 0);
+        assert_eq!(r5.skipped_files, 1);
+        assert_eq!(indexer.open_attempts(), 2);
+
+        // Chmod back to readable: next pass opens and indexes the file,
+        // clearing the unreadable marker.
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let r6 = indexer
+            .index_project(&project, None, None, None, false, "job-u6", None)
+            .await
+            .unwrap();
+        assert_eq!(r6.errors, 0);
+        assert_eq!(r6.indexed_files, 1);
+        assert_eq!(r6.skipped_files, 0);
+        assert_eq!(indexer.open_attempts(), 3);
+        assert!(
+            crate::db::list_unindexed_files(&db, "proj-u000", 10, 0)
+                .await
+                .unwrap()
+                .is_empty(),
+            "indexing the file must clear its unreadable marker"
+        );
+        assert_eq!(
+            crate::db::count_indexed_files(&db, "proj-u000")
+                .await
+                .unwrap(),
+            1
+        );
+
+        server.abort();
+    }
+
+    /// Upgrading from an older build whose permission-denied files carried
+    /// `index_failed` markers replaces them in place with settled `unreadable`
+    /// markers on the next pass, clearing `files_failed` to zero.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prior_index_failed_marker_transitions_to_unreadable_on_eacces() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePerms(PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret_path = dir.path().join("legacy.md");
+        std::fs::write(
+            &secret_path,
+            "Legacy permission-denied note content for transition test.",
+        )
+        .unwrap();
+        let _guard = RestorePerms(secret_path.clone());
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&secret_path).is_ok() {
+            return;
+        }
+
+        let root = dir.path().to_string_lossy().to_string();
+        let (db, indexer, project, server) = build_stub_indexer("proj-legacy", &root, true).await;
+
+        // Seed an older index_failed marker (no content_hash) under the
+        // deterministic path id, matching what prior releases wrote.
+        let marker_id = IndexerService::path_hash(&project.slug, "legacy.md");
+        sqlx::query(
+            "INSERT INTO memories (id, project_id, type, source, content, file_path, metadata) \
+             VALUES (?, 'proj-legacy', 'codebase', 'file', ?, 'legacy.md', \
+             '{\"index_failed\":true,\"failure_stage\":\"other\",\"error\":\"old permission denied\"}')",
+        )
+        .bind(&marker_id)
+        .bind(crate::models::SKIP_MARKER_CONTENT)
+        .execute(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::db::list_index_failed_paths(&db, "proj-legacy")
+                .await
+                .unwrap(),
+            vec!["legacy.md".to_string()]
+        );
+
+        let r1 = indexer
+            .index_project(&project, None, None, None, false, "job-t1", None)
+            .await
+            .unwrap();
+        assert_eq!(r1.errors, 0);
+        assert_eq!(r1.skipped_files, 1);
+        assert!(crate::db::list_index_failed_paths(&db, "proj-legacy")
+            .await
+            .unwrap()
+            .is_empty());
+
+        let rows = crate::db::list_unindexed_files(&db, "proj-legacy", 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].reason, "unreadable");
+
+        // Second pass makes no further open attempt.
+        indexer.clear_cache(&project.slug).await;
+        let _ = indexer
+            .index_project(&project, None, None, None, false, "job-t2", None)
+            .await
+            .unwrap();
+        assert_eq!(indexer.open_attempts(), 1);
+
+        server.abort();
+    }
+
+    /// The single-file path (`index_file`, used by push/notify-changes jobs)
+    /// writes the same `index_failed` marker as the project walk, surfaces
+    /// its error text in health queries, and feeds issue #48's known-failure
+    /// snapshot on later passes. Path validation errors write no marker.
+    #[tokio::test]
+    async fn single_file_index_failure_writes_marker_visible_in_health_with_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("pushed.md");
+        std::fs::write(
+            &file_path,
+            "A pushed single-line note whose embedding call will be rejected by the stub.",
+        )
+        .unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let (db, indexer, project, server) = build_stub_indexer("proj-push", &root, false).await;
+
+        let err = indexer
+            .index_file(
+                &file_path,
+                &project,
+                dir.path(),
+                Some("system"),
+                false,
+                "job-push-1",
+                None,
+            )
+            .await
+            .expect_err("400 embedding rejection must return Err");
+        assert!(matches!(err, Error::Embedding(_)));
+
+        // Marker is recorded and visible in health with its error text.
+        assert_eq!(
+            crate::db::list_index_failed_paths(&db, "proj-push")
+                .await
+                .unwrap(),
+            vec!["pushed.md".to_string()]
+        );
+        let rows = crate::db::list_unindexed_files(&db, "proj-push", 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, "pushed.md");
+        assert_eq!(rows[0].reason, "index_failed");
+        assert_eq!(rows[0].failure_stage.as_deref(), Some("embedding"));
+        assert_eq!(rows[0].job_id.as_deref(), Some("job-push-1"));
+        assert_eq!(
+            rows[0].error.as_deref(),
+            Some("Embedding input rejected by provider"),
+            "expected sanitised error class in health row, got {:?}",
+            rows[0].error
+        );
+        // Raw upstream error body must not be stored in marker metadata.
+        let stored_meta: String = sqlx::query_scalar(
+            "SELECT metadata FROM memories WHERE project_id = 'proj-push' AND file_path = 'pushed.md'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(
+            !stored_meta.contains("rejected by embedding provider"),
+            "marker metadata must store sanitised error, not raw upstream body: {stored_meta}"
+        );
+
+        // Issue #48 semantics: a subsequent project walk sees the marker
+        // written by the push route as previously known, so it completes
+        // instead of failing the job into retries.
+        let walk = indexer
+            .index_project(&project, None, None, None, false, "job-walk-2", None)
+            .await
+            .unwrap();
+        assert_eq!(walk.errors, 1);
+        assert_eq!(walk.errors_previously_known, 1);
+        assert!(walk.only_known_failures());
+        assert!(!walk.errors_should_fail_job());
+
+        // Path outside root (Error::Validation) must not leave any marker.
+        let outside = dir.path().join("../outside.md");
+        let outside_err = indexer
+            .index_file(
+                &outside,
+                &project,
+                dir.path(),
+                Some("system"),
+                false,
+                "job-push-2",
+                None,
+            )
+            .await
+            .expect_err("path traversal must fail validation");
+        assert!(matches!(outside_err, Error::Validation(_)));
+        assert_eq!(
+            crate::db::list_unindexed_files(&db, "proj-push", 10, 0)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        server.abort();
+    }
+
+    /// A pushed file inside a mode-000 (unsearchable) directory fails at
+    /// `fs::canonicalize` with `PermissionDenied` and is recorded as a settled
+    /// `unreadable` skip rather than `index_failed`, then indexes once the
+    /// directory becomes traversable again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_parent_directory_canonicalize_records_unreadable_skip() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreDirPerms(PathBuf);
+        impl Drop for RestoreDirPerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let locked_dir = dir.path().join("private");
+        std::fs::create_dir(&locked_dir).unwrap();
+        let file_path = locked_dir.join("note.md");
+        std::fs::write(
+            &file_path,
+            "A single-line note inside a directory whose execute bit will be stripped.",
+        )
+        .unwrap();
+        let _guard = RestoreDirPerms(locked_dir.clone());
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        if std::fs::canonicalize(&file_path).is_ok() {
+            return;
+        }
+
+        let root = dir.path().to_string_lossy().to_string();
+        let (db, indexer, project, server) = build_stub_indexer("proj-dir-perm", &root, true).await;
+
+        let indexed = indexer
+            .index_file(
+                &file_path,
+                &project,
+                dir.path(),
+                Some("system"),
+                false,
+                "job-dir-1",
+                None,
+            )
+            .await
+            .expect("canonicalize PermissionDenied must settle as unreadable, not Err");
+        assert!(!indexed);
+        assert!(crate::db::list_index_failed_paths(&db, "proj-dir-perm")
+            .await
+            .unwrap()
+            .is_empty());
+        let rows = crate::db::list_unindexed_files(&db, "proj-dir-perm", 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, "private/note.md");
+        assert_eq!(rows[0].reason, "unreadable");
+        assert!(rows[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("Failed to open private/note.md: ")));
+
+        // Restoring directory permissions allows the next push to index it.
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let indexed = indexer
+            .index_file(
+                &file_path,
+                &project,
+                dir.path(),
+                Some("system"),
+                false,
+                "job-dir-2",
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(indexed);
+        assert!(crate::db::list_unindexed_files(&db, "proj-dir-perm", 10, 0)
+            .await
+            .unwrap()
+            .is_empty());
+
+        server.abort();
+    }
+
+    /// A `fold/*.md` file that carried a `source = 'file'` `unreadable` marker
+    /// clears that stale marker once `chmod`-ed readable and imported as a
+    /// `source = 'agent'` memory, without deleting the agent memory row.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fold_memory_clears_stale_unreadable_marker_on_import() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePerms(PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let fold_dir = dir.path().join("fold");
+        std::fs::create_dir(&fold_dir).unwrap();
+        let mem_path = fold_dir.join("decision.md");
+        let md = "---\nid: agent-mem-1\ntitle: Decision Note\nmemory_type: decision\ntags:\n  - architecture\ncreated_at: 2026-12-20T00:00:00Z\nupdated_at: 2026-12-20T00:00:00Z\n---\n\nAlways clear stale file skip markers when importing fold memories.\n";
+        std::fs::write(&mem_path, md).unwrap();
+        let _guard = RestorePerms(mem_path.clone());
+        std::fs::set_permissions(&mem_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&mem_path).is_ok() {
+            return;
+        }
+
+        let root = dir.path().to_string_lossy().to_string();
+        let db = crate::db::init_pool(":memory:").await.unwrap();
+        crate::db::migrate(&db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO projects (id, slug, name, provider, root_path) VALUES ('proj-fold-md', 'proj-fold-md', 'Fold MD', 'local', ?)",
+        )
+        .bind(&root)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let app = Router::new()
+            .route(
+                "/embeddings",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({"data": [{"embedding": vec![0.1_f32; 768], "index": 0}]})),
+                    )
+                }),
+            )
+            .route(
+                "/chat/completions",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "choices": [{
+                                "message": {
+                                    "content": "{\"keywords\":[\"markers\"],\"tags\":[\"architecture\"],\"context\":\"fold memory import\"}"
+                                }
+                            }]
+                        })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let embeddings = Arc::new(
+            crate::services::EmbeddingService::from_config(&crate::config::EmbeddingConfig {
+                providers: vec![crate::config::EmbeddingProvider {
+                    name: "openai".to_string(),
+                    base_url: format!("http://{address}"),
+                    model: "text-embedding-3-small".to_string(),
+                    api_key: "test-key".to_string(),
+                    priority: 1,
+                    search_priority: None,
+                }],
+                dimension: 768,
+            })
+            .unwrap(),
+        );
+        let llm = Arc::new(crate::services::LlmService::from_config(
+            &crate::config::LlmConfig {
+                providers: vec![crate::config::LlmProvider {
+                    name: "test".to_string(),
+                    provider_type: Some("openai_compat".to_string()),
+                    base_url: format!("http://{address}"),
+                    model: "test".to_string(),
+                    api_key: "test-key".to_string(),
+                    priority: 1,
+                    extra_headers: None,
+                }],
+            },
+        ));
+        let qdrant = Arc::new(
+            crate::services::QdrantService::new_stub_store(&fold_qdrant::QdrantConfig::new(
+                "http://127.0.0.1:1",
+                "test_fold_md_",
+            ))
+            .unwrap(),
+        );
+        let memory = MemoryService::new(
+            db.clone(),
+            qdrant,
+            embeddings,
+            llm.clone(),
+            Arc::new(FoldStorageService::new()),
+        );
+        let indexer = IndexerService::new(memory, llm);
+        let mut project = Project::new("proj-fold-md".to_string());
+        project.id = "proj-fold-md".to_string();
+        project.slug = "proj-fold-md".to_string();
+        project.root_path = Some(root);
+
+        // Pass 1 (mode 000): writes `unreadable` source='file' marker.
+        let r1 = indexer
+            .index_file(
+                &mem_path,
+                &project,
+                dir.path(),
+                Some("system"),
+                false,
+                "job-fm-1",
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!r1);
+        assert_eq!(
+            crate::db::list_unindexed_files(&db, "proj-fold-md", 10, 0)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Pass 2 (chmod 644): imports agent memory and clears stale file marker.
+        std::fs::set_permissions(&mem_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let r2 = indexer
+            .index_file(
+                &mem_path,
+                &project,
+                dir.path(),
+                Some("system"),
+                false,
+                "job-fm-2",
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(r2);
+        assert!(
+            crate::db::list_unindexed_files(&db, "proj-fold-md", 10, 0)
+                .await
+                .unwrap()
+                .is_empty(),
+            "stale source='file' marker must be removed when fold/*.md imports"
+        );
+        let agent_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memories WHERE project_id = 'proj-fold-md' AND id = 'agent-mem-1' AND source = 'agent'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(agent_rows, 1, "agent memory row must remain intact");
+
+        server.abort();
+    }
+
+    /// A pushed file (`index_file`) that hits an all-provider LLM outage
+    /// (`Error::LlmUnavailable`, e.g. 401 when no model is configured) must
+    /// return `Error::LlmUnavailable` and write NO `index_failed` marker, so
+    /// the push job pauses `provider_unavailable` cleanly without degrading
+    /// project health or marking the file as `previously_failed` on resume.
+    #[tokio::test]
+    async fn single_file_llm_unavailable_writes_no_failure_marker() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("multi.md");
+        // Multi-chunk markdown so the indexer must call the LLM summariser.
+        let mut content = String::from("# Section One\n\n");
+        for i in 0..80 {
+            content.push_str(&format!(
+                "Paragraph {i}: detailed architecture notes requiring LLM summarisation across multiple chunks.\n\n"
+            ));
+        }
+        content.push_str("# Section Two\n\n");
+        for i in 80..160 {
+            content.push_str(&format!(
+                "Paragraph {i}: second section content ensuring at least two chunks are produced by the chunker.\n\n"
+            ));
+        }
+        std::fs::write(&file_path, &content).unwrap();
+
+        let root = dir.path().to_string_lossy().to_string();
+        let db = crate::db::init_pool(":memory:").await.unwrap();
+        crate::db::migrate(&db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO projects (id, slug, name, provider, root_path) \
+             VALUES ('proj-llm-unavail', 'proj-llm-unavail', 'LLM Unavail', 'local', ?)",
+        )
+        .bind(&root)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let app = Router::new()
+            .route(
+                "/embeddings",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({"data": [{"embedding": vec![0.1_f32; 768], "index": 0}]})),
+                    )
+                }),
+            )
+            .route(
+                "/chat/completions",
+                post(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"error": {"message": "No model to run on"}})),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let embeddings = Arc::new(
+            crate::services::EmbeddingService::from_config(&crate::config::EmbeddingConfig {
+                providers: vec![crate::config::EmbeddingProvider {
+                    name: "openai".to_string(),
+                    base_url: format!("http://{address}"),
+                    model: "text-embedding-3-small".to_string(),
+                    api_key: "test-key".to_string(),
+                    priority: 1,
+                    search_priority: None,
+                }],
+                dimension: 768,
+            })
+            .unwrap(),
+        );
+        let llm = Arc::new(crate::services::LlmService::from_config(
+            &crate::config::LlmConfig {
+                providers: vec![crate::config::LlmProvider {
+                    name: "test".to_string(),
+                    provider_type: Some("openai_compat".to_string()),
+                    base_url: format!("http://{address}"),
+                    model: "test".to_string(),
+                    api_key: "test-key".to_string(),
+                    priority: 1,
+                    extra_headers: None,
+                }],
+            },
+        ));
+        let qdrant = Arc::new(
+            crate::services::QdrantService::new_stub_store(&fold_qdrant::QdrantConfig::new(
+                "http://127.0.0.1:1",
+                "test_llm_unavail_",
+            ))
+            .unwrap(),
+        );
+        let memory = MemoryService::new(
+            db.clone(),
+            qdrant,
+            embeddings,
+            llm.clone(),
+            Arc::new(FoldStorageService::new()),
+        );
+        let indexer = IndexerService::new(memory, llm);
+        let mut project = Project::new("proj-llm-unavail".to_string());
+        project.id = "proj-llm-unavail".to_string();
+        project.slug = "proj-llm-unavail".to_string();
+        project.root_path = Some(root);
+
+        let err = indexer
+            .index_file(
+                &file_path,
+                &project,
+                dir.path(),
+                Some("system"),
+                false,
+                "job-push-401",
+                None,
+            )
+            .await
+            .expect_err("all-provider 401 must return Error::LlmUnavailable");
+        assert!(
+            matches!(err, Error::LlmUnavailable(_)),
+            "expected Error::LlmUnavailable, got {err:?}"
+        );
+        assert!(
+            crate::db::list_index_failed_paths(&db, "proj-llm-unavail")
+                .await
+                .unwrap()
+                .is_empty(),
+            "Error::LlmUnavailable on push must not write an index_failed marker"
+        );
+        assert!(
+            crate::db::list_unindexed_files(&db, "proj-llm-unavail", 10, 0)
+                .await
+                .unwrap()
+                .is_empty(),
+            "no unindexed marker row may be written on provider outage"
+        );
 
         server.abort();
     }

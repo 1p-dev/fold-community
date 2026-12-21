@@ -35,7 +35,7 @@ fn marker_reason_keys() -> &'static [&'static str] {
 ///
 /// A separate vocabulary from the marker reasons. It carries the full
 /// marker set ("tiny_file", "binary_file", "no_chunks", "file_too_large",
-/// "index_failed") plus reasons only a client can name:
+/// "unreadable", "index_failed") plus reasons only a client can name:
 /// "excluded_by_pattern" happens before upload, and "summary_failed" and
 /// "embedding_failed" name the failed stage directly because a client
 /// report has no failure_stage field. On markers those two do not exist;
@@ -45,6 +45,7 @@ pub const REPORTABLE_SKIP_REASONS: &[&str] = &[
     "binary_file",
     "tiny_file",
     "no_chunks",
+    "unreadable",
     "summary_failed",
     "embedding_failed",
     "excluded_by_pattern",
@@ -145,6 +146,9 @@ pub struct UnindexedFileRow {
     /// "storage", "other"), or the stage a client-reported reason names.
     /// NULL for deliberate skips and stage-less records.
     pub failure_stage: Option<String>,
+    /// Stored error text from marker metadata for `index_failed` and
+    /// `unreadable` rows; NULL for deliberate skips and client reports.
+    pub error: Option<String>,
     pub last_attempt: String,
     pub job_id: Option<String>,
     /// "indexer" for skip markers, "client" for reported skips.
@@ -352,24 +356,439 @@ pub async fn list_index_failed_paths(pool: &DbPool, project_id: &str) -> Result<
     Ok(paths)
 }
 
+/// Maximum length of error text stored on markers or surfaced on health rows.
+pub const MAX_HEALTH_ERROR_CHARS: usize = 500;
+
+/// Sanitise an indexer [`crate::error::Error`] before storing it on an
+/// `index_failed` marker.
+///
+/// Never stores provider names, model names, upstream response bodies,
+/// credentials (`?key=`, `Bearer `, tokens), or absolute host paths.
+pub fn sanitise_index_error(error: &crate::error::Error, root_path: Option<&str>) -> String {
+    use crate::error::Error;
+    let text = match error {
+        Error::Llm(msg) => classify_llm_error(msg),
+        Error::LlmUnavailable(_) => "LLM provider unavailable".to_string(),
+        Error::RateLimitExceeded => "LLM provider returned 429".to_string(),
+        Error::Embedding(msg) => classify_embedding_error(msg),
+        Error::EmbeddingUnavailable(_) => "Embedding provider unavailable".to_string(),
+        Error::VectorStore(_) => "Vector store error".to_string(),
+        Error::Database(_) => "Storage error".to_string(),
+        _ => sanitise_error_text(&error.to_string(), root_path),
+    };
+    truncate_chars(&text, MAX_HEALTH_ERROR_CHARS)
+}
+
+/// Sanitise a stored marker `$.error` string before returning it on
+/// `GET /projects/:id/health`.
+///
+/// Applied on read in addition to write-time sanitisation so pre-existing
+/// markers written by older releases cannot leak credentials, upstream
+/// provider responses, or absolute host paths to project viewers.
+/// `"unreadable"` rows keep their `"Failed to open <rel_path>: <os error>"`
+/// format intact while still stripping any host root prefix or secret tokens.
+pub fn sanitise_health_row_error(
+    raw: &str,
+    reason: &str,
+    failure_stage: Option<&str>,
+    root_path: Option<&str>,
+) -> String {
+    let text = if reason == "unreadable" {
+        redact_secrets_and_paths(raw, root_path)
+    } else {
+        match failure_stage {
+            Some("summary") => classify_llm_error(raw),
+            Some("embedding") => classify_embedding_error(raw),
+            Some("vector_store") => "Vector store error".to_string(),
+            Some("storage") => "Storage error".to_string(),
+            _ => sanitise_error_text(raw, root_path),
+        }
+    };
+    truncate_chars(&text, MAX_HEALTH_ERROR_CHARS)
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+fn extract_http_status(msg: &str) -> Option<u16> {
+    let lower = msg.to_ascii_lowercase();
+    for needle in ["returned ", "status ", "http "] {
+        let mut start = 0;
+        while let Some(rel) = lower[start..].find(needle) {
+            let after = start + rel + needle.len();
+            let digits: String = lower[after..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if digits.len() == 3 {
+                if let Ok(code) = digits.parse::<u16>() {
+                    if (400..=599).contains(&code) {
+                        return Some(code);
+                    }
+                }
+            }
+            start = after;
+        }
+    }
+    None
+}
+
+fn classify_llm_error(msg: &str) -> String {
+    if let Some(code) = extract_http_status(msg) {
+        return format!("LLM provider returned {code}");
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("rate limit") || lower.contains("429") {
+        "LLM provider returned 429".to_string()
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "LLM request timed out".to_string()
+    } else if lower.contains("response too large") || lower.contains("response body too large") {
+        "LLM response too large".to_string()
+    } else if lower.contains("not valid utf-8") {
+        "LLM response was not valid UTF-8".to_string()
+    } else if lower.contains("failed to send")
+        || lower.contains("sending request")
+        || lower.contains("connect")
+        || lower.contains("dns")
+        || lower.contains("transport")
+    {
+        "LLM request failed (transport error)".to_string()
+    } else if lower.contains("failed to read") {
+        "LLM response read failed".to_string()
+    } else if lower.contains("unavailable") || lower.contains("all providers failed") {
+        "LLM provider unavailable".to_string()
+    } else {
+        "LLM summarisation failed".to_string()
+    }
+}
+
+fn classify_embedding_error(msg: &str) -> String {
+    if let Some(code) = extract_http_status(msg) {
+        return format!("Embedding provider returned {code}");
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("invalid")
+        || lower.contains("context length")
+        || lower.contains("token")
+        || lower.contains("input")
+        || lower.contains("400")
+    {
+        "Embedding input rejected by provider".to_string()
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "Embedding request timed out".to_string()
+    } else if lower.contains("unavailable") || lower.contains("all providers failed") {
+        "Embedding provider unavailable".to_string()
+    } else {
+        "Embedding failed".to_string()
+    }
+}
+
+fn contains_provider_signature(lower: &str) -> bool {
+    const SIGNATURES: &[&str] = &[
+        "openai",
+        "gemini",
+        "anthropic",
+        "claude",
+        "ollama",
+        "openrouter",
+        "cohere",
+        "mistral",
+        "groq",
+        "deepseek",
+        "bedrock",
+        "vertex",
+        "generativelanguage",
+        "provider returned",
+    ];
+    SIGNATURES.iter().any(|sig| lower.contains(sig))
+}
+
+fn sanitise_error_text(raw: &str, root_path: Option<&str>) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("llm error:") || (lower.contains("llm") && contains_provider_signature(&lower))
+    {
+        return classify_llm_error(raw);
+    }
+    if lower.starts_with("embedding error:")
+        || (lower.contains("embedding") && contains_provider_signature(&lower))
+    {
+        return classify_embedding_error(raw);
+    }
+    if contains_provider_signature(&lower) {
+        return match extract_http_status(raw) {
+            Some(code) => format!("Provider returned {code}"),
+            None => "Indexing failed (provider error)".to_string(),
+        };
+    }
+    redact_secrets_and_paths(raw, root_path)
+}
+
+fn redact_secrets_and_paths(raw: &str, root_path: Option<&str>) -> String {
+    let mut text = raw.to_string();
+
+    // 1. Make project-rooted paths relative before general path stripping.
+    if let Some(root) = root_path {
+        let trimmed = root.trim_end_matches(['/', '\\']);
+        if !trimmed.is_empty() {
+            let with_slash = format!("{trimmed}/");
+            let with_backslash = format!("{trimmed}\\");
+            text = text.replace(&with_slash, "");
+            text = text.replace(&with_backslash, "");
+            text = text.replace(trimmed, ".");
+        }
+    }
+
+    // 2. Strip query strings from any http(s) URLs so `?key=...` never leaks.
+    text = strip_url_queries(&text);
+
+    // 3. Redact `Bearer <token>` tokens (case-insensitive).
+    text = redact_bearer_tokens(&text);
+
+    // 4. Redact secret `key=<val>` / `token=<val>` / `api_key=<val>` assignments.
+    text = redact_kv_secrets(&text);
+
+    // 5. Redact common standalone API-key prefixes (`sk-`, `AIza`, `ghp_`, ...).
+    text = redact_prefixed_tokens(&text);
+
+    // 6. Collapse any remaining absolute Unix paths (`/a/b/file.md` -> `file.md`)
+    //    so relocated or external host directories never leak.
+    text = strip_remaining_absolute_paths(&text);
+
+    text
+}
+
+fn is_url_delimiter(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(b, b')' | b']' | b'>' | b'"' | b'\'' | b',' | b';')
+}
+
+fn strip_url_queries(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = find_http_scheme(rest) {
+        out.push_str(&rest[..pos]);
+        let url_start = &rest[pos..];
+        let url_end = url_start
+            .as_bytes()
+            .iter()
+            .position(|&b| is_url_delimiter(b))
+            .unwrap_or(url_start.len());
+        let url = &url_start[..url_end];
+        if let Some(q) = url.find('?') {
+            out.push_str(&url[..q]);
+        } else {
+            out.push_str(url);
+        }
+        rest = &url_start[url_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_http_scheme(s: &str) -> Option<usize> {
+    let lower = s.to_ascii_lowercase();
+    match (lower.find("https://"), lower.find("http://")) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(pos) = lower.find("bearer ") else {
+            out.push_str(rest);
+            break;
+        };
+        let boundary_ok = pos == 0
+            || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        if !boundary_ok {
+            out.push_str(&rest[..pos + 7]);
+            rest = &rest[pos + 7..];
+            continue;
+        }
+        out.push_str(&rest[..pos]);
+        out.push_str("[redacted]");
+        let after = &rest[pos + 7..];
+        let trimmed = after.trim_start_matches(' ');
+        let tok_end = trimmed
+            .as_bytes()
+            .iter()
+            .position(|&b| is_url_delimiter(b))
+            .unwrap_or(trimmed.len());
+        rest = &trimmed[tok_end..];
+    }
+    out
+}
+
+fn redact_kv_secrets(input: &str) -> String {
+    const KEYS: &[&str] = &[
+        "api_key=",
+        "apikey=",
+        "access_token=",
+        "auth_token=",
+        "refresh_token=",
+        "client_secret=",
+        "password=",
+        "passwd=",
+        "secret=",
+        "token=",
+        "key=",
+        "authorization=",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let best = KEYS
+            .iter()
+            .filter_map(|k| lower.find(k).map(|p| (p, k.len())))
+            .min_by_key(|&(p, _)| p);
+        let Some((pos, klen)) = best else {
+            out.push_str(rest);
+            break;
+        };
+        let boundary_ok = pos == 0 || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        if !boundary_ok {
+            out.push_str(&rest[..pos + klen]);
+            rest = &rest[pos + klen..];
+            continue;
+        }
+        out.push_str(&rest[..pos]);
+        out.push_str("[redacted]");
+        let after = &rest[pos + klen..];
+        let val_end = after
+            .as_bytes()
+            .iter()
+            .position(|&b| is_url_delimiter(b) || b == b'&')
+            .unwrap_or(after.len());
+        rest = &after[val_end..];
+    }
+    out
+}
+
+fn redact_prefixed_tokens(input: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "sk-", "AIza", "ghp_", "gho_", "ghs_", "glpat-", "xoxb-", "xoxp-",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    loop {
+        let best = PREFIXES
+            .iter()
+            .filter_map(|p| rest.find(p).map(|pos| (pos, p.len())))
+            .min_by_key(|&(pos, _)| pos);
+        let Some((pos, plen)) = best else {
+            out.push_str(rest);
+            break;
+        };
+        let boundary_ok = pos == 0 || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        if !boundary_ok {
+            out.push_str(&rest[..pos + plen]);
+            rest = &rest[pos + plen..];
+            continue;
+        }
+        out.push_str(&rest[..pos]);
+        out.push_str("[redacted]");
+        let after = &rest[pos + plen..];
+        let val_end = after
+            .as_bytes()
+            .iter()
+            .position(|&b| {
+                !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            })
+            .unwrap_or(after.len());
+        rest = &after[val_end..];
+    }
+    out
+}
+
+fn strip_remaining_absolute_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Preserve `scheme://host/path` URLs intact rather than treating the
+        // `//` after `:` as an absolute filesystem path.
+        if i > 0 && bytes[i - 1] == b':' && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            let mut end = i;
+            while end < bytes.len() && !is_url_delimiter(bytes[end]) {
+                end += 1;
+            }
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
+        }
+        let at_token_start = i == 0
+            || bytes[i - 1].is_ascii_whitespace()
+            || matches!(bytes[i - 1], b'(' | b'[' | b'"' | b'\'' | b':');
+        if at_token_start && bytes[i] == b'/' {
+            let mut end = i;
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(bytes[end], b':' | b')' | b']' | b'"' | b'\'' | b',' | b';')
+            {
+                end += 1;
+            }
+            let seg = &input[i..end];
+            let slash_count = seg.bytes().filter(|&b| b == b'/').count();
+            if slash_count >= 2 {
+                if let Some(last) = seg.rfind('/') {
+                    let base = &seg[last + 1..];
+                    if !base.is_empty() {
+                        out.push_str(base);
+                    } else {
+                        out.push_str("[path]");
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// One page of the unindexed-file list, ordered by path.
 ///
 /// Marker rows surface the size ($.file_size, the key issue #43 pins for
-/// oversize markers), the job id and the failure stage when the metadata
-/// carries them; older markers report NULL. The last attempt is the
-/// marker's updated_at, or the time the client reported the skip.
+/// oversize markers and used by unreadable markers too), the job id, the
+/// failure stage, and for `index_failed` / `unreadable` markers the sanitised
+/// error text ($.error) when the metadata carries them; older markers
+/// report NULL. The last attempt is the marker's updated_at, or the time
+/// the client reported the skip.
 pub async fn list_unindexed_files(
     pool: &DbPool,
     project_id: &str,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<UnindexedFileRow>> {
+    let root_path: Option<String> =
+        sqlx::query_scalar("SELECT root_path FROM projects WHERE id = ?1")
+            .bind(project_id)
+            .fetch_optional(pool)
+            .await?;
+
     let sql = format!(
-        "SELECT path, size_bytes, reason, failure_stage, last_attempt, job_id, origin FROM ( \
+        "SELECT path, size_bytes, reason, failure_stage, error, last_attempt, job_id, origin FROM ( \
             SELECT m.file_path AS path, \
                    CAST(json_extract(m.metadata, '$.file_size') AS INTEGER) AS size_bytes, \
                    {reason} AS reason, \
                    json_extract(m.metadata, '$.failure_stage') AS failure_stage, \
+                   CASE \
+                       WHEN {reason} IN ('index_failed', 'unreadable') \
+                        AND json_type(m.metadata, '$.error') = 'text' \
+                       THEN json_extract(m.metadata, '$.error') \
+                       ELSE NULL \
+                   END AS error, \
                    m.updated_at AS last_attempt, \
                    json_extract(m.metadata, '$.job_id') AS job_id, \
                    'indexer' AS origin \
@@ -377,7 +796,7 @@ pub async fn list_unindexed_files(
             WHERE m.project_id = ?1 AND m.source = 'file' AND m.file_path IS NOT NULL \
               AND {marker} \
             UNION ALL \
-            SELECT r.file_path, r.size_bytes, r.reason, {stage}, r.reported_at, NULL, 'client' \
+            SELECT r.file_path, r.size_bytes, r.reason, {stage}, NULL, r.reported_at, NULL, 'client' \
             FROM reported_file_skips r \
             WHERE r.project_id = ?1 \
               AND NOT EXISTS (SELECT 1 FROM memories m2 \
@@ -388,13 +807,23 @@ pub async fn list_unindexed_files(
         marker = marker_predicate("m"),
         stage = client_stage_expression("r"),
     );
-    let rows = sqlx::query_as::<_, UnindexedFileRow>(&sql)
+    let mut rows = sqlx::query_as::<_, UnindexedFileRow>(&sql)
         .bind(project_id)
         .bind(SKIP_MARKER_CONTENT)
         .bind(limit)
         .bind(offset)
         .fetch_all(pool)
         .await?;
+    for row in &mut rows {
+        if let Some(ref raw) = row.error {
+            row.error = Some(sanitise_health_row_error(
+                raw,
+                &row.reason,
+                row.failure_stage.as_deref(),
+                root_path.as_deref(),
+            ));
+        }
+    }
     Ok(rows)
 }
 
@@ -962,6 +1391,7 @@ mod tests {
             "binary_file",
             "no_chunks",
             "file_too_large",
+            "unreadable",
             "excluded_by_pattern",
             "unknown",
             "future_reason",
@@ -978,6 +1408,7 @@ mod tests {
             "binary_file",
             "no_chunks",
             "file_too_large",
+            "unreadable",
             "summary_failed",
             "embedding_failed",
             "excluded_by_pattern",
@@ -994,6 +1425,7 @@ mod tests {
             "binary_file",
             "tiny_file",
             "no_chunks",
+            "unreadable",
             "summary_failed",
             "embedding_failed",
             "excluded_by_pattern",
@@ -1001,6 +1433,182 @@ mod tests {
         ] {
             assert!(REPORTABLE_SKIP_REASONS.contains(&reason));
         }
+    }
+
+    #[tokio::test]
+    async fn unindexed_list_surfaces_error_for_failed_and_unreadable_rows_only() {
+        let pool = setup_test_db().await;
+        insert_file_row(
+            &pool,
+            "m-failed",
+            "src/broken.rs",
+            Some(SKIP_MARKER_CONTENT),
+            Some(
+                r#"{"index_failed":true,"failure_stage":"embedding","error":"400 invalid input","job_id":"job-1"}"#,
+            ),
+        )
+        .await;
+        insert_file_row(
+            &pool,
+            "m-unreadable",
+            "notes/secret.md",
+            Some(SKIP_MARKER_CONTENT),
+            Some(
+                r#"{"content_hash":"abc","unreadable":true,"file_size":512,"error":"Failed to open notes/secret.md: Permission denied (os error 13)","job_id":"job-2"}"#,
+            ),
+        )
+        .await;
+        insert_file_row(
+            &pool,
+            "m-tiny",
+            "notes/empty.md",
+            Some(SKIP_MARKER_CONTENT),
+            Some(
+                r#"{"content_hash":"def","tiny_file":true,"error":"ignored for deliberate skips"}"#,
+            ),
+        )
+        .await;
+        upsert_reported_skips(
+            &pool,
+            "proj-1",
+            &[ReportedSkip {
+                path: "client/skip.bin".into(),
+                size_bytes: Some(128),
+                reason: "unreadable".into(),
+            }],
+        )
+        .await
+        .unwrap();
+
+        // list_index_failed_paths must exclude unreadable rows (only index_failed).
+        assert_eq!(
+            list_index_failed_paths(&pool, "proj-1").await.unwrap(),
+            vec!["src/broken.rs".to_string()]
+        );
+
+        let rows = list_unindexed_files(&pool, "proj-1", 10, 0).await.unwrap();
+        assert_eq!(rows.len(), 4);
+
+        assert_eq!(rows[0].path, "client/skip.bin");
+        assert_eq!(rows[0].reason, "unreadable");
+        assert_eq!(rows[0].origin, "client");
+        assert_eq!(rows[0].error, None);
+
+        assert_eq!(rows[1].path, "notes/empty.md");
+        assert_eq!(rows[1].reason, "tiny_file");
+        assert_eq!(rows[1].error, None);
+
+        assert_eq!(rows[2].path, "notes/secret.md");
+        assert_eq!(rows[2].reason, "unreadable");
+        assert_eq!(rows[2].size_bytes, Some(512));
+        assert_eq!(rows[2].failure_stage, None);
+        assert_eq!(
+            rows[2].error.as_deref(),
+            Some("Failed to open notes/secret.md: Permission denied (os error 13)")
+        );
+        assert_eq!(rows[2].job_id.as_deref(), Some("job-2"));
+        assert_eq!(rows[2].origin, "indexer");
+
+        assert_eq!(rows[3].path, "src/broken.rs");
+        assert_eq!(rows[3].reason, "index_failed");
+        assert_eq!(rows[3].failure_stage.as_deref(), Some("embedding"));
+        assert_eq!(
+            rows[3].error.as_deref(),
+            Some("Embedding input rejected by provider")
+        );
+        assert_eq!(rows[3].job_id.as_deref(), Some("job-1"));
+        assert_eq!(rows[3].origin, "indexer");
+    }
+
+    #[test]
+    fn health_error_sanitiser_redacts_secrets_providers_and_host_paths() {
+        // Unreadable text keeps its exact relative-path message.
+        assert_eq!(
+            sanitise_health_row_error(
+                "Failed to open notes/secret.md: Permission denied (os error 13)",
+                "unreadable",
+                None,
+                Some("/data/projects/myproj"),
+            ),
+            "Failed to open notes/secret.md: Permission denied (os error 13)"
+        );
+
+        // Legacy unreadable / internal error with host root becomes relative.
+        assert_eq!(
+            sanitise_health_row_error(
+                "Failed to open /data/projects/myproj/notes/secret.md: Permission denied (os error 13)",
+                "unreadable",
+                None,
+                Some("/data/projects/myproj"),
+            ),
+            "Failed to open notes/secret.md: Permission denied (os error 13)"
+        );
+
+        // Provider HTTP error keeps only the short class, dropping provider/body/secret.
+        let llm_429 = sanitise_health_row_error(
+            "LLM error: Provider returned 429 Too Many Requests: {\"error\":\"OpenAI quota exceeded for sk-secret123\"}",
+            "index_failed",
+            Some("summary"),
+            Some("/data/projects/myproj"),
+        );
+        assert_eq!(llm_429, "LLM provider returned 429");
+
+        // Gemini URL with ?key= in a transport error loses URL and credential.
+        let gemini_url = sanitise_health_row_error(
+            "LLM error: Failed to send request: error sending request for url (https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0:generateContent?key=AIzaSuperSecret)",
+            "index_failed",
+            Some("summary"),
+            None,
+        );
+        assert_eq!(gemini_url, "LLM request failed (transport error)");
+        assert!(!gemini_url.contains("AIza"));
+        assert!(!gemini_url.to_ascii_lowercase().contains("gemini"));
+
+        // Stage-less legacy marker with URL query, Bearer token, key=, and host path.
+        let legacy = sanitise_health_row_error(
+            "Failed at https://api.example.com/v1/run?key=abc-secret with Bearer tok-999 and api_key=xyz on /host/private/dir/doc.md",
+            "index_failed",
+            Some("other"),
+            Some("/other/root"),
+        );
+        for forbidden in [
+            "abc-secret",
+            "key=",
+            "tok-999",
+            "Bearer ",
+            "api_key=",
+            "xyz",
+            "/host/private/dir",
+        ] {
+            assert!(
+                !legacy.contains(forbidden),
+                "sanitised error leaked {forbidden:?}: {legacy}"
+            );
+        }
+        assert!(
+            legacy.contains("https://api.example.com/v1/run"),
+            "expected URL path preserved without mangling: {legacy}"
+        );
+        assert!(legacy.contains("doc.md"), "expected filename kept: {legacy}");
+
+        // Underscore-prefixed env var secrets (*_KEY=, *_TOKEN=, *_SECRET=) are
+        // redacted while ordinary words like `monkey=banana` stay intact.
+        let env_secrets = sanitise_health_row_error(
+            "env GOOGLE_API_KEY=g-secret-1 FOLD_TOKEN=f-tok-2 MY_SECRET=s-3 monkey=banana",
+            "index_failed",
+            Some("other"),
+            None,
+        );
+        for forbidden in ["g-secret-1", "f-tok-2", "s-3", "API_KEY=", "TOKEN=", "SECRET="] {
+            assert!(
+                !env_secrets.contains(forbidden),
+                "sanitised error leaked {forbidden:?}: {env_secrets}"
+            );
+        }
+        assert!(
+            env_secrets.contains("monkey=banana"),
+            "ordinary word ending in key= must not be redacted: {env_secrets}"
+        );
     }
 
     #[tokio::test]

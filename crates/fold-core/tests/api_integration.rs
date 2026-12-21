@@ -1005,6 +1005,35 @@ async fn project_health_never_exposes_raw_job_or_provider_errors() {
     .await
     .unwrap();
 
+    // Plant legacy unsanitised index_failed markers with provider names,
+    // credentials in query strings / Bearer tokens, and absolute host paths
+    // to verify unindexed_files[].error never leaks them on /health.
+    for (id, file_path, metadata) in [
+        (
+            "marker-llm-leak",
+            "docs/llm-fail.md",
+            r#"{"index_failed":true,"failure_stage":"summary","error":"LLM error: Provider returned 429 Too Many Requests: Gemini credential abc-secret failed at https://generativelanguage.googleapis.com/v1beta/models/gemini?key=abc-secret"}"#,
+        ),
+        (
+            "marker-other-leak",
+            "docs/other-fail.md",
+            r#"{"index_failed":true,"failure_stage":"other","error":"Upstream failed: Bearer sensitive-detail key=abc-secret on /host/secret/path/other-fail.md"}"#,
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO memories (id, project_id, type, source, content, file_path, metadata) \
+             VALUES (?, ?, 'codebase', 'file', ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(&project_id)
+        .bind(fold_core::models::SKIP_MARKER_CONTENT)
+        .bind(file_path)
+        .bind(metadata)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
     let response = server
         .get(&format!("/projects/{project_id}/health"))
         .add_header(AUTHORIZATION, bearer_auth(&token))
@@ -1017,9 +1046,24 @@ async fn project_health_never_exposes_raw_job_or_provider_errors() {
         .unwrap()
         .iter()
         .any(|issue| issue["status"] == "indexing_error"));
+    let unindexed = body["index"]["unindexed_files"]["files"].as_array().unwrap();
+    assert_eq!(unindexed.len(), 2);
+    assert_eq!(unindexed[0]["error"], "LLM provider returned 429");
+    assert!(unindexed[1]["error"].as_str().is_some());
     let serialised = serde_json::to_string(&body).unwrap().to_ascii_lowercase();
-    for secret_or_provider in ["gemini", "openai", "abc-secret", "sensitive-detail"] {
-        assert!(!serialised.contains(secret_or_provider));
+    for secret_or_provider in [
+        "gemini",
+        "openai",
+        "abc-secret",
+        "sensitive-detail",
+        "key=",
+        "bearer ",
+        "/host/secret",
+    ] {
+        assert!(
+            !serialised.contains(secret_or_provider),
+            "health response leaked {secret_or_provider}: {serialised}"
+        );
     }
 }
 

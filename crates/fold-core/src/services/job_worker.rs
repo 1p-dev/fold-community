@@ -1550,9 +1550,29 @@ impl JobWorker {
             })
             .collect();
 
+        // Paths that already carried an index_failed marker before this job
+        // started (issue #48). Snapshot taken before the loop so markers
+        // written by this pass never read as previously known.
+        let previously_failed: std::collections::HashSet<String> = self
+            .inner
+            .memory
+            .list_index_failed_paths(&project.id)
+            .await
+            .unwrap_or_else(|e| {
+                warn!(
+                    job_id,
+                    project = %project.slug,
+                    error = %e,
+                    "Could not load prior index-failure markers; treating all failures as new"
+                );
+                Default::default()
+            });
+
         let total = files.len();
         let mut indexed = 0i32;
+        let mut skipped = 0i32;
         let mut failed = 0i32;
+        let mut known_failed = 0i32;
         let mut first_error: Option<String> = None;
         let mut llm_unavailable_error: Option<Error> = None;
         let mut logged_errors = 0usize;
@@ -1575,9 +1595,13 @@ impl JobWorker {
                 )
                 .await
             {
-                Ok(_) => {
+                Ok(true) => {
                     indexed += 1;
                     debug!(job_id, file = %file_path, "Indexed file");
+                }
+                Ok(false) => {
+                    skipped += 1;
+                    debug!(job_id, file = %file_path, "Skipped file");
                 }
                 // A sustained embedding outage stalls every remaining file too.
                 // Stop here so the job pauses and auto-resumes; completed files
@@ -1604,6 +1628,9 @@ impl JobWorker {
                     }
                 }
                 Err(e) => {
+                    if previously_failed.contains(&file_path.replace('\\', "/")) {
+                        known_failed += 1;
+                    }
                     failed += 1;
                     warn!(job_id, file = %file_path, error = %e, "Failed to index file");
                     if first_error.is_none() {
@@ -1679,8 +1706,9 @@ impl JobWorker {
             job_id,
             LogLevel::Info,
             &format!(
-                "Indexed {} files ({} failed), deleted {} memories from {}",
+                "Indexed {} files ({} skipped, {} failed), deleted {} memories from {}",
                 indexed,
+                skipped,
                 failed,
                 deleted,
                 project.full_name()
@@ -1689,12 +1717,27 @@ impl JobWorker {
         .await?;
 
         // Never complete with a null error when nothing was ingested.
+        // Exception (#48): when every failure was already recorded by a
+        // previous pass (index_failed markers predating this job), complete
+        // with the failed count instead of retrying the job in a loop.
         if indexed == 0 && failed > 0 {
-            return Err(Error::Internal(format!(
-                "All {} files failed to index; first error: {}",
-                failed,
-                first_error.unwrap_or_default()
-            )));
+            if push_errors_should_fail_job(indexed, failed, known_failed) {
+                return Err(Error::Internal(format!(
+                    "All {} files failed to index; first error: {}",
+                    failed,
+                    first_error.unwrap_or_default()
+                )));
+            }
+            self.log_job(
+                job_id,
+                LogLevel::Warn,
+                &format!(
+                    "All {} failing file(s) already carried an index_failed marker; \
+                     completing without retrying the job (each retries when its content changes)",
+                    failed
+                ),
+            )
+            .await?;
         }
 
         Ok(())
@@ -3410,6 +3453,13 @@ fn hostname() -> String {
         .unwrap_or_else(|_| "unknown".to_string())
 }
 
+/// Issue #48 decision for push (`index_repo`) jobs: fail the job when every
+/// file failed and at least one failure was not already recorded by a prior
+/// `index_failed` marker.
+fn push_errors_should_fail_job(indexed: i32, failed: i32, known_failed: i32) -> bool {
+    indexed == 0 && failed > 0 && known_failed < failed
+}
+
 /// The heal's embedding usage for its job result: tokens and requests from
 /// the job's usage totals, and `accuracy` saying whether the provider
 /// counted them ("measured"), Fold estimated them from the input size
@@ -3974,6 +4024,165 @@ mod tests {
         );
 
         stub.server.abort();
+        llm_server.abort();
+    }
+
+    #[test]
+    fn push_errors_should_fail_job_keeps_issue_48_semantics() {
+        // New failure(s) with nothing indexed: fail the job into retry.
+        assert!(push_errors_should_fail_job(0, 1, 0));
+        assert!(push_errors_should_fail_job(0, 2, 1));
+        // All failures already known from prior markers: complete with failed count.
+        assert!(!push_errors_should_fail_job(0, 1, 1));
+        assert!(!push_errors_should_fail_job(0, 3, 3));
+        // Partial success or clean pass: never trips the all-failed rule.
+        assert!(!push_errors_should_fail_job(1, 1, 0));
+        assert!(!push_errors_should_fail_job(0, 0, 0));
+    }
+
+    /// End-to-end check of `process_index_repo`:
+    /// - A push containing one skipped (`Ok(false)`, e.g. tiny/unreadable) file
+    ///   plus one newly failing file has `indexed == 0, failed == 1`, so it
+    ///   errors into retry (issue #48 parity with `index_project`) and writes
+    ///   an `index_failed` marker for the failing file.
+    /// - Re-running a push for that now-known failing file completes with its
+    ///   failed count instead of retrying in a loop.
+    /// - A push containing only skipped files (`failed == 0`) completes cleanly.
+    #[tokio::test]
+    async fn process_index_repo_separates_skipped_from_indexed_for_issue_48() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Tiny file returns Ok(false) (settled skip, no provider call).
+        std::fs::write(dir.path().join("tiny.md"), "x").unwrap();
+        // Normal single-line file triggers the stub 400 embedding rejection.
+        std::fs::write(
+            dir.path().join("broken.md"),
+            "A single-line pushed file whose embedding request will be rejected with 400.",
+        )
+        .unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+
+        let pool = db::init_pool(":memory:").await.unwrap();
+        db::migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO projects (id, slug, name, provider, root_path) \
+             VALUES ('push-proj', 'push-proj', 'Push Proj', 'local', ?)",
+        )
+        .bind(&root)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let app = Router::new().route(
+            "/embeddings",
+            post(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": {
+                            "message": "Invalid 'input': rejected for test",
+                            "type": "invalid_request_error"
+                        }
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let emb_server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let embeddings = Arc::new(
+            EmbeddingService::from_config(&crate::config::EmbeddingConfig {
+                providers: vec![crate::config::EmbeddingProvider {
+                    name: "openai".to_string(),
+                    base_url: format!("http://{address}"),
+                    model: "text-embedding-3-small".to_string(),
+                    api_key: "test-key".to_string(),
+                    priority: 1,
+                    search_priority: None,
+                }],
+                dimension: 768,
+            })
+            .unwrap(),
+        );
+        let (llm, llm_server) = healthy_llm().await;
+        let worker = test_worker(pool.clone(), embeddings, llm);
+
+        // Job 1: 1 skipped (tiny.md) + 1 new failure (broken.md).
+        // Must return Err because indexed == 0 and broken.md is a NEW failure.
+        let job1 = "push-job-1".to_string();
+        db::create_job(
+            &pool,
+            db::CreateJob::new(job1.clone(), JobType::IndexRepo)
+                .with_project("push-proj")
+                .with_payload(json!({"files": ["tiny.md", "broken.md"]})),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE jobs SET status = 'running' WHERE id = ?")
+            .bind(&job1)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let err = worker
+            .process_index_repo(&job1)
+            .await
+            .expect_err("skip + new failure must fail the push job into retry");
+        assert!(err.to_string().contains("All 1 files failed"));
+        assert_eq!(
+            db::list_index_failed_paths(&pool, "push-proj").await.unwrap(),
+            vec!["broken.md".to_string()]
+        );
+
+        // Job 2: retry same pair now that broken.md carries an index_failed marker.
+        // Must complete (issue #48) instead of retrying in a loop.
+        let job2 = "push-job-2".to_string();
+        db::create_job(
+            &pool,
+            db::CreateJob::new(job2.clone(), JobType::IndexRepo)
+                .with_project("push-proj")
+                .with_payload(json!({"files": ["tiny.md", "broken.md"]})),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE jobs SET status = 'running' WHERE id = ?")
+            .bind(&job2)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        worker
+            .process_index_repo(&job2)
+            .await
+            .expect("known-failure-only push must complete under issue #48");
+
+        // Job 3: only skipped files -> completes cleanly with 0 failures.
+        let job3 = "push-job-3".to_string();
+        db::create_job(
+            &pool,
+            db::CreateJob::new(job3.clone(), JobType::IndexRepo)
+                .with_project("push-proj")
+                .with_payload(json!({"files": ["tiny.md"]})),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE jobs SET status = 'running' WHERE id = ?")
+            .bind(&job3)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        worker
+            .process_index_repo(&job3)
+            .await
+            .expect("skip-only push must complete cleanly");
+
+        emb_server.abort();
         llm_server.abort();
     }
 
