@@ -487,7 +487,17 @@ CHUNK_SUMMARY_CONCURRENCY=6
 - **Per-provider timeout override:** set `timeout_secs` (positive integer seconds) in an LLM provider's `config` object via `POST /providers/llm` or `PUT /providers/llm/:id` to override `LLM_REQUEST_TIMEOUT_SECS` for that provider.
 - **Opt out of router-injected prompt caching:** set `"disable_prompt_caching": true` in an OpenAI-compatible LLM provider's `config` object via `POST /providers/llm` or `PUT /providers/llm/:id`. Off by default; when enabled, Fold adds `"prompt_cache_options": {"mode": "explicit"}` to `/chat/completions` request bodies so routers like CLIProxyAPI skip automatic cache-breakpoint injection for one-off file summary prompts.
 - **Per-provider summary output limit:** set `"summary_max_tokens"` (positive integer) in an LLM provider's `config` object to override the single-item summary output ceiling (default `1500` tokens; multi-section batches scale proportionally from this value). Replies cut off at the output limit (`finish_reason: "length"` / `stop_reason: "max_tokens"` / `finishReason: "MAX_TOKENS"`) are recognised as truncated and retried once with double the limit (up to 16,384) and a brevity instruction, rather than being split into smaller batches.
-- **Automatic local-provider summary concurrency:** when every enabled LLM provider is local — type `ollama`, or a base URL whose host is literally `localhost` or a loopback IP (`127.0.0.0/8`, `::1`, checked without DNS) — and `CHUNK_SUMMARY_CONCURRENCY` is unset, Fold defaults summary concurrency to `1`. Container hostnames (e.g. `http://gateway:18789/v1`) and private IP addresses are not treated as local and keep the default `6`. An explicit `CHUNK_SUMMARY_CONCURRENCY` always wins.
+- **Automatic local-provider summary concurrency:** when every enabled LLM provider is local — type `ollama`, or a base URL whose host is literally `localhost` or a loopback IP (`127.0.0.0/8`, `::1`, checked without DNS) — and `CHUNK_SUMMARY_CONCURRENCY` is unset, Fold defaults summary concurrency to `1` (summaries already run one at a time). For slow local models, raise `LLM_REQUEST_TIMEOUT_SECS` (default `120` s) or set per-provider `config.timeout_secs`. Container hostnames (e.g. `http://gateway:18789/v1`) and private IP addresses are not treated as local and keep the default `6`. An explicit `CHUNK_SUMMARY_CONCURRENCY` always wins.
+
+### Indexing File Size Cap
+
+```bash
+# Maximum file size the indexer reads, in bytes (default: 26214400 = 25 MiB).
+# Individual projects can also set a per-project `max_file_bytes` override.
+INDEXING_MAX_FILE_BYTES=26214400
+```
+
+Lowering `INDEXING_MAX_FILE_BYTES` or a project's `max_file_bytes` **keeps unchanged indexed files**: existing memories for files that have not changed since they were indexed remain searchable and are reported under `index.files_over_cap_kept` on `GET /projects/:id/health`. Only new or changed files over the cap are skipped (`file_too_large`).
 
 ---
 

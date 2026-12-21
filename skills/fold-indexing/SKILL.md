@@ -17,7 +17,7 @@ The indexer turns files into memories: it walks the project root, filters by inc
 6. **Storage** — memory row in SQLite, vector upserted into the project's Qdrant collection.
 7. **Cancellation polling** — the worker checks the DB every 2 s for cancel requests, and every 10 files for cooperative stop.
 
-Files larger than 2 MB are skipped. Empty files are skipped.
+Files larger than `INDEXING_MAX_FILE_BYTES` (default 25 MiB, or a project's `max_file_bytes` override) are skipped as `file_too_large`. Lowering the file cap keeps unchanged indexed files; only new or changed files over the cap are skipped. Empty files are skipped.
 
 ## Trigger a reindex
 

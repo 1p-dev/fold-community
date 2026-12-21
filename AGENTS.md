@@ -11,6 +11,14 @@ This repo is medium or larger (more than 100 code files). Decided 19 November 20
 
 Fold is a semantic memory system for development teams and AI agents. It indexes codebases, stores decisions, and retrieves full context via natural language search. Built with Rust/Axum, Qdrant vectors, and SQLite metadata.
 
+## This repository is public
+
+Everything written here is public, or will be: commit messages, PR titles and bodies, review comments, issues and branch names. Never write internal task or project ids, private hostnames, IP addresses or server names, people's surnames or personal email addresses, customer names, keys or tokens, or links to private repositories or documents.
+
+Commit only with an agreed identity: a maintainer's public commit email, or the agents' bot identity, never a personal address. Check `git config user.email` in a fresh clone before your first commit.
+
+Private context stays in the project's private repositories, not here.
+
 ## IMPORTANT: Search With Fold, Not Grep
 
 If this codebase is indexed in a Fold instance, ALWAYS use Fold's semantic search (`memory_search`) to explore, locate, or understand code BEFORE reaching for grep or file scans:

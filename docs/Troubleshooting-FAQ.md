@@ -203,6 +203,8 @@ docker-compose logs fold | grep webhook
 
 ### Project index stuck / slow
 
+For slow local models (such as CPU-only Ollama), raise `LLM_REQUEST_TIMEOUT_SECS` (default `120` s; or set per-provider `config.timeout_secs`). Summaries already run one at a time when the only enabled LLM provider is local and `CHUNK_SUMMARY_CONCURRENCY` is unset.
+
 ```bash
 # Check job status
 curl http://localhost:8765/status/jobs \

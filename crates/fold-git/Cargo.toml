@@ -1,6 +1,6 @@
 [package]
 name = "fold-git"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 description = "Git operations for Fold - cloning, pulling, and repository management"
 license.workspace = true

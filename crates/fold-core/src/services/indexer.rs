@@ -3003,7 +3003,6 @@ impl IndexerService {
     /// [`Error::LlmUnavailable`]: those mean the provider is down, not that
     /// the file is bad. Those files must be left exactly as they were for the
     /// retry, and the job pauses until recovery.
-    /// exactly as they were for the retry, and the walk stops anyway.
     ///
     /// Durability (issue #48): once written, the marker survives the start
     /// of a later re-attempt — the per-file cleanup keeps it — so only a

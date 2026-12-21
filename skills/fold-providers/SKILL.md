@@ -151,7 +151,7 @@ Useful for forcing fallback during an outage without a restart.
 - **Gemini embeddings** — free up to generous quota, default for most installs.
 - **OpenRouter LLM** — pay-as-you-go, but Claude Haiku is cheap for summaries (~$0.25/MTok). Set `OPENROUTER_MODEL` to control cost.
 - **Anthropic direct** — same model availability, can be cheaper at scale; needs separate key.
-- **Ollama** — local, free, but slow and quality varies. Good for air-gapped installs.
+- **Ollama** — local, free, but slow and quality varies. Good for air-gapped installs. For slow local models, raise `LLM_REQUEST_TIMEOUT_SECS` (default 120 s, or set per-provider `config.timeout_secs`); summaries already run one at a time when the only enabled LLM provider is local and `CHUNK_SUMMARY_CONCURRENCY` is unset.
 
 `INDEXING_CONCURRENCY=4` (env) controls how many files index in parallel — also the rate-limit pressure on providers. Lower it if you're hitting rate limits.
 
