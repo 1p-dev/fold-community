@@ -321,6 +321,12 @@ struct IndexGuardInner {
     /// concurrent callers single-flight rather than each issuing one.
     embedding_probe: Mutex<Option<CachedProbe>>,
     llm_probe: Mutex<Option<CachedProbe>>,
+    /// Armed with `llm.real_success_seq()` when a real LLM call failed with
+    /// `LlmUnavailable` yet the 1-token probe passed (e.g. a local router
+    /// answering pings while real calls fail). While `real_success_seq()` has
+    /// not advanced, recovery ticks resume at most one canary job at a time
+    /// instead of waking every paused job every 30 s.
+    llm_canary_armed_at_seq: RwLock<Option<u64>>,
     last_refusal: RwLock<Option<GuardRefusalStatus>>,
 }
 
@@ -338,6 +344,7 @@ impl IndexGuard {
                 embeddings,
                 embedding_probe: Mutex::new(None),
                 llm_probe: Mutex::new(None),
+                llm_canary_armed_at_seq: RwLock::new(None),
                 last_refusal: RwLock::new(None),
             }),
         }
@@ -392,6 +399,87 @@ impl IndexGuard {
     /// per caller.
     pub async fn providers_healthy(&self, needs: ProviderNeeds) -> bool {
         self.provider_health(needs).await.is_none()
+    }
+
+    /// Whether the LLM provider alone is healthy right now (cached).
+    /// Used by the indexer right before calling the summariser so files
+    /// that need no LLM still index when only the LLM is down.
+    pub async fn llm_healthy(&self) -> bool {
+        self.llm_health().await.is_none()
+    }
+
+    /// Actively probe the requested providers, bypassing the lazy
+    /// "unprobed closed breaker = healthy" shortcut while sharing the
+    /// process-wide probe cache. Used at worker startup so
+    /// `providers_available` starts from a live probe rather than `true`.
+    pub async fn probe_providers_live(&self, needs: ProviderNeeds) -> bool {
+        if !self.inner.embeddings.has_providers().await {
+            return false;
+        }
+        if !self.cached_probe(ProviderKind::Embedding).await {
+            return false;
+        }
+        if needs == ProviderNeeds::EmbeddingAndLlm {
+            if !self.inner.llm.has_providers().await
+                || self.inner.llm.all_credentialed_providers_deferred().await
+            {
+                return false;
+            }
+            if !self.cached_probe(ProviderKind::Llm).await {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Live-probe the LLM provider after a real call returned
+    /// `Error::LlmUnavailable`. Reuses a fresh failing cache entry within
+    /// `PROBE_TTL` so concurrent failing jobs cost at most one probe, and
+    /// reuses a fresh passing entry while canary mode is already armed (so a
+    /// burst of probe-passes-calls-fail jobs does not each pay its own probe).
+    /// When the live probe passes after a real failure, arms canary mode until
+    /// a real completion succeeds so recovery ticks wake one canary job per
+    /// tick instead of thundering every paused job every 30 s.
+    pub async fn probe_llm_after_failure(&self) -> bool {
+        if !self.inner.llm.has_providers().await
+            || self.inner.llm.all_credentialed_providers_deferred().await
+        {
+            *self.inner.llm_canary_armed_at_seq.write().await = None;
+            return false;
+        }
+        let mut cached = self.inner.llm_probe.lock().await;
+        if let Some(previous) = cached.as_ref() {
+            if previous.at.elapsed() < PROBE_TTL {
+                if !previous.ok {
+                    *self.inner.llm_canary_armed_at_seq.write().await = None;
+                    return false;
+                }
+                if self.is_llm_canary_mode().await {
+                    return true;
+                }
+            }
+        }
+        let ok = self.inner.llm.probe().await;
+        *cached = Some(CachedProbe {
+            at: Instant::now(),
+            ok,
+        });
+        if ok {
+            *self.inner.llm_canary_armed_at_seq.write().await =
+                Some(self.inner.llm.real_success_seq());
+        } else {
+            *self.inner.llm_canary_armed_at_seq.write().await = None;
+        }
+        ok
+    }
+
+    /// True while a recent real LLM call failed even though the 1-token probe
+    /// passed, and no real LLM completion has succeeded since.
+    pub async fn is_llm_canary_mode(&self) -> bool {
+        matches!(
+            *self.inner.llm_canary_armed_at_seq.read().await,
+            Some(seq) if seq == self.inner.llm.real_success_seq()
+        )
     }
 
     /// The last refusal, for `GET /status`.
@@ -474,6 +562,19 @@ impl IndexGuard {
         None
     }
 
+    /// True when the most recent live probe for `kind` failed. Because
+    /// probes are asymmetric (a failing probe never arms the breaker),
+    /// health checks must not fall back to the lazy "closed breaker = healthy"
+    /// shortcut while the last probe was a failure.
+    async fn last_probe_failed(&self, kind: ProviderKind) -> bool {
+        let slot = match kind {
+            ProviderKind::Embedding => &self.inner.embedding_probe,
+            ProviderKind::Llm => &self.inner.llm_probe,
+        };
+        let cached = slot.lock().await;
+        matches!(cached.as_ref(), Some(prev) if !prev.ok)
+    }
+
     /// Embedding health, cheapest question first.
     async fn embedding_health(&self) -> Option<RefusalReason> {
         // 1. Nothing configured: no probe can change that. Placeholder
@@ -485,15 +586,16 @@ impl IndexGuard {
                 "no embedding provider is configured",
             ));
         }
-        // 2. Breaker closed and the service reports itself usable: the
+        // 2. Breaker closed, service usable, and no recent failed probe: the
         //    healthy steady state, which must cost nothing at all.
         if !self.inner.embeddings.is_in_error_state().await
             && self.inner.embeddings.is_available().await
+            && !self.last_probe_failed(ProviderKind::Embedding).await
         {
             return None;
         }
-        // 3. The breaker is open, or the optimism window has reopened it.
-        //    Only a live answer settles it.
+        // 3. The breaker is open, the optimism window has reopened it, or
+        //    the last probe failed. Only a live answer settles it.
         if self.cached_probe(ProviderKind::Embedding).await {
             None
         } else {
@@ -518,7 +620,10 @@ impl IndexGuard {
                 "every credentialed LLM provider is deferred by an upstream Retry-After",
             ));
         }
-        if !self.inner.llm.is_in_error_state().await && self.inner.llm.is_available().await {
+        if !self.inner.llm.is_in_error_state().await
+            && self.inner.llm.is_available().await
+            && !self.last_probe_failed(ProviderKind::Llm).await
+        {
             return None;
         }
         if self.cached_probe(ProviderKind::Llm).await {
@@ -554,6 +659,20 @@ impl IndexGuard {
             ok,
         });
         ok
+    }
+
+    /// Expire cached probe timestamps (without discarding whether the last
+    /// probe failed) so tests can exercise the 30 s recovery window without
+    /// sleeping 30 seconds.
+    #[cfg(test)]
+    pub(crate) async fn expire_probe_cache(&self) {
+        let expired = Instant::now() - PROBE_TTL - Duration::from_secs(1);
+        if let Some(prev) = self.inner.embedding_probe.lock().await.as_mut() {
+            prev.at = expired;
+        }
+        if let Some(prev) = self.inner.llm_probe.lock().await.as_mut() {
+            prev.at = expired;
+        }
     }
 }
 
@@ -885,15 +1004,10 @@ mod tests {
             IndexGuard::scope_verdict(ScopeEstimate::Rows { rows: 501 }).map(|r| r.code),
             Some(RefusalCode::ScopeExceedsBound)
         );
-        assert!(IndexGuard::scope_verdict(ScopeEstimate::Rebuild {
-            rebuild_files: 500
-        })
-        .is_none());
+        assert!(IndexGuard::scope_verdict(ScopeEstimate::Rebuild { rebuild_files: 500 }).is_none());
         assert_eq!(
-            IndexGuard::scope_verdict(ScopeEstimate::Rebuild {
-                rebuild_files: 501
-            })
-            .map(|r| r.code),
+            IndexGuard::scope_verdict(ScopeEstimate::Rebuild { rebuild_files: 501 })
+                .map(|r| r.code),
             Some(RefusalCode::ScopeExceedsBound)
         );
         // A rebuild of unknown size cannot be bounded, so it is not
@@ -934,5 +1048,133 @@ mod tests {
         // The advisory itself is still available to the handler.
         assert!(guard.advise(ProviderNeeds::Embedding).await.is_some());
         stub.server.abort();
+    }
+
+    /// A failed startup live probe must keep the guard refusing LLM work
+    /// even though probe asymmetry leaves the breaker closed (`error_count == 0`).
+    /// Embeddings-only work stays allowed, and repeated checks inside the TTL
+    /// reuse the single cached probe.
+    #[tokio::test]
+    async fn startup_probe_failure_is_honoured_even_when_breaker_is_closed() {
+        use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+        use serde_json::json;
+
+        let stub = embedding_stub(true).await;
+        let llm_hits = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(|State(hits): State<Arc<AtomicUsize>>| async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"error": {"message": "No model to run on"}})),
+                    )
+                }),
+            )
+            .with_state(llm_hits.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let llm_server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let llm = Arc::new(LlmService::from_config(&LlmConfig {
+            providers: vec![LlmProvider {
+                name: "test".to_string(),
+                provider_type: Some("openai_compat".to_string()),
+                base_url: format!("http://{address}"),
+                model: "test".to_string(),
+                api_key: "unused".to_string(),
+                priority: 1,
+                extra_headers: None,
+            }],
+        }));
+        let guard = IndexGuard::new(llm.clone(), embeddings_for(stub.address));
+
+        assert!(
+            !guard
+                .probe_providers_live(ProviderNeeds::EmbeddingAndLlm)
+                .await
+        );
+        assert_eq!(llm_hits.load(Ordering::SeqCst), 1, "one startup probe");
+        assert!(
+            !llm.is_in_error_state().await,
+            "probe asymmetry: failing probe must not arm the breaker"
+        );
+
+        // Inside the TTL, LLM health stays false with zero extra probes.
+        assert!(!guard.llm_healthy().await);
+        assert!(
+            !guard
+                .providers_healthy(ProviderNeeds::EmbeddingAndLlm)
+                .await
+        );
+        assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
+
+        // Embeddings-only work is unaffected.
+        assert!(guard.providers_healthy(ProviderNeeds::Embedding).await);
+
+        stub.server.abort();
+        llm_server.abort();
+    }
+
+    /// Concurrent `probe_llm_after_failure` callers during a 401 burst
+    /// single-flight into exactly one probe call.
+    #[tokio::test]
+    async fn probe_llm_after_failure_is_single_flight_during_a_401_burst() {
+        use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+        use serde_json::json;
+
+        let stub = embedding_stub(true).await;
+        let llm_hits = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(|State(hits): State<Arc<AtomicUsize>>| async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"error": {"message": "No model to run on"}})),
+                    )
+                }),
+            )
+            .with_state(llm_hits.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let llm_server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let llm = Arc::new(LlmService::from_config(&LlmConfig {
+            providers: vec![LlmProvider {
+                name: "test".to_string(),
+                provider_type: Some("openai_compat".to_string()),
+                base_url: format!("http://{address}"),
+                model: "test".to_string(),
+                api_key: "unused".to_string(),
+                priority: 1,
+                extra_headers: None,
+            }],
+        }));
+        let guard = IndexGuard::new(llm, embeddings_for(stub.address));
+
+        let mut handles = Vec::new();
+        for _ in 0..10 {
+            let g = guard.clone();
+            handles.push(tokio::spawn(
+                async move { g.probe_llm_after_failure().await },
+            ));
+        }
+        for handle in handles {
+            assert!(!handle.await.unwrap());
+        }
+        assert!(!guard.probe_llm_after_failure().await);
+        assert_eq!(
+            llm_hits.load(Ordering::SeqCst),
+            1,
+            "burst of failure probes must cost one provider call"
+        );
+
+        stub.server.abort();
+        llm_server.abort();
     }
 }

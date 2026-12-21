@@ -41,6 +41,10 @@ const STALE_CHECK_INTERVAL_SECS: u64 = 60;
 /// How often to check for provider availability and resume paused jobs (seconds)
 const PROVIDER_CHECK_INTERVAL_SECS: u64 = 30;
 
+/// Bound on the startup live probe so a slow or hanging provider endpoint
+/// cannot delay HTTP server startup or fail container health checks.
+const STARTUP_PROBE_TIMEOUT_SECS: u64 = 5;
+
 /// True for the `PAUSED:*` control sentinel that run control and the
 /// provider gates raise. Matched on the variant's inner message — the
 /// Display form carries an "Internal error: " prefix, so string comparison
@@ -109,6 +113,7 @@ impl JobWorker {
 
         let max_concurrent_indexing = config::config().indexing.max_concurrent_indexing;
         let max_concurrent_jobs = DEFAULT_MAX_CONCURRENT_JOBS.max(max_concurrent_indexing);
+        let indexer = indexer.with_guard(guard.clone());
 
         Self {
             inner: Arc::new(JobWorkerInner {
@@ -183,12 +188,27 @@ impl JobWorker {
             }
         }
 
-        // Check initial provider status
-        let initial_available = self.check_providers_available().await;
+        // Check initial provider status with a real probe rather than assuming
+        // healthy, bounded so a slow provider never stalls server startup.
+        let initial_available = match tokio::time::timeout(
+            Duration::from_secs(STARTUP_PROBE_TIMEOUT_SECS),
+            self.probe_providers_available(),
+        )
+        .await
+        {
+            Ok(available) => available,
+            Err(_) => {
+                warn!(
+                    timeout_secs = STARTUP_PROBE_TIMEOUT_SECS,
+                    "Initial provider probe timed out; treating providers as unavailable until the check loop succeeds"
+                );
+                false
+            }
+        };
         *self.inner.providers_available.write().await = initial_available;
         if !initial_available {
             warn!(
-                "LLM/embedding providers not available at startup - indexing jobs will be paused"
+                "LLM/embedding providers not available at startup - indexing jobs needing them will pause until recovery"
             );
         }
 
@@ -314,6 +334,15 @@ impl JobWorker {
             .await
     }
 
+    /// Actively probe embedding and LLM providers on startup so
+    /// `providers_available` begins from a real answer rather than `true`.
+    async fn probe_providers_available(&self) -> bool {
+        self.inner
+            .guard
+            .probe_providers_live(ProviderNeeds::EmbeddingAndLlm)
+            .await
+    }
+
     /// Un-pause provider-blocked jobs, but only on a live guard Allow for
     /// [`IndexPath::BreakerRecovery`] (issue #54).
     ///
@@ -339,7 +368,30 @@ impl JobWorker {
             );
             return Ok(None);
         }
+        if self.inner.guard.is_llm_canary_mode().await {
+            return db::resume_one_paused_job(&self.inner.db).await.map(Some);
+        }
         db::resume_paused_jobs(&self.inner.db).await.map(Some)
+    }
+
+    /// Un-pause embedding-only jobs (`heal_embeddings`, `sync_commits`) when
+    /// embeddings are healthy even if no LLM provider is available.
+    async fn resume_paused_embedding_only_jobs_if_recovered(&self) -> Result<Option<u64>> {
+        let verdict = self
+            .inner
+            .guard
+            .check(GuardRequest::self_initiated(
+                IndexPath::BreakerRecovery,
+                ScopeEstimate::incremental(),
+                ProviderNeeds::Embedding,
+            ))
+            .await;
+        if verdict.refusal().is_some() {
+            return Ok(None);
+        }
+        db::resume_paused_embedding_only_jobs(&self.inner.db)
+            .await
+            .map(Some)
     }
 
     /// Make deferred project work runnable again, once per sweep.
@@ -431,6 +483,26 @@ impl JobWorker {
                 self.inner
                     .events
                     .provider_status_changed("embedding", "all", false);
+            }
+
+            // Even while LLM providers remain down, embedding-only jobs
+            // (heal_embeddings, sync_commits) resume once embeddings answer.
+            if !now_available
+                && self
+                    .inner
+                    .guard
+                    .providers_healthy(ProviderNeeds::Embedding)
+                    .await
+            {
+                match self.resume_paused_embedding_only_jobs_if_recovered().await {
+                    Ok(Some(count)) if count > 0 => {
+                        info!(count, "Resumed provider-blocked embedding-only jobs");
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        error!(error = %e, "Failed to resume paused embedding-only jobs");
+                    }
+                }
             }
 
             // Log paused job count periodically
@@ -681,19 +753,27 @@ impl JobWorker {
         )
     }
 
-    /// Check if a job type requires LLM/embedding providers.
-    fn job_requires_providers(job_type: &JobType) -> bool {
-        matches!(
-            job_type,
+    /// Provider requirements enforced at the claim gate before a job runs.
+    ///
+    /// File-indexing jobs (`IndexRepo`, `ReindexRepo`), PR jobs (trivial PRs
+    /// and metadata-only refreshes need no LLM), and embedding-only jobs
+    /// (`SyncCommits`, `HealEmbeddings`) gate on embeddings here: when only the
+    /// LLM is down, work that needs no LLM still completes, while any item that
+    /// does need the summariser stops immediately on `Error::LlmUnavailable`
+    /// and pauses the job `provider_unavailable`.
+    fn job_claim_provider_needs(job_type: &JobType) -> Option<ProviderNeeds> {
+        match job_type {
             JobType::IndexRepo
-                | JobType::ReindexRepo
-                | JobType::IndexHistory
-                | JobType::SyncCommits
-                | JobType::GenerateSummary
-                | JobType::HealEmbeddings
-                | JobType::AnalyzePullRequest
-                | JobType::SyncPullRequests
-        )
+            | JobType::ReindexRepo
+            | JobType::SyncCommits
+            | JobType::HealEmbeddings
+            | JobType::AnalyzePullRequest
+            | JobType::SyncPullRequests => Some(ProviderNeeds::Embedding),
+            JobType::IndexHistory | JobType::GenerateSummary => {
+                Some(ProviderNeeds::EmbeddingAndLlm)
+            }
+            JobType::SyncMetadata | JobType::ProcessWebhook | JobType::Custom => None,
+        }
     }
 
     /// Stop at a durable item boundary when cancellation or project pause wins.
@@ -737,39 +817,43 @@ impl JobWorker {
         let parsed_type = JobType::from_str(job_type);
 
         // Check if this job requires providers and if they're available
-        if let Some(ref jt) = parsed_type {
-            if Self::job_requires_providers(jt) {
-                let providers_ok = *self.inner.providers_available.read().await;
-                if !providers_ok {
-                    // Double-check by actually testing providers
-                    let actually_available = self.check_providers_available().await;
+        if let Some(needs) = parsed_type
+            .as_ref()
+            .and_then(Self::job_claim_provider_needs)
+        {
+            let providers_ok = *self.inner.providers_available.read().await;
+            if !providers_ok {
+                // Double-check by asking the guard for the providers this job
+                // actually needs up front.
+                let actually_available = self.inner.guard.providers_healthy(needs).await;
+                if needs == ProviderNeeds::EmbeddingAndLlm {
                     *self.inner.providers_available.write().await = actually_available;
+                }
 
-                    if !actually_available {
-                        warn!(job_id, job_type, "Providers unavailable - pausing job");
-                        self.log_job(
-                            job_id,
-                            LogLevel::Warn,
-                            "Paused: LLM/embedding providers not available",
-                        )
-                        .await?;
+                if !actually_available {
+                    warn!(job_id, job_type, "Providers unavailable - pausing job");
+                    self.log_job(
+                        job_id,
+                        LogLevel::Warn,
+                        "Paused: LLM/embedding providers not available",
+                    )
+                    .await?;
 
-                        // Pause the job instead of failing
-                        let paused = db::pause_job_owned(
-                            &self.inner.db,
-                            job_id,
-                            &self.inner.worker_id,
-                            "LLM/embedding providers not available",
-                        )
-                        .await?;
+                    // Pause the job instead of failing
+                    let paused = db::pause_job_owned(
+                        &self.inner.db,
+                        job_id,
+                        &self.inner.worker_id,
+                        "LLM/embedding providers not available",
+                    )
+                    .await?;
 
-                        if paused.is_none() {
-                            return self.check_run_control(job_id).await;
-                        }
-
-                        // Return a special error that the caller can detect
-                        return Err(Error::Internal("PAUSED:providers_unavailable".to_string()));
+                    if paused.is_none() {
+                        return self.check_run_control(job_id).await;
                     }
+
+                    // Return a special error that the caller can detect
+                    return Err(Error::Internal("PAUSED:providers_unavailable".to_string()));
                 }
             }
         }
@@ -798,6 +882,10 @@ impl JobWorker {
         // Pause the job (same shape as the claim-time provider gate) so the
         // provider check loop auto-resumes it once a live probe succeeds,
         // instead of burning bounded retries against a dead provider.
+        // A sustained provider outage (embedding or LLM) is not a job failure:
+        // completed items stay durable and resume where they left off. Pause
+        // the job (`provider_unavailable`, zero retries spent) so the 30s
+        // provider check loop auto-resumes it once a live probe succeeds.
         let result = match result {
             Err(e) if matches!(e, Error::EmbeddingUnavailable(_)) => {
                 warn!(job_id, job_type, error = %e, "Embedding provider unavailable - pausing job");
@@ -824,6 +912,45 @@ impl JobWorker {
                 if paused.is_none() {
                     // Lost ownership or a cancel raced the pause; let run
                     // control decide the terminal state.
+                    self.check_run_control(job_id).await?;
+                }
+
+                Err(Error::Internal("PAUSED:providers_unavailable".to_string()))
+            }
+            Err(e) if matches!(e, Error::LlmUnavailable(_)) => {
+                warn!(job_id, job_type, error = %e, "LLM provider unavailable - pausing job");
+                // Confirm with a live probe through the guard. When the probe
+                // fails (401/403/500/offline), mark providers unavailable so
+                // the recovery loop waits for a live 200 before resuming even
+                // on the very first error. When the probe already passes
+                // (transient blip, or a router that answers 1-token probes but
+                // fails real calls), pause this job without marking the whole
+                // queue down so other jobs keep moving and the 30s loop
+                // retries this job without spending retry budget.
+                let probe_ok = self.inner.guard.probe_llm_after_failure().await;
+                if !probe_ok {
+                    *self.inner.providers_available.write().await = false;
+                }
+
+                self.log_job(
+                    job_id,
+                    LogLevel::Warn,
+                    &format!(
+                        "Paused: {}. The job resumes automatically when the provider recovers.",
+                        e
+                    ),
+                )
+                .await?;
+
+                let paused = db::pause_job_owned(
+                    &self.inner.db,
+                    job_id,
+                    &self.inner.worker_id,
+                    &e.to_string(),
+                )
+                .await?;
+
+                if paused.is_none() {
                     self.check_run_control(job_id).await?;
                 }
 
@@ -1243,6 +1370,9 @@ impl JobWorker {
                 )
                 .await?;
             }
+            Err(e) if matches!(e, Error::LlmUnavailable(_)) => {
+                return Err(e);
+            }
             Err(e) => {
                 self.log_job(
                     job_id,
@@ -1424,6 +1554,7 @@ impl JobWorker {
         let mut indexed = 0i32;
         let mut failed = 0i32;
         let mut first_error: Option<String> = None;
+        let mut llm_unavailable_error: Option<Error> = None;
         let mut logged_errors = 0usize;
 
         for (i, file_path) in files.iter().enumerate() {
@@ -1448,13 +1579,29 @@ impl JobWorker {
                     indexed += 1;
                     debug!(job_id, file = %file_path, "Indexed file");
                 }
-                // A sustained provider outage (the file already waited out
-                // the indexer's recovery patience) stalls every remaining
-                // file too. Stop here so the job pauses and auto-resumes;
-                // completed files are skipped by change detection on resume.
+                // A sustained embedding outage stalls every remaining file too.
+                // Stop here so the job pauses and auto-resumes; completed files
+                // are skipped by change detection on resume.
                 Err(e) if matches!(e, Error::EmbeddingUnavailable(_)) => {
                     warn!(job_id, file = %file_path, error = %e, "Embedding provider unavailable, stopping index pass");
                     return Err(e);
+                }
+                // LLM unavailable: when the live probe fails, wait_for_llm_slot
+                // fails fast with zero calls, so keep going through the remaining
+                // files in this batch so raw/single-chunk and reused-summary files
+                // still index, then pause the job at the end. When the probe
+                // passes (probe-passes-calls-fail or blip), stop immediately so
+                // remaining LLM-needing files don't each burn provider calls.
+                Err(e) if matches!(e, Error::LlmUnavailable(_)) => {
+                    let probe_ok = self.inner.guard.probe_llm_after_failure().await;
+                    if probe_ok {
+                        warn!(job_id, file = %file_path, error = %e, "LLM provider unavailable while probe passes, stopping index pass");
+                        return Err(e);
+                    }
+                    if llm_unavailable_error.is_none() {
+                        warn!(job_id, file = %file_path, error = %e, "LLM provider unavailable; deferring LLM-needing files while indexing LLM-free files");
+                        llm_unavailable_error = Some(e);
+                    }
                 }
                 Err(e) => {
                     failed += 1;
@@ -1519,6 +1666,10 @@ impl JobWorker {
                 ),
             )
             .await?;
+        }
+
+        if let Some(err) = llm_unavailable_error {
+            return Err(err);
         }
 
         // Log completion. The summary must report actual outcomes, not the
@@ -1978,7 +2129,7 @@ impl JobWorker {
             Err(e) => {
                 // A provider stall is pause-bound, not a failure — the pause
                 // intercept in process_job logs the resume promise.
-                if matches!(e, Error::EmbeddingUnavailable(_)) {
+                if matches!(e, Error::EmbeddingUnavailable(_) | Error::LlmUnavailable(_)) {
                     self.log_job(job_id, LogLevel::Warn, &format!("Reindex stalled: {}", e))
                         .await?;
                 } else {
@@ -2709,12 +2860,9 @@ impl JobWorker {
                     }
                 };
 
-                let pr_row = PrIndexerService::upsert_from_github_info(
-                    &self.inner.db,
-                    &project.id,
-                    &info,
-                )
-                .await?;
+                let pr_row =
+                    PrIndexerService::upsert_from_github_info(&self.inner.db, &project.id, &info)
+                        .await?;
 
                 if info.merged_at.is_none()
                     && !PrIndexerService::is_trusted_author_association(
@@ -2837,9 +2985,7 @@ impl JobWorker {
                     .github
                     .list_pull_requests(owner, repo, &state, PER_PAGE, page, &access_token)
                     .await
-                    .map_err(|e| {
-                        Error::Internal(format!("Failed to list pull requests: {}", e))
-                    })?;
+                    .map_err(|e| Error::Internal(format!("Failed to list pull requests: {}", e)))?;
 
                 if batch.is_empty() {
                     break;
@@ -2864,7 +3010,8 @@ impl JobWorker {
                         debug!(
                             job_id,
                             pr_number = info.number,
-                            author_association = info.author_association.as_deref().unwrap_or("NONE"),
+                            author_association =
+                                info.author_association.as_deref().unwrap_or("NONE"),
                             "Skipping unmerged non-member PR during backfill"
                         );
                         skipped += 1;
@@ -2998,7 +3145,7 @@ impl JobWorker {
                 Ok(())
             }
             Err(e)
-                if matches!(e, Error::EmbeddingUnavailable(_))
+                if matches!(e, Error::EmbeddingUnavailable(_) | Error::LlmUnavailable(_))
                     || is_paused_sentinel(&e)
                     || is_cancelled_sentinel(&e) =>
             {
@@ -3828,5 +3975,1219 @@ mod tests {
 
         stub.server.abort();
         llm_server.abort();
+    }
+
+    // ── Pause and auto-resume when no LLM provider answers ──────────
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LlmStubMode {
+        Healthy,
+        Auth401,
+        Server500,
+        ProbePassesCallsFail401,
+        TransientBlip,
+    }
+
+    struct ConfigurableLlmStub {
+        mode: Arc<std::sync::Mutex<LlmStubMode>>,
+        probe_hits: Arc<AtomicUsize>,
+        real_hits: Arc<AtomicUsize>,
+        llm: Arc<LlmService>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl ConfigurableLlmStub {
+        fn set_mode(&self, mode: LlmStubMode) {
+            *self.mode.lock().unwrap() = mode;
+        }
+    }
+
+    #[derive(Clone)]
+    struct LlmStubState {
+        mode: Arc<std::sync::Mutex<LlmStubMode>>,
+        probe_hits: Arc<AtomicUsize>,
+        real_hits: Arc<AtomicUsize>,
+        blip_fired: Arc<AtomicBool>,
+    }
+
+    async fn configurable_llm_stub(initial_mode: LlmStubMode) -> ConfigurableLlmStub {
+        use axum::{
+            extract::State, http::StatusCode, response::IntoResponse, routing::post, Json, Router,
+        };
+        use serde_json::{json, Value};
+
+        let mode = Arc::new(std::sync::Mutex::new(initial_mode));
+        let probe_hits = Arc::new(AtomicUsize::new(0));
+        let real_hits = Arc::new(AtomicUsize::new(0));
+        let blip_fired = Arc::new(AtomicBool::new(false));
+
+        let state = LlmStubState {
+            mode: mode.clone(),
+            probe_hits: probe_hits.clone(),
+            real_hits: real_hits.clone(),
+            blip_fired: blip_fired.clone(),
+        };
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(
+                    |State(state): State<LlmStubState>, Json(body): Json<Value>| async move {
+                        let prompt = body["messages"][0]["content"].as_str().unwrap_or("");
+                        let max_tokens = body["max_tokens"].as_u64().unwrap_or(0);
+                        let is_probe = prompt == "ping" && max_tokens == 1;
+                        if is_probe {
+                            state.probe_hits.fetch_add(1, AtomicOrdering::SeqCst);
+                        } else {
+                            state.real_hits.fetch_add(1, AtomicOrdering::SeqCst);
+                        }
+
+                        let current = *state.mode.lock().unwrap();
+                        let should_fail: Option<(StatusCode, &'static str)> = match current {
+                            LlmStubMode::Healthy => None,
+                            LlmStubMode::Auth401 => {
+                                Some((StatusCode::UNAUTHORIZED, "No model to run on"))
+                            }
+                            LlmStubMode::Server500 => {
+                                Some((StatusCode::INTERNAL_SERVER_ERROR, "upstream internal error"))
+                            }
+                            LlmStubMode::ProbePassesCallsFail401 => {
+                                if is_probe {
+                                    None
+                                } else {
+                                    Some((StatusCode::UNAUTHORIZED, "No model to run on"))
+                                }
+                            }
+                            LlmStubMode::TransientBlip => {
+                                if !is_probe && !state.blip_fired.swap(true, AtomicOrdering::SeqCst)
+                                {
+                                    Some((StatusCode::UNAUTHORIZED, "transient blip"))
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+
+                        if let Some((status, msg)) = should_fail {
+                            return (status, Json(json!({"error": {"message": msg}})))
+                                .into_response();
+                        }
+
+                        let n = prompt.matches("### Section ").count();
+                        let content = if is_probe {
+                            "ok".to_string()
+                        } else if n > 0 && prompt.contains("\"sections\"") {
+                            let sections: Vec<Value> = (1..=n)
+                                .map(|id| {
+                                    json!({
+                                        "id": id,
+                                        "title": format!("Section {id}"),
+                                        "summary": format!("Summary for section {id}.")
+                                    })
+                                })
+                                .collect();
+                            json!({
+                                "sections": sections,
+                                "file": {
+                                    "title": "Guide",
+                                    "summary": "A multi-section guide document.",
+                                    "keywords": ["guide", "sections"],
+                                    "tags": ["docs"],
+                                    "created_date": null
+                                }
+                            })
+                            .to_string()
+                        } else {
+                            "A concise summary.".to_string()
+                        };
+                        Json(json!({"choices": [{"message": {"content": content}}]}))
+                            .into_response()
+                    },
+                ),
+            )
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let llm = Arc::new(LlmService::from_config(&crate::config::LlmConfig {
+            providers: vec![crate::config::LlmProvider {
+                name: "test".to_string(),
+                provider_type: Some("openai_compat".to_string()),
+                base_url: format!("http://{address}"),
+                model: "test".to_string(),
+                api_key: "unused".to_string(),
+                priority: 1,
+                extra_headers: None,
+            }],
+        }));
+        ConfigurableLlmStub {
+            mode,
+            probe_hits,
+            real_hits,
+            llm,
+            server,
+        }
+    }
+
+    /// Two markdown sections large enough to split into two chunks and
+    /// therefore require LLM summarisation.
+    fn two_chunk_markdown() -> String {
+        let para_a: String = (1..=60)
+            .map(|i| {
+                format!("Line {i} of section one explains how background indexing pauses cleanly on outages.\n")
+            })
+            .collect();
+        let para_b: String = (1..=60)
+            .map(|i| {
+                format!("Line {i} of section two explains how the recovery loop resumes paused work later.\n")
+            })
+            .collect();
+        format!("# Section One\n\n{para_a}\n# Section Two\n\n{para_b}")
+    }
+
+    async fn project_in_tempdir(project_id: &str) -> (DbPool, tempfile::TempDir) {
+        let pool = db::init_pool(":memory:").await.unwrap();
+        db::migrate(&pool).await.unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let root_str = dir.path().to_string_lossy().to_string();
+        sqlx::query(
+            "INSERT INTO projects (id, slug, name, provider, root_path)
+             VALUES (?, ?, ?, 'local', ?)",
+        )
+        .bind(project_id)
+        .bind(project_id)
+        .bind(project_id)
+        .bind(&root_str)
+        .execute(&pool)
+        .await
+        .unwrap();
+        (pool, dir)
+    }
+
+    fn worker_with_stub_qdrant(
+        db: DbPool,
+        embeddings: Arc<EmbeddingService>,
+        llm: Arc<LlmService>,
+    ) -> (JobWorker, MemoryService) {
+        use crate::services::{FoldStorageService, QdrantService};
+
+        let qdrant = Arc::new(
+            QdrantService::new_stub_store(&fold_qdrant::QdrantConfig::new(
+                "http://127.0.0.1:1",
+                "llm_pause_",
+            ))
+            .unwrap(),
+        );
+        let memory = MemoryService::new(
+            db.clone(),
+            qdrant,
+            embeddings.clone(),
+            llm.clone(),
+            Arc::new(FoldStorageService::new()),
+        );
+        let commit_indexer = CommitIndexerService::new(db.clone(), memory.clone());
+        let indexer = IndexerService::new(memory.clone(), llm.clone());
+        let worker = JobWorker::new(
+            db,
+            memory.clone(),
+            commit_indexer,
+            Arc::new(GitHubService::new()),
+            Arc::new(GitLocalService::with_base_dir("./test-repos")),
+            indexer,
+            llm.clone(),
+            Arc::new(EventBroadcaster::new()),
+            PathBuf::from("./test-repos"),
+            IndexGuard::new(llm, embeddings),
+        );
+        (worker, memory)
+    }
+
+    /// Push route (`notify-changes` / webhook `index_repo`) with a 401 LLM
+    /// pauses `provider_unavailable` with zero retries spent, stays paused
+    /// while 401 persists, and auto-resumes + indexes once a model connects.
+    #[tokio::test]
+    async fn push_index_repo_pauses_on_llm_401_and_resumes_after_connect() {
+        let (pool, dir) = project_in_tempdir("proj-push-401").await;
+        std::fs::write(dir.path().join("guide.md"), two_chunk_markdown()).unwrap();
+
+        let embed_stub = provider_stub(true).await;
+        let llm_stub = configurable_llm_stub(LlmStubMode::Auth401).await;
+        let (worker, memory) = worker_with_stub_qdrant(
+            pool.clone(),
+            embed_stub.embeddings.clone(),
+            llm_stub.llm.clone(),
+        );
+
+        let job_id = crate::models::new_id();
+        db::create_job(
+            &pool,
+            db::CreateJob::new(job_id.clone(), JobType::IndexRepo)
+                .with_project("proj-push-401")
+                .with_payload(serde_json::json!({"files": ["guide.md"]})),
+        )
+        .await
+        .unwrap();
+        db::claim_job_by_id(&pool, &job_id, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("push job is claimable");
+
+        let err = worker
+            .process_job(&job_id, "index_repo")
+            .await
+            .expect_err("401 LLM must pause the push job");
+        assert!(is_paused_sentinel(&err), "{err:?}");
+
+        let job = db::get_job(&pool, &job_id).await.unwrap();
+        assert_eq!(job.status, "paused");
+        assert_eq!(job.blocked_reason.as_deref(), Some("provider_unavailable"));
+        assert_eq!(job.retry_count.unwrap_or(0), 0, "no retries spent");
+        assert!(!*worker.inner.providers_available.read().await);
+        assert_eq!(llm_stub.probe_hits.load(AtomicOrdering::SeqCst), 1);
+
+        // Recovery loop stays paused while 401 continues, reusing the cached probe.
+        assert_eq!(
+            worker.resume_paused_jobs_if_recovered().await.unwrap(),
+            None
+        );
+        assert_eq!(db::get_job(&pool, &job_id).await.unwrap().status, "paused");
+        assert_eq!(llm_stub.probe_hits.load(AtomicOrdering::SeqCst), 1);
+
+        // Even after the 30 s probe TTL expires, a still-401 LLM stays paused
+        // on one fresh live probe (never resumes on closed-breaker optimism).
+        worker.inner.guard.expire_probe_cache().await;
+        assert_eq!(
+            worker.resume_paused_jobs_if_recovered().await.unwrap(),
+            None
+        );
+        assert_eq!(db::get_job(&pool, &job_id).await.unwrap().status, "paused");
+        assert_eq!(llm_stub.probe_hits.load(AtomicOrdering::SeqCst), 2);
+
+        // A chat model connects. On the next 30 s probe window, the live probe
+        // passes, resumes the job, and the same worker indexes guide.md.
+        llm_stub.set_mode(LlmStubMode::Healthy);
+        worker.inner.guard.expire_probe_cache().await;
+        assert_eq!(
+            worker.resume_paused_jobs_if_recovered().await.unwrap(),
+            Some(1)
+        );
+        assert_eq!(llm_stub.probe_hits.load(AtomicOrdering::SeqCst), 3);
+        assert_eq!(db::get_job(&pool, &job_id).await.unwrap().status, "pending");
+
+        db::claim_job_by_id(&pool, &job_id, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("resumed job is claimable");
+        worker
+            .process_job(&job_id, "index_repo")
+            .await
+            .expect("resumed push job completes once LLM answers");
+
+        let done = db::get_job(&pool, &job_id).await.unwrap();
+        assert_eq!(done.status, "completed");
+        let indexed = memory
+            .list_indexed_file_paths("proj-push-401")
+            .await
+            .unwrap();
+        assert!(
+            indexed.iter().any(|p| p == "guide.md"),
+            "guide.md must be indexed after resume: {indexed:?}"
+        );
+
+        embed_stub.server.abort();
+        llm_stub.server.abort();
+    }
+
+    /// Project walk (`reindex_repo`) with a 401 LLM pauses `provider_unavailable`
+    /// without writing `index_failed` markers or pruning orphans, then completes
+    /// and prunes orphans once a model connects.
+    #[tokio::test]
+    async fn walk_reindex_repo_pauses_on_llm_401_and_resumes_after_connect() {
+        let (pool, dir) = project_in_tempdir("proj-walk-401").await;
+        std::fs::write(dir.path().join("guide.md"), two_chunk_markdown()).unwrap();
+
+        let embed_stub = provider_stub(true).await;
+        let llm_stub = configurable_llm_stub(LlmStubMode::Auth401).await;
+        let (worker, memory) = worker_with_stub_qdrant(
+            pool.clone(),
+            embed_stub.embeddings.clone(),
+            llm_stub.llm.clone(),
+        );
+
+        // Pre-existing orphan row: must NOT be removed when the walk stalls.
+        memory
+            .add_index_skip_marker(
+                "proj-walk-401",
+                "orphan-row",
+                "gone.md",
+                std::collections::HashMap::new(),
+            )
+            .await
+            .unwrap();
+
+        let job_id = crate::models::new_id();
+        db::create_job(
+            &pool,
+            db::CreateJob::new(job_id.clone(), JobType::ReindexRepo).with_project("proj-walk-401"),
+        )
+        .await
+        .unwrap();
+        db::claim_job_by_id(&pool, &job_id, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("walk job is claimable");
+
+        let err = worker
+            .process_job(&job_id, "reindex_repo")
+            .await
+            .expect_err("401 LLM must pause the walk job");
+        assert!(is_paused_sentinel(&err), "{err:?}");
+
+        let job = db::get_job(&pool, &job_id).await.unwrap();
+        assert_eq!(job.status, "paused");
+        assert_eq!(job.blocked_reason.as_deref(), Some("provider_unavailable"));
+        assert_eq!(job.retry_count.unwrap_or(0), 0);
+
+        // No failure marker written for guide.md, and orphan kept intact.
+        let guide_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memories WHERE project_id = 'proj-walk-401' AND file_path = 'guide.md'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            guide_rows, 0,
+            "outage must not write an index_failed marker"
+        );
+        let orphan_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memories WHERE project_id = 'proj-walk-401' AND file_path = 'gone.md'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(orphan_rows, 1, "stalled walk must not prune orphans");
+
+        // Model connects: after the probe TTL expires, the recovery loop
+        // live-probes, resumes the walk, indexes guide.md, and prunes the orphan.
+        llm_stub.set_mode(LlmStubMode::Healthy);
+        worker.inner.guard.expire_probe_cache().await;
+        assert_eq!(
+            worker.resume_paused_jobs_if_recovered().await.unwrap(),
+            Some(1)
+        );
+        db::claim_job_by_id(&pool, &job_id, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("resumed walk job is claimable");
+        worker
+            .process_job(&job_id, "reindex_repo")
+            .await
+            .expect("resumed walk completes");
+
+        assert_eq!(
+            db::get_job(&pool, &job_id).await.unwrap().status,
+            "completed"
+        );
+        let indexed = memory
+            .list_indexed_file_paths("proj-walk-401")
+            .await
+            .unwrap();
+        assert!(indexed.iter().any(|p| p == "guide.md"));
+        let orphan_after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memories WHERE project_id = 'proj-walk-401' AND file_path = 'gone.md'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(orphan_after, 0, "completed walk prunes the orphan");
+
+        embed_stub.server.abort();
+        llm_stub.server.abort();
+    }
+
+    /// Push route with a 500-returning LLM pauses `provider_unavailable`
+    /// instead of exhausting retries into `failed`, then resumes and indexes
+    /// once the provider recovers.
+    #[tokio::test]
+    async fn push_index_repo_pauses_on_llm_500_and_resumes_after_connect() {
+        let (pool, dir) = project_in_tempdir("proj-push-500").await;
+        std::fs::write(dir.path().join("guide.md"), two_chunk_markdown()).unwrap();
+
+        let embed_stub = provider_stub(true).await;
+        let llm_stub = configurable_llm_stub(LlmStubMode::Server500).await;
+        let (worker, memory) = worker_with_stub_qdrant(
+            pool.clone(),
+            embed_stub.embeddings.clone(),
+            llm_stub.llm.clone(),
+        );
+
+        let job_id = crate::models::new_id();
+        db::create_job(
+            &pool,
+            db::CreateJob::new(job_id.clone(), JobType::IndexRepo)
+                .with_project("proj-push-500")
+                .with_payload(serde_json::json!({"files": ["guide.md"]})),
+        )
+        .await
+        .unwrap();
+        db::claim_job_by_id(&pool, &job_id, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("job claimable");
+
+        let err = worker
+            .process_job(&job_id, "index_repo")
+            .await
+            .expect_err("500 LLM must pause the job");
+        assert!(is_paused_sentinel(&err), "{err:?}");
+
+        let job = db::get_job(&pool, &job_id).await.unwrap();
+        assert_eq!(job.status, "paused");
+        assert_eq!(job.blocked_reason.as_deref(), Some("provider_unavailable"));
+        assert_eq!(job.retry_count.unwrap_or(0), 0);
+        assert_eq!(
+            worker.resume_paused_jobs_if_recovered().await.unwrap(),
+            None
+        );
+
+        llm_stub.set_mode(LlmStubMode::Healthy);
+        worker.inner.guard.expire_probe_cache().await;
+        assert_eq!(
+            worker.resume_paused_jobs_if_recovered().await.unwrap(),
+            Some(1)
+        );
+        db::claim_job_by_id(&pool, &job_id, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("resumed job claimable");
+        worker
+            .process_job(&job_id, "index_repo")
+            .await
+            .expect("resumed job completes");
+
+        assert_eq!(
+            db::get_job(&pool, &job_id).await.unwrap().status,
+            "completed"
+        );
+        let indexed = memory
+            .list_indexed_file_paths("proj-push-500")
+            .await
+            .unwrap();
+        assert!(indexed.iter().any(|p| p == "guide.md"));
+
+        embed_stub.server.abort();
+        llm_stub.server.abort();
+    }
+
+    /// Boot-window case: a local router passes the 1-token probe at startup
+    /// but fails real summarisation calls until a working model is connected.
+    /// The pushed job must pause `provider_unavailable` (never spending retries
+    /// into `failed`) and index the file automatically on the recovery tick
+    /// after the model connects, with nothing pressed.
+    #[tokio::test]
+    async fn probe_passing_call_failing_boot_window_pauses_and_indexes_after_connect() {
+        let (pool, dir) = project_in_tempdir("proj-boot-win").await;
+        std::fs::write(dir.path().join("guide.md"), two_chunk_markdown()).unwrap();
+
+        let embed_stub = provider_stub(true).await;
+        let llm_stub = configurable_llm_stub(LlmStubMode::ProbePassesCallsFail401).await;
+        let (worker, memory) = worker_with_stub_qdrant(
+            pool.clone(),
+            embed_stub.embeddings.clone(),
+            llm_stub.llm.clone(),
+        );
+
+        // Startup probe passes because the router answers 1-token pings.
+        assert!(worker.probe_providers_available().await);
+
+        let job_id = crate::models::new_id();
+        db::create_job(
+            &pool,
+            db::CreateJob::new(job_id.clone(), JobType::IndexRepo)
+                .with_project("proj-boot-win")
+                .with_payload(serde_json::json!({"files": ["guide.md"]})),
+        )
+        .await
+        .unwrap();
+        db::claim_job_by_id(&pool, &job_id, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("job claimable");
+
+        // Attempt 1 fails real call -> paused provider_unavailable, 0 retries.
+        let err = worker
+            .process_job(&job_id, "index_repo")
+            .await
+            .expect_err("call failure must pause even when probe passes");
+        assert!(is_paused_sentinel(&err), "{err:?}");
+        let job = db::get_job(&pool, &job_id).await.unwrap();
+        assert_eq!(job.status, "paused");
+        assert_eq!(job.blocked_reason.as_deref(), Some("provider_unavailable"));
+        assert_eq!(job.retry_count.unwrap_or(0), 0);
+
+        // Next 30 s tick resumes while real calls still fail -> pauses again,
+        // still 0 retries (never ends failed).
+        assert_eq!(
+            worker.resume_paused_jobs_if_recovered().await.unwrap(),
+            Some(1)
+        );
+        db::claim_job_by_id(&pool, &job_id, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("re-claimable");
+        let err2 = worker
+            .process_job(&job_id, "index_repo")
+            .await
+            .expect_err("still pauses while real calls fail");
+        assert!(is_paused_sentinel(&err2), "{err2:?}");
+        let job2 = db::get_job(&pool, &job_id).await.unwrap();
+        assert_eq!(job2.status, "paused");
+        assert_eq!(job2.retry_count.unwrap_or(0), 0);
+
+        // User connects a working model inside the boot window: next recovery
+        // tick resumes the job and indexes the file with nothing pressed.
+        llm_stub.set_mode(LlmStubMode::Healthy);
+        assert_eq!(
+            worker.resume_paused_jobs_if_recovered().await.unwrap(),
+            Some(1)
+        );
+        db::claim_job_by_id(&pool, &job_id, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("claimable after connect");
+        worker
+            .process_job(&job_id, "index_repo")
+            .await
+            .expect("file indexes after model connects");
+
+        assert_eq!(
+            db::get_job(&pool, &job_id).await.unwrap().status,
+            "completed"
+        );
+        let indexed = memory
+            .list_indexed_file_paths("proj-boot-win")
+            .await
+            .unwrap();
+        assert!(indexed.iter().any(|p| p == "guide.md"));
+
+        embed_stub.server.abort();
+        llm_stub.server.abort();
+    }
+
+    /// A short/single-chunk file that goes through the raw-content path (no LLM
+    /// needed) still indexes even when the startup probe found the LLM down.
+    #[tokio::test]
+    async fn single_chunk_raw_file_still_indexes_when_llm_returns_401() {
+        let (pool, dir) = project_in_tempdir("proj-raw-ok").await;
+        std::fs::write(
+            dir.path().join("note.md"),
+            "A short single-line note that indexes raw with embeddings only and no LLM summary.",
+        )
+        .unwrap();
+
+        let embed_stub = provider_stub(true).await;
+        let llm_stub = configurable_llm_stub(LlmStubMode::Auth401).await;
+        let (worker, memory) = worker_with_stub_qdrant(
+            pool.clone(),
+            embed_stub.embeddings.clone(),
+            llm_stub.llm.clone(),
+        );
+
+        // Startup probe finds embeddings healthy and LLM 401 -> flag false.
+        let initial = worker.probe_providers_available().await;
+        assert!(!initial);
+        *worker.inner.providers_available.write().await = initial;
+
+        let job_id = crate::models::new_id();
+        db::create_job(
+            &pool,
+            db::CreateJob::new(job_id.clone(), JobType::IndexRepo)
+                .with_project("proj-raw-ok")
+                .with_payload(serde_json::json!({"files": ["note.md"]})),
+        )
+        .await
+        .unwrap();
+        db::claim_job_by_id(&pool, &job_id, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("job claimable");
+
+        worker
+            .process_job(&job_id, "index_repo")
+            .await
+            .expect("raw file needing no LLM must still index");
+
+        assert_eq!(
+            db::get_job(&pool, &job_id).await.unwrap().status,
+            "completed"
+        );
+        assert_eq!(
+            llm_stub.real_hits.load(AtomicOrdering::SeqCst),
+            0,
+            "raw file must not call the LLM"
+        );
+        let indexed = memory.list_indexed_file_paths("proj-raw-ok").await.unwrap();
+        assert!(indexed.iter().any(|p| p == "note.md"));
+
+        embed_stub.server.abort();
+        llm_stub.server.abort();
+    }
+
+    /// A transient LLM blip pauses the affected job (spending 0 retries) but
+    /// because the guard's live probe already passes, it does NOT flip
+    /// `providers_available` false for the rest of the queue.
+    #[tokio::test]
+    async fn transient_llm_blip_does_not_pause_rest_of_queue() {
+        let (pool, dir) = project_in_tempdir("proj-blip").await;
+        std::fs::write(dir.path().join("guide.md"), two_chunk_markdown()).unwrap();
+
+        let embed_stub = provider_stub(true).await;
+        let llm_stub = configurable_llm_stub(LlmStubMode::TransientBlip).await;
+        let (worker, _) = worker_with_stub_qdrant(
+            pool.clone(),
+            embed_stub.embeddings.clone(),
+            llm_stub.llm.clone(),
+        );
+
+        let push_job_id = crate::models::new_id();
+        db::create_job(
+            &pool,
+            db::CreateJob::new(push_job_id.clone(), JobType::IndexRepo)
+                .with_project("proj-blip")
+                .with_payload(serde_json::json!({"files": ["guide.md"]})),
+        )
+        .await
+        .unwrap();
+        db::claim_job_by_id(&pool, &push_job_id, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("push job claimable");
+
+        // Job 1 hits the single-call blip -> pauses, but live probe passes so
+        // providers_available remains true for other jobs.
+        let err = worker
+            .process_job(&push_job_id, "index_repo")
+            .await
+            .expect_err("blip pauses affected job");
+        assert!(is_paused_sentinel(&err), "{err:?}");
+        assert!(
+            *worker.inner.providers_available.read().await,
+            "passing live probe must keep providers_available true for the queue"
+        );
+
+        // Job 2 (LLM-requiring GenerateSummary) runs straight away without pausing.
+        let summary_job_id = crate::models::new_id();
+        db::create_job(
+            &pool,
+            db::CreateJob::new(summary_job_id.clone(), JobType::GenerateSummary)
+                .with_project("proj-blip")
+                .with_payload(
+                    serde_json::json!({"content": "hello world", "summary_type": "code"}),
+                ),
+        )
+        .await
+        .unwrap();
+        db::claim_job_by_id(&pool, &summary_job_id, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("summary job claimable");
+        worker
+            .process_job(&summary_job_id, "generate_summary")
+            .await
+            .expect("rest of queue must keep moving after a transient blip");
+        assert_eq!(
+            db::get_job(&pool, &summary_job_id).await.unwrap().status,
+            "completed"
+        );
+
+        // And the recovery loop resumes Job 1 immediately on the next tick.
+        assert_eq!(
+            worker.resume_paused_jobs_if_recovered().await.unwrap(),
+            Some(1)
+        );
+        db::claim_job_by_id(&pool, &push_job_id, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("resumed push job claimable");
+        worker
+            .process_job(&push_job_id, "index_repo")
+            .await
+            .expect("job 1 completes after blip");
+        assert_eq!(
+            db::get_job(&pool, &push_job_id).await.unwrap().status,
+            "completed"
+        );
+
+        embed_stub.server.abort();
+        llm_stub.server.abort();
+    }
+
+    /// A burst of failing push jobs during a 401 outage costs at most one
+    /// probe call across the whole burst, and once cached, later jobs pause
+    /// without issuing any further LLM calls.
+    #[tokio::test]
+    async fn burst_of_401_jobs_costs_one_probe_across_jobs() {
+        let (pool, dir) = project_in_tempdir("proj-burst").await;
+        std::fs::write(dir.path().join("a.md"), two_chunk_markdown()).unwrap();
+        std::fs::write(dir.path().join("b.md"), two_chunk_markdown()).unwrap();
+        std::fs::write(dir.path().join("c.md"), two_chunk_markdown()).unwrap();
+
+        let embed_stub = provider_stub(true).await;
+        let llm_stub = configurable_llm_stub(LlmStubMode::Auth401).await;
+        let (worker, _) = worker_with_stub_qdrant(
+            pool.clone(),
+            embed_stub.embeddings.clone(),
+            llm_stub.llm.clone(),
+        );
+
+        for name in ["a.md", "b.md", "c.md"] {
+            let job_id = crate::models::new_id();
+            db::create_job(
+                &pool,
+                db::CreateJob::new(job_id.clone(), JobType::IndexRepo)
+                    .with_project("proj-burst")
+                    .with_payload(serde_json::json!({"files": [name]})),
+            )
+            .await
+            .unwrap();
+            db::claim_job_by_id(&pool, &job_id, worker.worker_id())
+                .await
+                .unwrap()
+                .expect("job claimable");
+            let err = worker
+                .process_job(&job_id, "index_repo")
+                .await
+                .expect_err("each job must pause");
+            assert!(is_paused_sentinel(&err), "{err:?}");
+            let job = db::get_job(&pool, &job_id).await.unwrap();
+            assert_eq!(job.status, "paused");
+            assert_eq!(job.blocked_reason.as_deref(), Some("provider_unavailable"));
+            assert_eq!(job.retry_count.unwrap_or(0), 0);
+        }
+
+        assert_eq!(
+            llm_stub.probe_hits.load(AtomicOrdering::SeqCst),
+            1,
+            "the whole 401 burst must cost exactly one probe"
+        );
+        assert_eq!(
+            llm_stub.real_hits.load(AtomicOrdering::SeqCst),
+            1,
+            "once the first job caches the failed probe, later jobs pause without extra LLM calls"
+        );
+
+        embed_stub.server.abort();
+        llm_stub.server.abort();
+    }
+
+    /// An install with ONLY an embedding provider (no LLM configured) can
+    /// still run `heal_embeddings` in place, and recovers paused heal jobs
+    /// without waiting for an LLM provider while keeping LLM-needing jobs paused.
+    #[tokio::test]
+    async fn heal_job_runs_and_recovers_on_embeddings_only_install() {
+        use crate::services::memory::heal_tests::indexed_project;
+
+        let p = indexed_project().await;
+        let rows = p.indexed_inputs.len();
+        p.lose_vectors().await;
+
+        // Swap in a no-LLM service (embeddings-only install).
+        let no_llm = Arc::new(LlmService::from_config(&crate::config::LlmConfig {
+            providers: vec![],
+        }));
+        let memory = MemoryService::new(
+            p.db.clone(),
+            p.qdrant.clone(),
+            p.embeddings.service.clone(),
+            no_llm.clone(),
+            Arc::new(crate::services::FoldStorageService::new()),
+        );
+        let commit_indexer = CommitIndexerService::new(p.db.clone(), memory.clone());
+        let indexer = IndexerService::new(memory.clone(), no_llm.clone());
+        let worker = JobWorker::new(
+            p.db.clone(),
+            memory,
+            commit_indexer,
+            Arc::new(GitHubService::new()),
+            Arc::new(GitLocalService::with_base_dir("./test-repos")),
+            indexer,
+            no_llm.clone(),
+            Arc::new(EventBroadcaster::new()),
+            PathBuf::from("./test-repos"),
+            IndexGuard::new(no_llm, p.embeddings.service.clone()),
+        );
+
+        // Startup probe sees no LLM -> providers_available is false.
+        // Drain the single probe input from the recording stub before checking
+        // the heal's own inputs.
+        let initial = worker.probe_providers_available().await;
+        assert!(!initial);
+        *worker.inner.providers_available.write().await = initial;
+        let _ = p.embeddings.take_inputs();
+
+        // Heal still runs because its claim gate checks Embedding only.
+        let heal_job_id = claimed_heal_job(&p.db, &worker, &p.project_id).await;
+        worker
+            .process_job(&heal_job_id, "heal_embeddings")
+            .await
+            .expect("heal must run on an embeddings-only install");
+        assert_eq!(
+            db::get_job(&p.db, &heal_job_id).await.unwrap().status,
+            "completed"
+        );
+        assert_eq!(p.embeddings.take_inputs().len(), rows);
+
+        // Recovery of paused embedding-only jobs does not wake LLM-needing jobs.
+        let paused_heal = crate::models::new_id();
+        db::create_job(
+            &p.db,
+            db::CreateJob::new(paused_heal.clone(), JobType::HealEmbeddings)
+                .with_project(&p.project_id),
+        )
+        .await
+        .unwrap();
+        let paused_reindex = crate::models::new_id();
+        db::create_job(
+            &p.db,
+            db::CreateJob::new(paused_reindex.clone(), JobType::ReindexRepo)
+                .with_project(&p.project_id),
+        )
+        .await
+        .unwrap();
+        for id in [&paused_heal, &paused_reindex] {
+            sqlx::query(
+                "UPDATE jobs SET status = 'paused', blocked_reason = 'provider_unavailable'
+                 WHERE id = ?",
+            )
+            .bind(id)
+            .execute(&p.db)
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(
+            worker
+                .resume_paused_embedding_only_jobs_if_recovered()
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            db::get_job(&p.db, &paused_heal).await.unwrap().status,
+            "pending"
+        );
+        assert_eq!(
+            db::get_job(&p.db, &paused_reindex).await.unwrap().status,
+            "paused",
+            "LLM-needing reindex must stay paused while no LLM is configured"
+        );
+
+        // A provider-paused heal whose project is paused hands off to
+        // project_paused instead of returning to pending (mirrors #88).
+        let paused_proj_heal = crate::models::new_id();
+        db::create_job(
+            &p.db,
+            db::CreateJob::new(paused_proj_heal.clone(), JobType::HealEmbeddings)
+                .with_project(&p.project_id),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE jobs SET status = 'paused', blocked_reason = 'provider_unavailable'
+             WHERE id = ?",
+        )
+        .bind(&paused_proj_heal)
+        .execute(&p.db)
+        .await
+        .unwrap();
+        db::set_project_pause(&p.db, &p.project_id, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .resume_paused_embedding_only_jobs_if_recovered()
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        let handed = db::get_job(&p.db, &paused_proj_heal).await.unwrap();
+        assert_eq!(handed.status, "paused");
+        assert_eq!(handed.blocked_reason.as_deref(), Some("project_paused"));
+
+        p.stop();
+    }
+
+    /// Canary mode caps spend when the 1-token probe passes while real calls
+    /// fail: with 5 paused jobs, each recovery tick wakes at most one canary
+    /// job (growing real calls by at most one job's worth and probes by 0),
+    /// and once a real call succeeds the remaining paused jobs all resume.
+    #[tokio::test]
+    async fn probe_passing_call_failing_canary_caps_resumes_to_one_job_per_tick() {
+        let (pool, dir) = project_in_tempdir("proj-canary").await;
+        for i in 0..5 {
+            std::fs::write(dir.path().join(format!("doc-{i}.md")), two_chunk_markdown()).unwrap();
+        }
+
+        let embed_stub = provider_stub(true).await;
+        let llm_stub = configurable_llm_stub(LlmStubMode::ProbePassesCallsFail401).await;
+        let (worker, _) = worker_with_stub_qdrant(
+            pool.clone(),
+            embed_stub.embeddings.clone(),
+            llm_stub.llm.clone(),
+        );
+
+        // First job fails a real call while the 1-token probe passes -> arms
+        // canary mode and pauses job 0.
+        let mut job_ids = Vec::new();
+        for i in 0..5 {
+            let job_id = crate::models::new_id();
+            db::create_job(
+                &pool,
+                db::CreateJob::new(job_id.clone(), JobType::IndexRepo)
+                    .with_project("proj-canary")
+                    .with_payload(serde_json::json!({"files": [format!("doc-{i}.md")]})),
+            )
+            .await
+            .unwrap();
+            job_ids.push(job_id);
+        }
+
+        // Run job 0 to arm canary mode; pause the other 4 as provider_unavailable.
+        db::claim_job_by_id(&pool, &job_ids[0], worker.worker_id())
+            .await
+            .unwrap()
+            .expect("job 0 claimable");
+        let err = worker
+            .process_job(&job_ids[0], "index_repo")
+            .await
+            .expect_err("job 0 pauses");
+        assert!(is_paused_sentinel(&err), "{err:?}");
+        for id in &job_ids[1..] {
+            sqlx::query(
+                "UPDATE jobs SET status = 'paused', blocked_reason = 'provider_unavailable'
+                 WHERE id = ?",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        assert!(worker.inner.guard.is_llm_canary_mode().await);
+
+        let mut prev_real = llm_stub.real_hits.load(AtomicOrdering::SeqCst);
+        let mut prev_probe = llm_stub.probe_hits.load(AtomicOrdering::SeqCst);
+
+        // Two recovery ticks while real calls still fail: each tick wakes at
+        // most 1 canary job, round-robins across distinct jobs (via
+        // started_at ASC), and adds at most 1 job's worth of real hits.
+        let mut woken_ids = Vec::new();
+        for tick in 1..=2 {
+            assert_eq!(
+                worker.resume_paused_jobs_if_recovered().await.unwrap(),
+                Some(1),
+                "tick {tick} must wake only one canary job"
+            );
+            let claimed = db::claim_job(&pool, worker.worker_id())
+                .await
+                .unwrap()
+                .expect("one canary job is pending");
+            woken_ids.push(claimed.id.clone());
+            assert!(
+                db::claim_job(&pool, worker.worker_id())
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "the other 4 paused jobs must stay paused on tick {tick}"
+            );
+            let err = worker
+                .process_job(&claimed.id, "index_repo")
+                .await
+                .expect_err("canary pauses again while real calls fail");
+            assert!(is_paused_sentinel(&err), "{err:?}");
+
+            let now_real = llm_stub.real_hits.load(AtomicOrdering::SeqCst);
+            let now_probe = llm_stub.probe_hits.load(AtomicOrdering::SeqCst);
+            assert!(
+                now_real - prev_real <= 1,
+                "tick {tick}: real hits grew by {} (expected <= 1)",
+                now_real - prev_real
+            );
+            assert_eq!(
+                now_probe, prev_probe,
+                "tick {tick}: canary mode must reuse cached probe inside TTL"
+            );
+            prev_real = now_real;
+            prev_probe = now_probe;
+        }
+        assert_ne!(
+            woken_ids[0], woken_ids[1],
+            "two canary ticks must round-robin across different jobs, not repeat the same one"
+        );
+
+        // Model connects: next tick wakes 1 canary job which succeeds and
+        // clears canary mode; the following tick wakes all 4 remaining jobs.
+        llm_stub.set_mode(LlmStubMode::Healthy);
+        assert_eq!(
+            worker.resume_paused_jobs_if_recovered().await.unwrap(),
+            Some(1)
+        );
+        let canary = db::claim_job(&pool, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("canary claimable");
+        worker
+            .process_job(&canary.id, "index_repo")
+            .await
+            .expect("canary succeeds once model connects");
+        assert!(
+            !worker.inner.guard.is_llm_canary_mode().await,
+            "a real completion clears canary mode"
+        );
+        assert_eq!(
+            worker.resume_paused_jobs_if_recovered().await.unwrap(),
+            Some(4),
+            "all remaining paused jobs resume once canary succeeds"
+        );
+
+        embed_stub.server.abort();
+        llm_stub.server.abort();
+    }
+
+    /// Under a 401 LLM outage, a pass containing an LLM-needing file (`a.md`)
+    /// before a raw single-chunk file (`z.md`) still indexes `z.md` on BOTH
+    /// the push route (`index_repo`) and the walk route (`reindex_repo`),
+    /// leaves no `index_failed` marker on `a.md`, preserves orphans on the
+    /// walk, and pauses the job `provider_unavailable`.
+    #[tokio::test]
+    async fn mixed_pass_indexes_raw_file_after_llm_file_under_401() {
+        let embed_stub = provider_stub(true).await;
+        let llm_stub = configurable_llm_stub(LlmStubMode::Auth401).await;
+
+        // 1) Push route (`index_repo`): a.md (2 chunks) then z.md (raw).
+        let (push_pool, push_dir) = project_in_tempdir("proj-mix-push").await;
+        std::fs::write(push_dir.path().join("a.md"), two_chunk_markdown()).unwrap();
+        std::fs::write(
+            push_dir.path().join("z.md"),
+            "A single-line raw note after an LLM-needing file must still index under a 401.",
+        )
+        .unwrap();
+        let (push_worker, push_memory) = worker_with_stub_qdrant(
+            push_pool.clone(),
+            embed_stub.embeddings.clone(),
+            llm_stub.llm.clone(),
+        );
+
+        let push_job = crate::models::new_id();
+        db::create_job(
+            &push_pool,
+            db::CreateJob::new(push_job.clone(), JobType::IndexRepo)
+                .with_project("proj-mix-push")
+                .with_payload(serde_json::json!({"files": ["a.md", "z.md"]})),
+        )
+        .await
+        .unwrap();
+        db::claim_job_by_id(&push_pool, &push_job, push_worker.worker_id())
+            .await
+            .unwrap()
+            .expect("push job claimable");
+        let err = push_worker
+            .process_job(&push_job, "index_repo")
+            .await
+            .expect_err("push job pauses for a.md");
+        assert!(is_paused_sentinel(&err), "{err:?}");
+
+        let job = db::get_job(&push_pool, &push_job).await.unwrap();
+        assert_eq!(job.status, "paused");
+        assert_eq!(job.blocked_reason.as_deref(), Some("provider_unavailable"));
+        assert_eq!(job.retry_count.unwrap_or(0), 0);
+
+        let push_indexed = push_memory
+            .list_indexed_file_paths("proj-mix-push")
+            .await
+            .unwrap();
+        assert!(
+            push_indexed.iter().any(|p| p == "z.md"),
+            "z.md must be indexed on push route even after a.md hit 401: {push_indexed:?}"
+        );
+        let push_a_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memories WHERE project_id = 'proj-mix-push' AND file_path = 'a.md'",
+        )
+        .fetch_one(&push_pool)
+        .await
+        .unwrap();
+        assert_eq!(push_a_rows, 0, "no index_failed marker on a.md");
+
+        // 2) Walk route (`reindex_repo`): a.md (2 chunks) + z.md (raw) + orphan gone.md.
+        let (walk_pool, walk_dir) = project_in_tempdir("proj-mix-walk").await;
+        std::fs::write(walk_dir.path().join("a.md"), two_chunk_markdown()).unwrap();
+        std::fs::write(
+            walk_dir.path().join("z.md"),
+            "A single-line raw note in a project walk must still index under a 401.",
+        )
+        .unwrap();
+        let (walk_worker, walk_memory) = worker_with_stub_qdrant(
+            walk_pool.clone(),
+            embed_stub.embeddings.clone(),
+            llm_stub.llm.clone(),
+        );
+        walk_memory
+            .add_index_skip_marker(
+                "proj-mix-walk",
+                "orphan-mix",
+                "gone.md",
+                std::collections::HashMap::new(),
+            )
+            .await
+            .unwrap();
+
+        let walk_job = crate::models::new_id();
+        db::create_job(
+            &walk_pool,
+            db::CreateJob::new(walk_job.clone(), JobType::ReindexRepo)
+                .with_project("proj-mix-walk"),
+        )
+        .await
+        .unwrap();
+        db::claim_job_by_id(&walk_pool, &walk_job, walk_worker.worker_id())
+            .await
+            .unwrap()
+            .expect("walk job claimable");
+        let err = walk_worker
+            .process_job(&walk_job, "reindex_repo")
+            .await
+            .expect_err("walk job pauses for a.md");
+        assert!(is_paused_sentinel(&err), "{err:?}");
+
+        let wjob = db::get_job(&walk_pool, &walk_job).await.unwrap();
+        assert_eq!(wjob.status, "paused");
+        assert_eq!(wjob.blocked_reason.as_deref(), Some("provider_unavailable"));
+        assert_eq!(wjob.retry_count.unwrap_or(0), 0);
+
+        let walk_indexed = walk_memory
+            .list_indexed_file_paths("proj-mix-walk")
+            .await
+            .unwrap();
+        assert!(
+            walk_indexed.iter().any(|p| p == "z.md"),
+            "z.md must be indexed on walk route even after a.md hit 401: {walk_indexed:?}"
+        );
+        let walk_a_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memories WHERE project_id = 'proj-mix-walk' AND file_path = 'a.md'",
+        )
+        .fetch_one(&walk_pool)
+        .await
+        .unwrap();
+        assert_eq!(walk_a_rows, 0, "no index_failed marker on a.md");
+        let orphan_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memories WHERE project_id = 'proj-mix-walk' AND file_path = 'gone.md'",
+        )
+        .fetch_one(&walk_pool)
+        .await
+        .unwrap();
+        assert_eq!(orphan_rows, 1, "incomplete walk must not prune orphans");
+
+        embed_stub.server.abort();
+        llm_stub.server.abort();
     }
 }

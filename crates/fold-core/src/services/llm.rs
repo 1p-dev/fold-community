@@ -8,7 +8,7 @@
 //! for initial seeding.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -241,6 +241,10 @@ struct LlmServiceInner {
     last_error_at: RwLock<Option<Instant>>,
     /// Consecutive error count
     error_count: AtomicU32,
+    /// Monotonic counter incremented only on a real completion success
+    /// (never on a 1-token probe). Lets `IndexGuard` clear canary resume mode
+    /// once a real call succeeds.
+    real_success_seq: AtomicU64,
     /// When we last checked health
     last_health_check: RwLock<Option<Instant>>,
     /// Providers deferred by an upstream 429 Retry-After, keyed by provider
@@ -442,6 +446,7 @@ impl LlmService {
                 last_error: RwLock::new(None),
                 last_error_at: RwLock::new(None),
                 error_count: AtomicU32::new(0),
+                real_success_seq: AtomicU64::new(0),
                 last_health_check: RwLock::new(None),
                 rate_limit_deferrals: RwLock::new(HashMap::new()),
                 _token_usage_retention_shutdown: Some(token_usage_retention_shutdown),
@@ -492,6 +497,7 @@ impl LlmService {
                 last_error: RwLock::new(None),
                 last_error_at: RwLock::new(None),
                 error_count: AtomicU32::new(0),
+                real_success_seq: AtomicU64::new(0),
                 last_health_check: RwLock::new(None),
                 rate_limit_deferrals: RwLock::new(HashMap::new()),
                 _token_usage_retention_shutdown: None,
@@ -532,6 +538,11 @@ impl LlmService {
     /// True when at least one provider is configured.
     pub async fn has_providers(&self) -> bool {
         !self.inner.providers.read().await.is_empty()
+    }
+
+    /// Monotonic count of real completion successes (excludes 1-token probes).
+    pub fn real_success_seq(&self) -> u64 {
+        self.inner.real_success_seq.load(Ordering::Relaxed)
     }
 
     /// True while recent calls have all failed (breaker open), regardless
@@ -776,16 +787,21 @@ impl LlmService {
         };
 
         if providers.is_empty() {
-            return Err(Error::Llm("No LLM providers configured".to_string()));
+            return Err(Error::LlmUnavailable(
+                "No LLM providers configured".to_string(),
+            ));
         }
 
-        let mut last_error = None;
+        let mut last_error: Option<Error> = None;
+        let mut tried_any = false;
+        let mut saw_deterministic_error = false;
 
         for provider in &providers {
             if !provider.has_credentials() {
                 debug!(provider = %provider.name, "Skipping provider without credentials");
                 continue;
             }
+            tried_any = true;
 
             let call_start = Instant::now();
             match self
@@ -833,11 +849,15 @@ impl LlmService {
                             warn!(%error, project_id, "Failed to record project LLM token usage");
                         }
                     }
-                    // Clear error state on success
+                    // Clear error state on success and record a real completion.
+                    self.inner.real_success_seq.fetch_add(1, Ordering::Relaxed);
                     self.clear_error().await;
                     return Ok(response.content);
                 }
                 Err(e) => {
+                    if !Self::is_provider_unavailable_error(&e) {
+                        saw_deterministic_error = true;
+                    }
                     warn!(
                         provider = %provider.name,
                         error = %e,
@@ -849,11 +869,17 @@ impl LlmService {
         }
 
         // Record error when all providers fail
-        let error_msg = last_error
-            .as_ref()
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "All providers failed".to_string());
+        let error_msg = match &last_error {
+            Some(Error::Llm(msg) | Error::LlmUnavailable(msg)) => msg.clone(),
+            Some(other) => other.to_string(),
+            None if !tried_any => "No credentialed LLM providers available".to_string(),
+            None => "All providers failed".to_string(),
+        };
         self.record_error(&error_msg).await;
+
+        if !tried_any || !saw_deterministic_error {
+            return Err(Error::LlmUnavailable(error_msg));
+        }
 
         Err(last_error.unwrap_or_else(|| Error::Llm("All providers failed".to_string())))
     }
@@ -955,6 +981,39 @@ impl LlmService {
                     delay *= 2;
                 }
             }
+        }
+    }
+
+    /// True when a provider failure means the LLM dependency cannot serve
+    /// requests (auth/model unavailable 401/403, missing endpoint/model 404,
+    /// timeout 408, rate limit/deferral 429, server 5xx, transport outage, or
+    /// missing credentials), as opposed to a deterministic per-input rejection
+    /// (400/413/422) or an unusable 200 response.
+    fn is_provider_unavailable_error(error: &Error) -> bool {
+        if matches!(error, Error::RateLimitExceeded | Error::LlmUnavailable(_)) {
+            return true;
+        }
+        if Self::is_transport_error(error) {
+            return true;
+        }
+        match error {
+            Error::Llm(msg) => {
+                msg.contains("deferred by upstream Retry-After")
+                    || msg.starts_with("No credentials for provider ")
+                    || msg.starts_with("Provider returned 401")
+                    || msg.starts_with("Provider returned 403")
+                    || msg.starts_with("Provider returned 404")
+                    || msg.starts_with("Provider returned 408")
+                    || msg.starts_with("Provider returned 429")
+                    || msg.starts_with("Provider returned 5")
+                    // Gemini reports bad or expired API keys as HTTP 400 rather
+                    // than 401/403.
+                    || (msg.starts_with("Provider returned 400")
+                        && (msg.contains("API_KEY_INVALID")
+                            || msg.contains("API key not valid")
+                            || msg.contains("API key expired")))
+            }
+            _ => false,
         }
     }
 
@@ -2418,6 +2477,7 @@ mod tests {
                 last_error: RwLock::new(None),
                 last_error_at: RwLock::new(None),
                 error_count: AtomicU32::new(0),
+                real_success_seq: AtomicU64::new(0),
                 last_health_check: RwLock::new(None),
                 rate_limit_deferrals: RwLock::new(HashMap::new()),
                 _token_usage_retention_shutdown: None,
@@ -2608,6 +2668,7 @@ mod tests {
                 last_error: RwLock::new(None),
                 last_error_at: RwLock::new(None),
                 error_count: AtomicU32::new(0),
+                real_success_seq: AtomicU64::new(0),
                 last_health_check: RwLock::new(None),
                 rate_limit_deferrals: RwLock::new(HashMap::new()),
                 _token_usage_retention_shutdown: None,
@@ -2724,7 +2785,7 @@ mod tests {
         let error = service.complete("prompt", 10).await.unwrap_err();
         let elapsed = started.elapsed();
         assert!(
-            matches!(&error, Error::Llm(msg) if msg.starts_with(SEND_FAILED_PREFIX)),
+            matches!(&error, Error::LlmUnavailable(msg) if msg.starts_with(SEND_FAILED_PREFIX)),
             "{error}"
         );
         assert!(
@@ -2898,5 +2959,85 @@ mod tests {
         assert!(service.is_available().await);
 
         server.abort();
+    }
+
+    #[test]
+    fn provider_unavailable_classifier_separates_outages_from_input_rejections() {
+        for unavailable in [
+            Error::RateLimitExceeded,
+            Error::LlmUnavailable("down".to_string()),
+            Error::Llm(format!("{SEND_FAILED_PREFIX}connection refused")),
+            Error::Llm(format!("{READ_FAILED_PREFIX}connection reset")),
+            Error::Llm("Provider test deferred by upstream Retry-After for 600s more".to_string()),
+            Error::Llm("No credentials for provider openai".to_string()),
+            Error::Llm("Provider returned 401 Unauthorized: No model to run on".to_string()),
+            Error::Llm("Provider returned 403 Forbidden: key revoked".to_string()),
+            Error::Llm("Provider returned 404 Not Found: model not found".to_string()),
+            Error::Llm("Provider returned 408 Request Timeout: slow".to_string()),
+            Error::Llm("Provider returned 429 Too Many Requests: limit".to_string()),
+            Error::Llm("Provider returned 500 Internal Server Error: boom".to_string()),
+            Error::Llm("Provider returned 503 Service Unavailable: busy".to_string()),
+            Error::Llm(
+                "Provider returned 400 Bad Request: {\"error\":{\"status\":\"INVALID_ARGUMENT\",\"details\":[{\"reason\":\"API_KEY_INVALID\"}]}}".to_string(),
+            ),
+            Error::Llm("Provider returned 400 Bad Request: API key not valid. Please pass a valid API key.".to_string()),
+            Error::Llm("Provider returned 400 Bad Request: API key expired. Please renew the API key.".to_string()),
+        ] {
+            assert!(
+                LlmService::is_provider_unavailable_error(&unavailable),
+                "expected provider-unavailable: {unavailable}"
+            );
+        }
+
+        for per_item in [
+            Error::Llm("Provider returned 400 Bad Request: prompt too long".to_string()),
+            Error::Llm("Provider returned 413 Payload Too Large: oversized".to_string()),
+            Error::Llm("Provider returned 422 Unprocessable Entity: bad json".to_string()),
+            Error::Llm("Failed to parse response: invalid json".to_string()),
+            Error::Llm("No content in test response".to_string()),
+        ] {
+            assert!(
+                !LlmService::is_provider_unavailable_error(&per_item),
+                "expected per-item error, not outage: {per_item}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_and_missing_provider_errors_return_llm_unavailable() {
+        // No providers configured.
+        let empty = LlmService::from_config(&LlmConfig { providers: vec![] });
+        assert!(matches!(
+            empty.complete("prompt", 10).await.unwrap_err(),
+            Error::LlmUnavailable(_)
+        ));
+
+        // 401 ("No model to run on"), 403, and 404 all map to LlmUnavailable.
+        for status in [
+            axum::http::StatusCode::UNAUTHORIZED,
+            axum::http::StatusCode::FORBIDDEN,
+            axum::http::StatusCode::NOT_FOUND,
+        ] {
+            let app = Router::new().route(
+                "/chat/completions",
+                post(move || async move {
+                    (
+                        status,
+                        Json(json!({"error": {"message": "No model to run on"}})),
+                    )
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let service = service_for(address);
+            let err = service.complete("prompt", 10).await.unwrap_err();
+            assert!(
+                matches!(err, Error::LlmUnavailable(_)),
+                "status {status} should map to LlmUnavailable, got {err:?}"
+            );
+            server.abort();
+        }
     }
 }

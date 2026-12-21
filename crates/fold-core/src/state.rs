@@ -113,7 +113,9 @@ impl AppState {
         ));
 
         // Initialize indexer (no longer wired to git service)
-        let indexer = IndexerService::new(memory.clone(), llm.clone()).with_job_logging(db.clone());
+        let indexer = IndexerService::new(memory.clone(), llm.clone())
+            .with_job_logging(db.clone())
+            .with_guard(index_guard.clone());
 
         let graph = GraphService::new(db.clone());
 
@@ -214,7 +216,9 @@ impl AppState {
         ));
 
         // Initialize indexer (no longer wired to git service)
-        let indexer = IndexerService::new(memory.clone(), llm.clone()).with_job_logging(db.clone());
+        let indexer = IndexerService::new(memory.clone(), llm.clone())
+            .with_job_logging(db.clone())
+            .with_guard(index_guard.clone());
 
         let graph = GraphService::new(db.clone());
 

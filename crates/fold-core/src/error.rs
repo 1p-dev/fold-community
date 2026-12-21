@@ -66,6 +66,13 @@ pub enum Error {
     #[error("Embedding provider unavailable: {0}")]
     EmbeddingUnavailable(String),
 
+    /// No LLM provider is currently able to answer (no provider configured,
+    /// auth/model unavailable such as 401/403, all providers deferred, 5xx or
+    /// transport outage). Transient by contract: indexing jobs pause with
+    /// `provider_unavailable` and auto-resume when a provider answers.
+    #[error("LLM provider unavailable: {0}")]
+    LlmUnavailable(String),
+
     #[error("LLM error: {0}")]
     Llm(String),
 
@@ -144,7 +151,9 @@ impl Error {
             Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
 
             // 503 — transient dependency outage; the caller can retry later
-            Self::EmbeddingUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::EmbeddingUnavailable(_) | Self::LlmUnavailable(_) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
 
             // 502
             Self::GitHub(_) | Self::GitLab(_) | Self::Llm(_) => StatusCode::BAD_GATEWAY,
@@ -175,6 +184,7 @@ impl Error {
             Self::VectorStore(_) => "VECTOR_STORE_ERROR",
             Self::Embedding(_) => "EMBEDDING_ERROR",
             Self::EmbeddingUnavailable(_) => "EMBEDDING_UNAVAILABLE",
+            Self::LlmUnavailable(_) => "LLM_UNAVAILABLE",
             Self::Llm(_) => "LLM_ERROR",
             Self::GitHub(_) => "GITHUB_ERROR",
             Self::GitLab(_) => "GITLAB_ERROR",

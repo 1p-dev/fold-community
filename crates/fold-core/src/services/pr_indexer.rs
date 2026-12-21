@@ -89,7 +89,9 @@ impl PrIndexerService {
     /// searchable memory or burn LLM budget on every push.
     pub fn is_trusted_author_association(association: Option<&str>) -> bool {
         matches!(
-            association.map(|s| s.trim().to_ascii_uppercase()).as_deref(),
+            association
+                .map(|s| s.trim().to_ascii_uppercase())
+                .as_deref(),
             Some("OWNER" | "MEMBER" | "COLLABORATOR")
         )
     }
@@ -230,6 +232,16 @@ impl PrIndexerService {
                         file.filename, file.additions, file.deletions, analysis
                     ));
                     analyzed_filenames.push(file.filename.clone());
+                }
+                Err(e) if matches!(e, Error::LlmUnavailable(_)) => {
+                    warn!(
+                        project = %project.slug,
+                        pr_number = pr.number,
+                        file = %file.filename,
+                        error = %e,
+                        "LLM provider unavailable while analyzing PR file diff, stopping pass"
+                    );
+                    return Err(e);
                 }
                 Err(e) => {
                     warn!(
@@ -381,18 +393,17 @@ impl PrIndexerService {
         job_id: &str,
         pr_body: Option<&str>,
     ) -> Result<Option<PrIndexOutcome>> {
-        let Some(analysis_text) = pr
-            .description
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        else {
+        let Some(analysis_text) = pr.description.as_deref().filter(|s| !s.trim().is_empty()) else {
             return Ok(None);
         };
         let Some(existing_memory_id) = pr.memory_id.as_deref() else {
             return Ok(None);
         };
 
-        let pr_url = match (project.remote_owner.as_deref(), project.remote_repo.as_deref()) {
+        let pr_url = match (
+            project.remote_owner.as_deref(),
+            project.remote_repo.as_deref(),
+        ) {
             (Some(owner), Some(repo)) => {
                 format!("https://github.com/{}/{}/pull/{}", owner, repo, pr.number)
             }
@@ -410,10 +421,12 @@ impl PrIndexerService {
         let existing_files_section = existing_memory
             .as_ref()
             .and_then(|m| m.content.as_deref())
-            .and_then(|c| c.find("\n## Changed Files (").map(|idx| c[idx..].to_string()));
+            .and_then(|c| {
+                c.find("\n## Changed Files (")
+                    .map(|idx| c[idx..].to_string())
+            });
 
-        let mut content =
-            Self::build_memory_content(pr, &pr_url, pr_body, analysis_text, &[]);
+        let mut content = Self::build_memory_content(pr, &pr_url, pr_body, analysis_text, &[]);
         if let Some(files_section) = existing_files_section {
             content.push_str(&files_section);
         }
@@ -464,8 +477,7 @@ impl PrIndexerService {
             .add_for_indexing_job(&project.id, &project.slug, job_id, memory_data, false)
             .await?;
 
-        db::update_pr_analysis(&self.db, &project.id, pr.number, analysis_text, &memory.id)
-            .await?;
+        db::update_pr_analysis(&self.db, &project.id, pr.number, analysis_text, &memory.id).await?;
 
         info!(
             project = %project.slug,
@@ -725,17 +737,31 @@ mod tests {
 
     #[test]
     fn trusted_author_association_allows_repo_members_only() {
-        assert!(PrIndexerService::is_trusted_author_association(Some("OWNER")));
-        assert!(PrIndexerService::is_trusted_author_association(Some("MEMBER")));
-        assert!(PrIndexerService::is_trusted_author_association(Some("COLLABORATOR")));
-        assert!(PrIndexerService::is_trusted_author_association(Some("member")));
+        assert!(PrIndexerService::is_trusted_author_association(Some(
+            "OWNER"
+        )));
+        assert!(PrIndexerService::is_trusted_author_association(Some(
+            "MEMBER"
+        )));
+        assert!(PrIndexerService::is_trusted_author_association(Some(
+            "COLLABORATOR"
+        )));
+        assert!(PrIndexerService::is_trusted_author_association(Some(
+            "member"
+        )));
 
-        assert!(!PrIndexerService::is_trusted_author_association(Some("CONTRIBUTOR")));
+        assert!(!PrIndexerService::is_trusted_author_association(Some(
+            "CONTRIBUTOR"
+        )));
         assert!(!PrIndexerService::is_trusted_author_association(Some(
             "FIRST_TIME_CONTRIBUTOR"
         )));
-        assert!(!PrIndexerService::is_trusted_author_association(Some("NONE")));
-        assert!(!PrIndexerService::is_trusted_author_association(Some("MANNEQUIN")));
+        assert!(!PrIndexerService::is_trusted_author_association(Some(
+            "NONE"
+        )));
+        assert!(!PrIndexerService::is_trusted_author_association(Some(
+            "MANNEQUIN"
+        )));
         assert!(!PrIndexerService::is_trusted_author_association(None));
     }
 }

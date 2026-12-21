@@ -85,7 +85,9 @@ use crate::db::{DbPool, LogLevel};
 use crate::error::{Error, Result};
 use crate::models::{MemoryCreate, MemorySource, MemoryType, Project};
 
-use super::{ChunkerService, FoldStorageService, LinkerService, LlmService, MemoryService};
+use super::{
+    ChunkerService, FoldStorageService, IndexGuard, LinkerService, LlmService, MemoryService,
+};
 
 /// The size cap Fold shipped with before it became configurable (#43).
 ///
@@ -202,7 +204,7 @@ async fn large_file_costs(
 /// operator to know whether to look at the summariser or the embedder.
 fn failure_stage(error: &Error) -> &'static str {
     match error {
-        Error::Llm(_) => "summary",
+        Error::Llm(_) | Error::LlmUnavailable(_) => "summary",
         Error::Embedding(_) | Error::EmbeddingUnavailable(_) => "embedding",
         Error::VectorStore(_) => "vector_store",
         Error::Database(_) => "storage",
@@ -285,7 +287,10 @@ pub(crate) fn bounded_embedding_text(chunk: &str, summary: &str, budget: usize) 
     if chunk.len() <= budget {
         return (chunk.to_string(), true);
     }
-    (chunk[..floor_char_boundary(chunk, budget)].to_string(), true)
+    (
+        chunk[..floor_char_boundary(chunk, budget)].to_string(),
+        true,
+    )
 }
 
 /// Seconds since the Unix epoch for a file's mtime, or 0 when the platform
@@ -442,6 +447,9 @@ pub struct IndexerService {
     /// Pool used only to write job log lines. Optional so tests can build
     /// an indexer without one; logging is best-effort either way.
     job_log_db: Option<DbPool>,
+    /// Shared index guard so the summariser gate sees cached probe failures
+    /// before spending a provider call.
+    guard: Option<IndexGuard>,
 }
 
 /// Progress callback for indexing
@@ -779,6 +787,7 @@ impl IndexerService {
             chunker: Arc::new(ChunkerService::with_config(configured_chunker_config())),
             throttle: Arc::new(LlmThrottle::default()),
             job_log_db: None,
+            guard: None,
         }
     }
 
@@ -801,6 +810,7 @@ impl IndexerService {
             chunker: Arc::new(ChunkerService::with_config(configured_chunker_config())),
             throttle: Arc::new(LlmThrottle::default()),
             job_log_db: None,
+            guard: None,
         }
     }
 
@@ -811,6 +821,13 @@ impl IndexerService {
     /// `GET /jobs/:id/logs`, where an operator will actually look.
     pub fn with_job_logging(mut self, db: DbPool) -> Self {
         self.job_log_db = Some(db);
+        self
+    }
+
+    /// Attach the shared [`IndexGuard`] so LLM-needing files see cached
+    /// probe failures immediately without issuing extra provider calls.
+    pub fn with_guard(mut self, guard: IndexGuard) -> Self {
+        self.guard = Some(guard);
         self
     }
 
@@ -1300,11 +1317,18 @@ impl IndexerService {
         let cancel = cancel.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
 
         // Raised when a file exhausts the embedding wait-for-recovery
-        // patience: the provider outage is sustained, so walking further
-        // files would only summarise content it cannot store. The walk
-        // stops scheduling and index_project returns EmbeddingUnavailable,
-        // which the job worker turns into a paused job that auto-resumes.
+        // patience or hits an unavailable LLM provider:
+        // - `embeddings_stalled` always stops scheduling further files.
+        // - `llm_saw_unavailable` records that at least one file needed the
+        //   LLM and could not get it (so the pass ends with LlmUnavailable and
+        //   skips orphan cleanup).
+        // - `llm_stop_walk` stops scheduling further files ONLY when the live
+        //   probe passes while real calls fail (otherwise `wait_for_llm_slot`
+        //   fails fast with zero calls, so carrying on lets raw/single-chunk
+        //   and reused-summary files later in the walk still index).
         let embeddings_stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let llm_saw_unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let llm_stop_walk = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         // Each job may schedule up to its local window. The shared semaphore
         // bounds actual file processing across every active project job.
@@ -1327,12 +1351,16 @@ impl IndexerService {
                 let checkpoint = checkpoint.clone();
                 let git_dates = git_dates.clone();
                 let embeddings_stalled = Arc::clone(&embeddings_stalled);
+                let llm_saw_unavailable = Arc::clone(&llm_saw_unavailable);
+                let llm_stop_walk = Arc::clone(&llm_stop_walk);
                 let large_paths = Arc::clone(&large_paths);
                 let large_indexed = Arc::clone(&large_indexed);
 
                 async move {
                     // Check cancellation before processing each file
-                    if cancel.load(Ordering::Relaxed) || embeddings_stalled.load(Ordering::Relaxed)
+                    if cancel.load(Ordering::Relaxed)
+                        || embeddings_stalled.load(Ordering::Relaxed)
+                        || llm_stop_walk.load(Ordering::Relaxed)
                     {
                         return;
                     }
@@ -1341,7 +1369,9 @@ impl IndexerService {
 
                     // Cancellation may have happened while this file waited
                     // for a global slot.
-                    if cancel.load(Ordering::Relaxed) || embeddings_stalled.load(Ordering::Relaxed)
+                    if cancel.load(Ordering::Relaxed)
+                        || embeddings_stalled.load(Ordering::Relaxed)
+                        || llm_stop_walk.load(Ordering::Relaxed)
                     {
                         return;
                     }
@@ -1377,6 +1407,21 @@ impl IndexerService {
                         Err(e) => {
                             if matches!(&e, Error::EmbeddingUnavailable(_)) {
                                 embeddings_stalled.store(true, Ordering::Relaxed);
+                            } else if matches!(&e, Error::LlmUnavailable(_)) {
+                                llm_saw_unavailable.store(true, Ordering::Relaxed);
+                                // When the live probe fails (401/403/500/no LLM),
+                                // wait_for_llm_slot now fails fast with zero calls,
+                                // so continuing lets raw/single-chunk and reused
+                                // files later in the walk still index. When the
+                                // probe passes while real calls fail, stop the walk
+                                // immediately to avoid burning calls per file.
+                                let probe_ok = match self.guard.as_ref() {
+                                    Some(guard) => guard.probe_llm_after_failure().await,
+                                    None => self.llm.is_available().await,
+                                };
+                                if probe_ok {
+                                    llm_stop_walk.store(true, Ordering::Relaxed);
+                                }
                             } else {
                                 let rel_path = Self::relative_path(&root, &file_path);
                                 // A failure already recorded by a previous
@@ -1461,6 +1506,24 @@ impl IndexerService {
             return Err(Error::EmbeddingUnavailable(format!(
                 "index pass for {} stalled after {} of {} files ({} indexed, {} skipped); \
                  the job will pause and resume when the embedding provider recovers",
+                project.slug,
+                processed_count.load(Ordering::Relaxed),
+                stats.total_files,
+                stats.indexed_files,
+                stats.skipped_files
+            )));
+        }
+
+        if llm_saw_unavailable.load(Ordering::Relaxed) {
+            warn!(
+                project = %project.slug,
+                indexed = stats.indexed_files,
+                total = stats.total_files,
+                "Index pass stalled: LLM provider unavailable"
+            );
+            return Err(Error::LlmUnavailable(format!(
+                "index pass for {} stalled after {} of {} files ({} indexed, {} skipped); \
+                 the job will pause and resume when the LLM provider recovers",
                 project.slug,
                 processed_count.load(Ordering::Relaxed),
                 stats.total_files,
@@ -1975,8 +2038,8 @@ impl IndexerService {
         // file without repeating completed work); undecodable bytes hash raw,
         // so the binary marker below is revisited only when the bytes
         // change.
-        let (decoded, content_hash_value) =
-            tokio::task::spawn_blocking(move || match String::from_utf8(raw) {
+        let (decoded, content_hash_value) = tokio::task::spawn_blocking(move || {
+            match String::from_utf8(raw) {
                 Ok(content) => {
                     let hash = Self::content_hash(&content);
                     (Some(content), hash)
@@ -1986,11 +2049,10 @@ impl IndexerService {
                     hasher.update(err.as_bytes());
                     (None, hex::encode(hasher.finalize()))
                 }
-            })
-            .await
-            .map_err(|e| {
-                Error::Internal(format!("Decode/hash task failed for {}: {}", rel_path, e))
-            })?;
+            }
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Decode/hash task failed for {}: {}", rel_path, e)))?;
 
         // Binary content that slipped past the extension ignores (e.g. a
         // Word backup with an unlisted extension, #41). Erroring here would
@@ -2200,41 +2262,28 @@ impl IndexerService {
         result
     }
 
-    /// Wait for LLM availability and apply the adaptive throttle gate before
-    /// making LLM calls on a summary-reuse miss. Returns `Ok(None)` if cancelled.
+    /// Check LLM availability and apply the adaptive throttle gate before
+    /// making LLM calls on a summary-reuse miss. Returns `Ok(None)` if cancelled,
+    /// or `Err(Error::LlmUnavailable)` immediately when the guard or LLM
+    /// service already knows no LLM provider can answer (so the job pauses
+    /// cleanly and frees its indexing slot instead of sleeping for minutes).
     async fn wait_for_llm_slot(
         &self,
         rel_path: &str,
         cancel: Option<&CancellationFlag>,
     ) -> Result<Option<(bool, std::time::Instant)>> {
-        // When the provider trips the error-count circuit breaker mid-pass,
-        // WAIT for recovery instead of failing the file: a transient 30s outage
-        // otherwise cascades — every remaining file in the walk fails instantly
-        // and the whole pass is wasted (observed live: 7,456 files failed in
-        // under a minute).
-        if !self.llm.is_available().await {
-            const AVAILABILITY_PATIENCE_SECS: u64 = 300;
-            const POLL_SECS: u64 = 5;
+        let llm_ok = match self.guard.as_ref() {
+            Some(guard) => guard.llm_healthy().await,
+            None => self.llm.is_available().await,
+        };
+        if !llm_ok {
             warn!(
                 file = %rel_path,
-                "LLM unavailable, waiting for recovery before indexing file"
+                "LLM provider unavailable, pausing indexing pass until recovery"
             );
-            let wait_start = std::time::Instant::now();
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(POLL_SECS)).await;
-                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                    return Ok(None);
-                }
-                if self.llm.is_available().await {
-                    break;
-                }
-                if wait_start.elapsed().as_secs() > AVAILABILITY_PATIENCE_SECS {
-                    return Err(Error::Llm(
-                        "LLM service is unavailable - cannot index without summarization"
-                            .to_string(),
-                    ));
-                }
-            }
+            return Err(Error::LlmUnavailable(
+                "LLM service is unavailable - cannot index without summarization".to_string(),
+            ));
         }
 
         // Slowdown gate: waits out an error-burst pause; true = half speed.
@@ -3073,14 +3122,15 @@ impl IndexerService {
                             rel_path,
                         )
                         .await
-                        .map_err(|e| {
-                            Error::Llm(format!(
+                        .map_err(|e| match e {
+                            Error::LlmUnavailable(_) => e,
+                            other => Error::Llm(format!(
                                 "Failed to summarise sections 1-{}/{} of {}: {}",
                                 contents.len(),
                                 total_chunks,
                                 rel_path,
-                                e
-                            ))
+                                other
+                            )),
                         })?
                 }
             }
@@ -3102,15 +3152,16 @@ impl IndexerService {
                                     rel_path,
                                 )
                                 .await
-                                .map_err(|e| {
-                                    Error::Llm(format!(
+                                .map_err(|e| match e {
+                                    Error::LlmUnavailable(_) => e,
+                                    other => Error::Llm(format!(
                                         "Failed to summarise sections {}-{}/{} of {}: {}",
                                         first_index + 1,
                                         last,
                                         total_chunks,
                                         rel_path,
-                                        e
-                                    ))
+                                        other
+                                    )),
                                 })
                         });
                     fut
@@ -3696,7 +3747,10 @@ mod tests {
             ".prompt-capture.json",
             &dot_dirs
         ));
-        assert!(!IndexerService::matches_patterns("sub/dir/.hidden", &dot_dirs));
+        assert!(!IndexerService::matches_patterns(
+            "sub/dir/.hidden",
+            &dot_dirs
+        ));
         // Files inside dot-directories are covered, as before.
         assert!(IndexerService::matches_patterns(".git/config", &dot_dirs));
 

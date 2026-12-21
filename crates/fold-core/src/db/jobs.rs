@@ -1291,6 +1291,102 @@ pub async fn resume_paused_jobs(pool: &DbPool) -> Result<u64> {
     Ok(result.rows_affected())
 }
 
+/// Resume at most one provider-paused job (canary mode).
+///
+/// Used when the 1-token LLM probe passes while real completions fail: waking
+/// one job per recovery tick caps spend until a real completion succeeds,
+/// instead of returning every paused job to `pending` every 30 s. Mirrors
+/// [`resume_paused_jobs`]'s project-pause handoff first.
+pub async fn resume_one_paused_job(pool: &DbPool) -> Result<u64> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r#"
+        UPDATE jobs SET
+            last_error = 'Indexing paused by project',
+            blocked_reason = ?
+        WHERE status = 'paused' AND blocked_reason = ?
+          AND EXISTS (
+              SELECT 1 FROM project_runtime_state AS runtime
+              WHERE runtime.project_id = jobs.project_id
+                AND runtime.paused_at IS NOT NULL
+                AND (runtime.paused_until IS NULL
+                     OR julianday(runtime.paused_until) > julianday('now'))
+          )
+        "#,
+    )
+    .bind(JOB_BLOCKED_PROJECT_PAUSED)
+    .bind(JOB_BLOCKED_PROVIDER_UNAVAILABLE)
+    .execute(&mut *tx)
+    .await?;
+    let result = sqlx::query(
+        r#"
+        UPDATE jobs SET
+            status = 'pending',
+            last_error = NULL,
+            blocked_reason = NULL
+        WHERE id = (
+            SELECT id FROM jobs
+            WHERE status = 'paused' AND blocked_reason = ?
+            ORDER BY priority DESC, started_at ASC, created_at ASC, id ASC
+            LIMIT 1
+        )
+        "#,
+    )
+    .bind(JOB_BLOCKED_PROVIDER_UNAVAILABLE)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(result.rows_affected())
+}
+
+/// Resume paused embedding-only jobs (`heal_embeddings`, `sync_commits`) when
+/// embeddings are healthy even though no LLM provider is available.
+///
+/// Mirrors [`resume_paused_jobs`]: a job whose project is paused is handed to
+/// `project_paused` instead of returning to `pending`.
+pub async fn resume_paused_embedding_only_jobs(pool: &DbPool) -> Result<u64> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r#"
+        UPDATE jobs SET
+            last_error = 'Indexing paused by project',
+            blocked_reason = ?
+        WHERE status = 'paused'
+          AND blocked_reason = ?
+          AND type IN ('heal_embeddings', 'sync_commits')
+          AND EXISTS (
+              SELECT 1 FROM project_runtime_state AS runtime
+              WHERE runtime.project_id = jobs.project_id
+                AND runtime.paused_at IS NOT NULL
+                AND (runtime.paused_until IS NULL
+                     OR julianday(runtime.paused_until) > julianday('now'))
+          )
+        "#,
+    )
+    .bind(JOB_BLOCKED_PROJECT_PAUSED)
+    .bind(JOB_BLOCKED_PROVIDER_UNAVAILABLE)
+    .execute(&mut *tx)
+    .await?;
+    let result = sqlx::query(
+        r#"
+        UPDATE jobs SET
+            status = 'pending',
+            last_error = NULL,
+            blocked_reason = NULL
+        WHERE status = 'paused'
+          AND blocked_reason = ?
+          AND type IN ('heal_embeddings', 'sync_commits')
+        "#,
+    )
+    .bind(JOB_BLOCKED_PROVIDER_UNAVAILABLE)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(result.rows_affected())
+}
+
 /// Resume a specific paused job by ID.
 pub async fn resume_job(pool: &DbPool, id: &str) -> Result<Job> {
     sqlx::query_as::<_, Job>(
