@@ -1088,10 +1088,13 @@ impl EmbeddingService {
                 )));
             }
         }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| Error::Internal(format!("{}: failed to read response: {}", label, e)))?;
+        let bytes = response.bytes().await.map_err(|e| {
+            Error::Internal(format!(
+                "{}: failed to read response: {}",
+                label,
+                e.without_url()
+            ))
+        })?;
         if bytes.len() as u64 > MAX_RESPONSE_BYTES {
             return Err(Error::Internal(format!(
                 "{}: response body too large ({} bytes, limit {})",
@@ -1113,10 +1116,9 @@ impl EmbeddingService {
         let auth_token = provider.auth_token().ok_or(Error::NoCredentials)?;
 
         let url = format!(
-            "{}/models/{}:embedContent?key={}",
+            "{}/models/{}:embedContent",
             provider.base_url.trim_end_matches('/'),
-            provider.model,
-            auth_token
+            provider.model
         );
 
         let dimension = provider
@@ -1134,10 +1136,11 @@ impl EmbeddingService {
             .inner
             .client
             .post(&url)
+            .header("x-goog-api-key", auth_token)
             .json(&body)
             .send()
             .await
-            .map_err(|e| Error::Internal(format!("Gemini request failed: {}", e)))?;
+            .map_err(|e| Error::Internal(format!("Gemini request failed: {}", e.without_url())))?;
 
         let status = response.status();
         let resp: GeminiEmbedResponse = Self::read_json_response(response, "Gemini embed").await?;
@@ -1164,10 +1167,9 @@ impl EmbeddingService {
         let auth_token = provider.auth_token().ok_or(Error::NoCredentials)?;
 
         let url = format!(
-            "{}/models/{}:batchEmbedContents?key={}",
+            "{}/models/{}:batchEmbedContents",
             provider.base_url.trim_end_matches('/'),
-            provider.model,
-            auth_token
+            provider.model
         );
 
         let requests: Vec<_> = texts
@@ -1188,10 +1190,13 @@ impl EmbeddingService {
             .inner
             .client
             .post(&url)
+            .header("x-goog-api-key", auth_token)
             .json(&body)
             .send()
             .await
-            .map_err(|e| Error::Internal(format!("Gemini batch request failed: {}", e)))?;
+            .map_err(|e| {
+                Error::Internal(format!("Gemini batch request failed: {}", e.without_url()))
+            })?;
 
         let status = response.status();
         let resp: GeminiBatchResponse =
@@ -1730,7 +1735,10 @@ mod tests {
                     "Invalid 'input': maximum context length is 8192 tokens".to_string(),
                 ))
                 .await;
-            assert!(matches!(err, Error::InvalidInput(_)), "error passes through");
+            assert!(
+                matches!(err, Error::InvalidInput(_)),
+                "error passes through"
+            );
         }
 
         assert!(service.is_available().await);
@@ -1832,11 +1840,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hits = Arc::new(AtomicU32::new(0));
-        let server = tokio::spawn(serve_embeddings(
-            listener,
-            healthy.clone(),
-            hits.clone(),
-        ));
+        let server = tokio::spawn(serve_embeddings(listener, healthy.clone(), hits.clone()));
 
         let used = Arc::new(AtomicU32::new(0));
         let errors = Arc::new(AtomicU32::new(0));
@@ -1918,11 +1922,65 @@ mod tests {
         assert!(!EmbeddingService::counts_as_provider_error(
             &Error::InvalidInput("too long".to_string())
         ));
-        assert!(EmbeddingService::counts_as_provider_error(&Error::Provider(
-            "500".to_string()
-        )));
-        assert!(EmbeddingService::counts_as_provider_error(&Error::Internal(
-            "timeout".to_string()
-        )));
+        assert!(EmbeddingService::counts_as_provider_error(
+            &Error::Provider("500".to_string())
+        ));
+        assert!(EmbeddingService::counts_as_provider_error(
+            &Error::Internal("timeout".to_string())
+        ));
+    }
+
+    #[tokio::test]
+    async fn gemini_failed_calls_never_leak_api_key_in_errors() {
+        // Bind and drop an ephemeral loopback listener so connections fail immediately.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let secret = "p1m_canary_secret_must_never_appear_in_error";
+        let service = EmbeddingService::from_providers(
+            vec![RuntimeEmbeddingProvider {
+                id: "p-gemini".to_string(),
+                name: "gemini".to_string(),
+                base_url: format!("http://{closed_addr}/gemini/v1beta"),
+                model: "gemini-embedding-001".to_string(),
+                api_key: Some(secret.to_string()),
+                oauth_access_token: None,
+                dimension: Some(768),
+                priority: 1,
+                search_priority: None,
+            }],
+            768,
+            None,
+        )
+        .unwrap();
+
+        let single_err = service.embed_single("hello").await.unwrap_err().to_string();
+        assert!(
+            !single_err.contains(secret),
+            "single embed error leaked API key: {single_err}"
+        );
+        if let Some((last_err, _)) = service.get_error_info().await {
+            assert!(
+                !last_err.contains(secret),
+                "breaker last_error leaked API key: {last_err}"
+            );
+        }
+
+        let batch_err = service
+            .embed(vec!["one".to_string(), "two".to_string()])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !batch_err.contains(secret),
+            "batch embed error leaked API key: {batch_err}"
+        );
+        if let Some((last_err, _)) = service.get_error_info().await {
+            assert!(
+                !last_err.contains(secret),
+                "breaker last_error after batch leaked API key: {last_err}"
+            );
+        }
     }
 }

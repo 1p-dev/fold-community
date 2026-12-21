@@ -328,12 +328,15 @@ async fn main() -> Result<()> {
     // keep-alive SSE streams never do, so with one such client attached the
     // server would otherwise never finish stopping.
     let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel::<()>();
-    let serve = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal(job_worker_handle).await;
-            let _ = signalled_tx.send(());
-        })
-        .into_future();
+    let serve = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal(job_worker_handle).await;
+        let _ = signalled_tx.send(());
+    })
+    .into_future();
     let drain_deadline = async move {
         if signalled_rx.await.is_err() {
             // The sender is dropped without a signal only when serve has

@@ -309,6 +309,19 @@ pub struct MetadataRepoConfig {
 
 /// Create a new project.
 pub async fn create_project(pool: &DbPool, input: CreateProject) -> Result<Project> {
+    create_project_with_pause(pool, input, None).await
+}
+
+/// Create a new project and initialise its runtime state in the same transaction.
+///
+/// When `paused_by` is `Some(user_id)`, the project starts paused immediately
+/// inside the same transaction so a failure cannot leave a half-created project
+/// row without its pause state.
+pub async fn create_project_with_pause(
+    pool: &DbPool,
+    input: CreateProject,
+    paused_by: Option<&str>,
+) -> Result<Project> {
     let mut tx = pool.begin().await?;
     let project = sqlx::query_as::<_, Project>(
         r#"
@@ -339,10 +352,23 @@ pub async fn create_project(pool: &DbPool, input: CreateProject) -> Result<Proje
         }
         _ => Error::Database(e),
     })?;
-    sqlx::query("INSERT OR IGNORE INTO project_runtime_state (project_id) VALUES (?)")
+    if let Some(user_id) = paused_by {
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        sqlx::query(
+            "INSERT INTO project_runtime_state (project_id, paused_at, paused_by, pause_version) \
+             VALUES (?, ?, ?, 1)",
+        )
         .bind(&project.id)
+        .bind(&now)
+        .bind(user_id)
         .execute(&mut *tx)
         .await?;
+    } else {
+        sqlx::query("INSERT OR IGNORE INTO project_runtime_state (project_id) VALUES (?)")
+            .bind(&project.id)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(project)
 }

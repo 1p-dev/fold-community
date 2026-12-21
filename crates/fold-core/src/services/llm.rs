@@ -1053,6 +1053,13 @@ impl LlmService {
                         "oauth-2025-04-20, claude-code-20250219, interleaved-thinking-2025-05-14",
                     )
             }
+            "gemini" => {
+                if let Some(token) = auth_token {
+                    request.header("x-goog-api-key", token)
+                } else {
+                    request
+                }
+            }
             _ => {
                 // Add Bearer token if available, skip for no-auth providers
                 if let Some(token) = auth_token {
@@ -1068,7 +1075,8 @@ impl LlmService {
         if let Some(ref headers) = provider.extra_headers {
             for (key, value) in headers {
                 let lower = key.to_lowercase();
-                if lower == "authorization" || lower == "content-type" {
+                if lower == "authorization" || lower == "content-type" || lower == "x-goog-api-key"
+                {
                     continue;
                 }
                 // The project header is the call's own; a static entry can't name another project.
@@ -1089,7 +1097,7 @@ impl LlmService {
             .json(&body)
             .send()
             .await
-            .map_err(|e| Error::Llm(format!("{SEND_FAILED_PREFIX}{e}")))?;
+            .map_err(|e| Error::Llm(format!("{SEND_FAILED_PREFIX}{}", e.without_url())))?;
 
         let status = response.status();
         let retry_after = parse_retry_after(response.headers());
@@ -1108,7 +1116,7 @@ impl LlmService {
         let bytes = response
             .bytes()
             .await
-            .map_err(|e| Error::Llm(format!("{READ_FAILED_PREFIX}{e}")))?;
+            .map_err(|e| Error::Llm(format!("{READ_FAILED_PREFIX}{}", e.without_url())))?;
         if bytes.len() as u64 > MAX_RESPONSE_BYTES {
             return Err(Error::Llm(format!(
                 "Response body too large ({} bytes, limit {})",
@@ -1145,10 +1153,10 @@ impl LlmService {
         prompt: &str,
         max_tokens: u32,
     ) -> (String, Value) {
-        let auth_token = provider.auth_token().unwrap_or("");
         let url = format!(
-            "{}/models/{}:generateContent?key={}",
-            provider.base_url, provider.model, auth_token
+            "{}/models/{}:generateContent",
+            provider.base_url.trim_end_matches('/'),
+            provider.model
         );
 
         let body = json!({
@@ -2655,7 +2663,9 @@ mod tests {
         for other in [
             Error::Llm("Provider returned 500 Internal Server Error: busy".to_string()),
             Error::Llm("Provider returned 400 Bad Request: nope".to_string()),
-            Error::Llm("Provider test deferred by upstream Retry-After for 86000s more".to_string()),
+            Error::Llm(
+                "Provider test deferred by upstream Retry-After for 86000s more".to_string(),
+            ),
             Error::RateLimitExceeded,
         ] {
             assert!(!LlmService::is_transport_error(&other), "{other}");
@@ -2722,7 +2732,10 @@ mod tests {
             "backoff of 500 ms + 1 s expected, got {elapsed:?}"
         );
         // Generous for slow runners; six attempts would take at least 15.5 s.
-        assert!(elapsed < Duration::from_secs(12), "three attempts, not six: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(12),
+            "three attempts, not six: {elapsed:?}"
+        );
     }
 
     /// Issue #50: a provider-side answer is not a transport failure. A 400
@@ -2864,8 +2877,7 @@ mod tests {
                         )
                             .into_response()
                     } else {
-                        Json(json!({"choices": [{"message": {"content": "done"}}]}))
-                            .into_response()
+                        Json(json!({"choices": [{"message": {"content": "done"}}]})).into_response()
                     }
                 }
             }),

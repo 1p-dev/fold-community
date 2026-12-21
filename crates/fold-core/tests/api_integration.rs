@@ -179,6 +179,96 @@ async fn test_create_project_missing_required_fields() {
 }
 
 #[tokio::test]
+async fn test_create_project_requires_admin_while_viewer_keeps_reads() {
+    let (server, pool) = build_test_app().await;
+
+    // Seed an existing project and grant a non-admin user viewer access on it.
+    let existing_id = create_test_project(&pool, "existing-read-proj", "Existing Project").await;
+    let viewer_user_id = create_test_user(&pool).await;
+    db::add_project_member(&pool, &existing_id, &viewer_user_id, "viewer", None)
+        .await
+        .expect("Failed to add viewer membership");
+    let viewer_token = create_test_token(&pool, &viewer_user_id, None).await;
+
+    // Viewer user cannot create a local or github project, and fails before JSON validation.
+    for payload in [
+        json!({
+            "slug": "viewer-local",
+            "name": "Viewer Local",
+            "provider": "local",
+            "root_path": "/tmp/viewer-local"
+        }),
+        json!({
+            "slug": "viewer-github",
+            "name": "Viewer GitHub",
+            "provider": "github",
+            "remote_owner": "org",
+            "remote_repo": "repo",
+            "access_token": "test-pat-value"
+        }),
+        json!({ "name": "Missing Required Fields" }),
+    ] {
+        let resp = server
+            .post("/projects")
+            .add_header(AUTHORIZATION, bearer_auth(&viewer_token))
+            .json(&payload)
+            .await;
+        resp.assert_status_forbidden();
+    }
+
+    // Viewer user keeps its read endpoints.
+    let list_resp = server
+        .get("/projects")
+        .add_header(AUTHORIZATION, bearer_auth(&viewer_token))
+        .await;
+    list_resp.assert_status_ok();
+    let list_body: Value = list_resp.json();
+    assert_eq!(list_body["total"], 1);
+    assert_eq!(list_body["projects"][0]["slug"], "existing-read-proj");
+
+    let get_resp = server
+        .get(&format!("/projects/{existing_id}"))
+        .add_header(AUTHORIZATION, bearer_auth(&viewer_token))
+        .await;
+    get_resp.assert_status_ok();
+
+    // Project-scoped admin token is also refused (403) on POST /projects.
+    let scoped_scope = format!(r#"["{existing_id}"]"#);
+    let scoped_admin_token = create_test_token(&pool, "test-user", Some(&scoped_scope)).await;
+    let scoped_resp = server
+        .post("/projects")
+        .add_header(AUTHORIZATION, bearer_auth(&scoped_admin_token))
+        .json(&json!({
+            "slug": "scoped-admin-local",
+            "name": "Scoped Admin",
+            "provider": "local",
+            "root_path": "/tmp/scoped-admin-local"
+        }))
+        .await;
+    scoped_resp.assert_status_forbidden();
+
+    // Unscoped admin token succeeds with 200 OK.
+    let admin_token = create_test_token(&pool, "test-user", None).await;
+    let admin_resp = server
+        .post("/projects")
+        .add_header(AUTHORIZATION, bearer_auth(&admin_token))
+        .json(&json!({
+            "slug": "admin-created-proj",
+            "name": "Admin Created",
+            "provider": "local",
+            "root_path": "/tmp/admin-created-proj"
+        }))
+        .await;
+    admin_resp.assert_status_ok();
+    let created: Value = admin_resp.json();
+    assert_eq!(created["slug"], "admin-created-proj");
+
+    // Only the pre-existing project and the admin-created project exist.
+    let all_projects = db::list_projects(&pool).await.unwrap();
+    assert_eq!(all_projects.len(), 2);
+}
+
+#[tokio::test]
 async fn test_get_project_not_found() {
     let (server, pool) = build_test_app().await;
 
@@ -1323,4 +1413,216 @@ async fn project_pattern_changes_enqueue_a_full_reindex() {
     let payload: Value = serde_json::from_str(payload.as_deref().unwrap()).unwrap();
     assert_eq!(payload["_work_lane"], "files");
     assert_eq!(payload["force"], false);
+}
+
+#[tokio::test]
+async fn admin_embedding_provider_validates_gemini_endpoint() {
+    let (server, pool) = build_test_app().await;
+    let admin_token = create_test_token(&pool, "test-user", None).await;
+
+    // POST /providers/embedding rejects non-https remote endpoint and credentials in URL.
+    let with_userinfo = format!("https://{}:{}@proxy.example.com/v1beta", "user", "pass");
+    for bad_endpoint in [
+        "http://proxy.example.com/gemini/v1beta",
+        "https://proxy.example.com/gemini/v1beta?extra=1",
+        "https://proxy.example.com/gemini/v1beta#frag",
+        with_userinfo.as_str(),
+    ] {
+        let resp = server
+            .post("/providers/embedding")
+            .add_header(AUTHORIZATION, bearer_auth(&admin_token))
+            .json(&json!({
+                "name": "gemini",
+                "api_key": "test-gemini-key",
+                "config": { "endpoint": bad_endpoint }
+            }))
+            .await;
+        resp.assert_status_bad_request();
+    }
+
+    // Valid https endpoint is accepted and normalised.
+    let create_resp = server
+        .post("/providers/embedding")
+        .add_header(AUTHORIZATION, bearer_auth(&admin_token))
+        .json(&json!({
+            "name": "gemini",
+            "api_key": "test-gemini-key",
+            "config": { "endpoint": "https://proxy.example.com/gemini/v1beta///" }
+        }))
+        .await;
+    create_resp.assert_status_ok();
+    let created: Value = create_resp.json();
+    let provider_id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        created["config"]["endpoint"],
+        "https://proxy.example.com/gemini/v1beta"
+    );
+
+    // PUT /providers/embedding/:id enforces the same rules.
+    let bad_put = server
+        .put(&format!("/providers/embedding/{provider_id}"))
+        .add_header(AUTHORIZATION, bearer_auth(&admin_token))
+        .json(&json!({
+            "config": { "endpoint": "http://10.0.0.5:8080/gemini/v1beta" }
+        }))
+        .await;
+    bad_put.assert_status_bad_request();
+
+    let good_put = server
+        .put(&format!("/providers/embedding/{provider_id}"))
+        .add_header(AUTHORIZATION, bearer_auth(&admin_token))
+        .json(&json!({
+            "config": { "endpoint": "http://127.0.0.1:8080/gemini/v1beta/" }
+        }))
+        .await;
+    good_put.assert_status_ok();
+    let updated: Value = good_put.json();
+    assert_eq!(
+        updated["config"]["endpoint"],
+        "http://127.0.0.1:8080/gemini/v1beta"
+    );
+}
+
+#[tokio::test]
+async fn create_github_project_paused_and_without_webhook() {
+    use axum::{routing::post, Json, Router};
+    use axum_test::TestServer;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let gh_app = Router::new().route(
+        "/repos/:owner/:repo/hooks",
+        post({
+            let hook_calls = hook_calls.clone();
+            move || {
+                let hook_calls = hook_calls.clone();
+                async move {
+                    hook_calls.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "id": 4242,
+                        "name": "web",
+                        "active": true,
+                        "events": ["push", "pull_request"],
+                        "config": {
+                            "url": "https://fold.example.com/webhooks/github/test",
+                            "content_type": "json",
+                            "insecure_ssl": "0"
+                        }
+                    }))
+                }
+            }
+        }),
+    );
+
+    let gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gh_addr = gh_listener.local_addr().unwrap();
+    let gh_handle = tokio::spawn(async move {
+        axum::serve(gh_listener, gh_app).await.unwrap();
+    });
+
+    let pool = common::setup_test_db().await;
+    sqlx::query(
+        "INSERT INTO users (id, provider, subject, email, display_name, role, created_at) \
+         VALUES ('test-user', 'github', 'test-subject', 'test@test.com', 'Test User', 'admin', datetime('now'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut state = common::build_test_state(pool.clone()).await;
+    state.github = Arc::new(fold_core::services::GitHubService::with_api_url(format!(
+        "http://{gh_addr}"
+    )));
+    let app = Router::new()
+        .merge(fold_core::api::routes(state.clone()))
+        .with_state(state);
+    let server = TestServer::new(app).unwrap();
+    let admin_token = create_test_token(&pool, "test-user", None).await;
+
+    // 1. Create paused and without webhook: 0 jobs queued, 0 webhook calls.
+    let paused_resp = server
+        .post("/projects")
+        .add_header(AUTHORIZATION, bearer_auth(&admin_token))
+        .json(&json!({
+            "slug": "gh-paused-no-hook",
+            "name": "GitHub Paused No Hook",
+            "provider": "github",
+            "remote_owner": "org",
+            "remote_repo": "repo-a",
+            "access_token": "test-pat-value",
+            "paused": true,
+            "webhook": false
+        }))
+        .await;
+    paused_resp.assert_status_ok();
+    let paused_body: Value = paused_resp.json();
+    let paused_id = paused_body["id"].as_str().unwrap().to_string();
+    assert_eq!(paused_body["webhook_registered"], false);
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 0);
+
+    let (job_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE project_id = ?")
+        .bind(&paused_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(job_count, 0, "paused creation must queue zero jobs");
+
+    let health_resp = server
+        .get(&format!("/projects/{paused_id}/health"))
+        .add_header(AUTHORIZATION, bearer_auth(&admin_token))
+        .await;
+    health_resp.assert_status_ok();
+    let health: Value = health_resp.json();
+    assert_eq!(health["pause"]["paused"], true);
+    assert_eq!(health["pause"]["phase"], "paused");
+    assert_eq!(health["queue"]["pending"], 0);
+
+    // Resuming queues the deferred initial reindex and commit-sync jobs.
+    let resume_resp = server
+        .delete(&format!("/projects/{paused_id}/pause"))
+        .add_header(AUTHORIZATION, bearer_auth(&admin_token))
+        .await;
+    resume_resp.assert_status_ok();
+    let resume_body: Value = resume_resp.json();
+    assert_eq!(resume_body["queued_jobs"], 2);
+
+    let (job_count_after_resume,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE project_id = ? AND status = 'pending'")
+            .bind(&paused_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(job_count_after_resume, 2);
+
+    // 2. Omitting paused and webhook preserves existing default behaviour.
+    let default_resp = server
+        .post("/projects")
+        .add_header(AUTHORIZATION, bearer_auth(&admin_token))
+        .json(&json!({
+            "slug": "gh-default-behavior",
+            "name": "GitHub Default",
+            "provider": "github",
+            "remote_owner": "org",
+            "remote_repo": "repo-b",
+            "access_token": "test-pat-value"
+        }))
+        .await;
+    default_resp.assert_status_ok();
+    let default_body: Value = default_resp.json();
+    let default_id = default_body["id"].as_str().unwrap().to_string();
+    assert_eq!(default_body["webhook_registered"], true);
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+
+    let (default_jobs,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE project_id = ? AND status = 'pending'")
+            .bind(&default_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(default_jobs, 2);
+
+    gh_handle.abort();
 }

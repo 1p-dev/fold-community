@@ -95,11 +95,36 @@ pub async fn require_auth(
     // An explicit Authorization header is authoritative. Invalid bearer
     // credentials must not silently fall back to a valid browser session.
     if let Some(auth_header) = req.headers().get(axum::http::header::AUTHORIZATION) {
-        let auth_str = auth_header.to_str().map_err(|_| Error::Unauthenticated)?;
-        let token = auth_str
-            .strip_prefix("Bearer ")
-            .ok_or(Error::Unauthenticated)?;
-        let auth_context = token_auth::validate_token(&state, token).await?;
+        let route = token_auth::extract_route_path(&req);
+        let client_ip = token_auth::extract_socket_ip(&req);
+        let auth_str = match auth_header.to_str() {
+            Ok(s) => s,
+            Err(_) => {
+                token_auth::log_rejected_token(
+                    token_auth::RejectionReason::Malformed,
+                    None,
+                    "malformed",
+                    &route,
+                    client_ip,
+                );
+                return Err(Error::Unauthenticated);
+            }
+        };
+        let token = match auth_str.strip_prefix("Bearer ") {
+            Some(t) if !t.is_empty() => t,
+            _ => {
+                token_auth::log_rejected_token(
+                    token_auth::RejectionReason::Malformed,
+                    None,
+                    "malformed",
+                    &route,
+                    client_ip,
+                );
+                return Err(Error::Unauthenticated);
+            }
+        };
+        let auth_context =
+            token_auth::validate_token_with_logging(&state, token, &route, client_ip).await?;
         let auth_user = auth_user_for_token(&state, &auth_context).await?;
         req.extensions_mut().insert(auth_context);
         req.extensions_mut().insert(auth_user);

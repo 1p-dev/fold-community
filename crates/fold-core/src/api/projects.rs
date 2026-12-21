@@ -27,7 +27,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::middleware::{
-    require_auth, require_project_read, require_project_write, ProjectAccessContext,
+    require_admin, require_auth, require_project_read, require_project_write, ProjectAccessContext,
 };
 use crate::util::parse_datetime;
 use crate::{AppState, Error, Result};
@@ -332,10 +332,17 @@ pub(crate) fn resolve_absolute_root_path(input: &str) -> std::path::PathBuf {
 pub fn routes(state: AppState) -> Router<AppState> {
     let auth_layer = middleware::from_fn_with_state(state.clone(), require_auth);
 
-    // Collection routes (no project-level auth, just require_auth)
-    let collection = Router::new()
-        .route("/", get(list_projects).post(create_project))
+    // Collection read routes (no project-level auth, just require_auth)
+    let collection_read = Router::new()
+        .route("/", get(list_projects))
         .route("/groups", get(list_project_groups))
+        .layer(auth_layer.clone());
+
+    // Project creation is admin-only (unscoped admin token or admin session).
+    // Applying require_admin here ensures non-admins get 403 before JSON body extraction.
+    let collection_create = Router::new()
+        .route("/", post(create_project))
+        .layer(middleware::from_fn(require_admin))
         .layer(auth_layer.clone());
 
     // Project-scoped read routes
@@ -381,7 +388,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         ))
         .layer(auth_layer);
 
-    collection.merge(read_routes).merge(write_routes)
+    collection_read
+        .merge(collection_create)
+        .merge(read_routes)
+        .merge(write_routes)
 }
 
 // ============================================================================
@@ -413,6 +423,10 @@ pub struct ListProjectsQuery {
 
 fn default_limit() -> u32 {
     20
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -462,6 +476,14 @@ pub struct CreateProjectRequest {
     pub include: Option<Vec<String>>,
     /// Glob patterns for files to exclude (additive on top of built-in safety ignores)
     pub exclude: Option<Vec<String>>,
+    /// Create the project paused so no initial sync or reindex jobs are queued
+    /// until resumed (defaults to false).
+    #[serde(default)]
+    pub paused: bool,
+    /// Register a push/PR webhook on the remote repository (defaults to true).
+    /// Ignored for local projects.
+    #[serde(default = "default_true")]
+    pub webhook: bool,
 }
 
 /// Request to update a project.
@@ -557,6 +579,21 @@ pub(crate) struct PostCreationResult {
     pub reindex_job: Option<crate::db::Job>,
 }
 
+/// Options governing post-creation setup side effects.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PostCreationOptions {
+    /// Whether to register a push/PR webhook on remote repositories.
+    pub register_webhook: bool,
+}
+
+impl Default for PostCreationOptions {
+    fn default() -> Self {
+        Self {
+            register_webhook: true,
+        }
+    }
+}
+
 /// Shared post-creation setup: creates root dir, adds member, initialises
 /// Qdrant collection, queues sync/reindex jobs, registers webhook, and
 /// emits the project-created event.  All steps are non-blocking -- failures
@@ -565,6 +602,22 @@ pub(crate) async fn setup_project_post_creation(
     state: &AppState,
     project: &crate::db::Project,
     user_id: &str,
+) -> PostCreationResult {
+    setup_project_post_creation_with_options(
+        state,
+        project,
+        user_id,
+        PostCreationOptions::default(),
+    )
+    .await
+}
+
+/// Shared post-creation setup with caller-supplied options.
+pub(crate) async fn setup_project_post_creation_with_options(
+    state: &AppState,
+    project: &crate::db::Project,
+    user_id: &str,
+    options: PostCreationOptions,
 ) -> PostCreationResult {
     // Ensure root_path directory exists. For remote projects the clone hasn't
     // happened yet, but creating the directory now means the health check won't
@@ -660,9 +713,10 @@ pub(crate) async fn setup_project_post_creation(
         }
     }
 
-    // Register webhook for remote projects (non-blocking -- warn on failure, don't fail creation)
+    // Register webhook for remote projects unless the caller opted out
+    // (non-blocking -- warn on failure, don't fail creation).
     let mut webhook_registered_flag = false;
-    if project.is_remote() {
+    if project.is_remote() && options.register_webhook {
         if let (Some(owner), Some(repo)) = (&project.remote_owner, &project.remote_repo) {
             if let Ok(token) = resolve_project_access_token(&state, &project).await {
                 let webhook_secret = nanoid::nanoid!(32);
@@ -1918,8 +1972,12 @@ async fn get_project_health(
         .files_limit
         .unwrap_or(UNINDEXED_FILES_DEFAULT_LIMIT)
         .clamp(1, UNINDEXED_FILES_MAX_LIMIT);
-    let index_health_check =
-        project_index_health(&state.db, &access.project_id, query.files_offset, files_limit);
+    let index_health_check = project_index_health(
+        &state.db,
+        &access.project_id,
+        query.files_offset,
+        files_limit,
+    );
 
     let (database_result, (llm_available, semantic_available), index) =
         tokio::join!(database_checks, provider_checks, index_health_check);
@@ -2311,12 +2369,13 @@ async fn list_project_groups(
     Ok(Json(serde_json::json!({ "groups": groups })))
 }
 
-/// Create a new project.
+/// Create a new project (admin only).
 ///
 /// POST /projects
 ///
-/// Creates a new project with the given details.
-/// The creating user is automatically added as a member with write access.
+/// Creates a new project with the given details. Restricted to global admins
+/// with an unscoped credential. The creating user is automatically added as a
+/// member with write access.
 #[axum::debug_handler]
 async fn create_project(
     State(state): State<AppState>,
@@ -2324,9 +2383,10 @@ async fn create_project(
     token_auth: Option<axum::extract::Extension<crate::middleware::AuthContext>>,
     Json(request): Json<CreateProjectRequest>,
 ) -> Result<Json<ProjectResponse>> {
-    if token_auth
-        .as_ref()
-        .is_some_and(|axum::extract::Extension(token)| token.is_project_scoped())
+    if !auth.is_admin()
+        || token_auth
+            .as_ref()
+            .is_some_and(|axum::extract::Extension(token)| token.is_project_scoped())
     {
         return Err(Error::Forbidden);
     }
@@ -2476,9 +2536,22 @@ async fn create_project(
         ignore_patterns,
     };
 
-    let project = crate::db::create_project(&state.db, input).await?;
+    let project = crate::db::create_project_with_pause(
+        &state.db,
+        input,
+        request.paused.then_some(auth.user_id.as_str()),
+    )
+    .await?;
 
-    let setup = setup_project_post_creation(&state, &project, &auth.user_id).await;
+    let setup = setup_project_post_creation_with_options(
+        &state,
+        &project,
+        &auth.user_id,
+        PostCreationOptions {
+            register_webhook: request.webhook,
+        },
+    )
+    .await;
 
     let ignored_authors = project
         .ignored_commit_authors
@@ -5728,7 +5801,10 @@ mod tests {
         assert_eq!(health.verdict, IndexHealthVerdict::Degraded);
         assert_eq!(health.files_failed, 1);
         assert_eq!(health.last_reindex_job.as_ref().unwrap().failed, 2);
-        assert_eq!(health.last_reindex_job.as_ref().unwrap().status, "completed");
+        assert_eq!(
+            health.last_reindex_job.as_ref().unwrap().status,
+            "completed"
+        );
 
         // The unchanged path: a job that errored into failed status still
         // degrades, marker or not.
@@ -5746,7 +5822,9 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let health = project_index_health(&pool, "proj-fail", 0, 10).await.unwrap();
+        let health = project_index_health(&pool, "proj-fail", 0, 10)
+            .await
+            .unwrap();
         assert_eq!(health.verdict, IndexHealthVerdict::Degraded);
     }
 
@@ -5793,33 +5871,111 @@ mod tests {
         // failed one file and left no marker, then a clean full reindex
         // ran months later. Healthy, and the stale job is still reported.
         seed_health_project(&pool, "p-stale").await;
-        job(&pool, "p-stale", "stale-index", IndexRepo, "completed", 1, Some("2026-07-23 14:28:59")).await;
-        job(&pool, "p-stale", "clean-reindex", ReindexRepo, "completed", 0, Some("2026-09-12 19:36:38")).await;
+        job(
+            &pool,
+            "p-stale",
+            "stale-index",
+            IndexRepo,
+            "completed",
+            1,
+            Some("2026-07-23 14:28:59"),
+        )
+        .await;
+        job(
+            &pool,
+            "p-stale",
+            "clean-reindex",
+            ReindexRepo,
+            "completed",
+            0,
+            Some("2026-09-12 19:36:38"),
+        )
+        .await;
         let health = project_index_health(&pool, "p-stale", 0, 10).await.unwrap();
         assert_eq!(health.verdict, IndexHealthVerdict::Healthy);
         assert_eq!(health.last_index_job.as_ref().unwrap().failed, 1);
 
         // Inverse: a newer incremental job that fails degrades again.
         seed_health_project(&pool, "p-newer-index").await;
-        job(&pool, "p-newer-index", "old-reindex", ReindexRepo, "completed", 0, Some("2026-09-12 19:36:38")).await;
-        job(&pool, "p-newer-index", "newer-index", IndexRepo, "completed", 1, Some("2026-09-12 19:39:51")).await;
-        let health = project_index_health(&pool, "p-newer-index", 0, 10).await.unwrap();
+        job(
+            &pool,
+            "p-newer-index",
+            "old-reindex",
+            ReindexRepo,
+            "completed",
+            0,
+            Some("2026-09-12 19:36:38"),
+        )
+        .await;
+        job(
+            &pool,
+            "p-newer-index",
+            "newer-index",
+            IndexRepo,
+            "completed",
+            1,
+            Some("2026-09-12 19:39:51"),
+        )
+        .await;
+        let health = project_index_health(&pool, "p-newer-index", 0, 10)
+            .await
+            .unwrap();
         assert_eq!(health.verdict, IndexHealthVerdict::Degraded);
 
         // Inverse: a newer reindex that errored into failed status degrades.
         seed_health_project(&pool, "p-newer-reindex").await;
-        job(&pool, "p-newer-reindex", "old-index", IndexRepo, "completed", 0, Some("2026-09-12 19:36:38")).await;
-        job(&pool, "p-newer-reindex", "failed-reindex", ReindexRepo, "failed", 0, Some("2026-09-12 20:00:00")).await;
-        let health = project_index_health(&pool, "p-newer-reindex", 0, 10).await.unwrap();
+        job(
+            &pool,
+            "p-newer-reindex",
+            "old-index",
+            IndexRepo,
+            "completed",
+            0,
+            Some("2026-09-12 19:36:38"),
+        )
+        .await;
+        job(
+            &pool,
+            "p-newer-reindex",
+            "failed-reindex",
+            ReindexRepo,
+            "failed",
+            0,
+            Some("2026-09-12 20:00:00"),
+        )
+        .await;
+        let health = project_index_health(&pool, "p-newer-reindex", 0, 10)
+            .await
+            .unwrap();
         assert_eq!(health.verdict, IndexHealthVerdict::Degraded);
 
         // In flight: a reindex still running is not judged. The verdict
         // keeps the last finished outcome (the stale failure) until the
         // reindex completes clean, then flips.
         seed_health_project(&pool, "p-running").await;
-        job(&pool, "p-running", "stale-index-2", IndexRepo, "completed", 1, Some("2026-07-23 14:28:59")).await;
-        job(&pool, "p-running", "running-reindex", ReindexRepo, "running", 0, None).await;
-        let health = project_index_health(&pool, "p-running", 0, 10).await.unwrap();
+        job(
+            &pool,
+            "p-running",
+            "stale-index-2",
+            IndexRepo,
+            "completed",
+            1,
+            Some("2026-07-23 14:28:59"),
+        )
+        .await;
+        job(
+            &pool,
+            "p-running",
+            "running-reindex",
+            ReindexRepo,
+            "running",
+            0,
+            None,
+        )
+        .await;
+        let health = project_index_health(&pool, "p-running", 0, 10)
+            .await
+            .unwrap();
         assert_eq!(health.verdict, IndexHealthVerdict::Degraded);
         sqlx::query(
             "UPDATE jobs SET status = 'completed', completed_at = '2026-09-12 20:10:00' \
@@ -5828,7 +5984,9 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let health = project_index_health(&pool, "p-running", 0, 10).await.unwrap();
+        let health = project_index_health(&pool, "p-running", 0, 10)
+            .await
+            .unwrap();
         assert_eq!(health.verdict, IndexHealthVerdict::Healthy);
     }
 

@@ -660,8 +660,8 @@ async fn test_gemini_llm(
     model: &str,
 ) -> std::result::Result<(String, ProviderTestUsage), (String, String)> {
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        model, api_key
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+        model
     );
 
     let body = json!({
@@ -675,10 +675,11 @@ async fn test_gemini_llm(
 
     let response = client
         .post(&url)
+        .header("x-goog-api-key", api_key)
         .json(&body)
         .send()
         .await
-        .map_err(|e| ("REQUEST_FAILED".to_string(), e.to_string()))?;
+        .map_err(|e| ("REQUEST_FAILED".to_string(), e.without_url().to_string()))?;
 
     if !response.status().is_success() {
         let status = response.status().as_u16();
@@ -689,7 +690,7 @@ async fn test_gemini_llm(
     let json: JsonValue = response
         .json()
         .await
-        .map_err(|e| ("PARSE_ERROR".to_string(), e.to_string()))?;
+        .map_err(|e| ("PARSE_ERROR".to_string(), e.without_url().to_string()))?;
 
     let text = json["candidates"][0]["content"]["parts"][0]["text"]
         .as_str()
@@ -1000,11 +1001,36 @@ async fn list_embedding(
     Ok(Json(responses))
 }
 
+/// Validate and normalise `config.endpoint` for a Gemini embedding provider
+/// using the same rules as `GEMINI_EMBEDDING_BASE_URL`.
+fn validate_gemini_embedding_config(config: &mut JsonValue) -> Result<()> {
+    let Some(obj) = config.as_object_mut() else {
+        return Ok(());
+    };
+    let Some(endpoint_val) = obj.get("endpoint") else {
+        return Ok(());
+    };
+    if endpoint_val.is_null() {
+        return Ok(());
+    }
+    let Some(raw) = endpoint_val.as_str() else {
+        return Err(Error::Validation(
+            "Invalid Gemini embedding endpoint: must be a string".into(),
+        ));
+    };
+    let normalized = crate::config::parse_gemini_embedding_base_url(Some(raw.to_string()))
+        .map_err(|reason| {
+            Error::Validation(format!("Invalid Gemini embedding endpoint: {reason}"))
+        })?;
+    obj.insert("endpoint".to_string(), JsonValue::String(normalized));
+    Ok(())
+}
+
 /// Create a new embedding provider.
 #[axum::debug_handler]
 async fn create_embedding(
     State(state): State<AppState>,
-    Json(req): Json<CreateEmbeddingProviderRequest>,
+    Json(mut req): Json<CreateEmbeddingProviderRequest>,
 ) -> Result<Json<EmbeddingProviderResponse>> {
     // Validate provider name
     let valid_names = ["gemini", "openai", "openrouter", "ollama"];
@@ -1013,6 +1039,10 @@ async fn create_embedding(
             "Invalid embedding provider name '{}'. Must be one of: {:?}",
             req.name, valid_names
         )));
+    }
+
+    if req.name == "gemini" {
+        validate_gemini_embedding_config(&mut req.config)?;
     }
 
     let provider = create_embedding_provider(
@@ -1111,8 +1141,18 @@ async fn get_embedding(
 async fn update_embedding(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(req): Json<UpdateEmbeddingProviderRequest>,
+    Json(mut req): Json<UpdateEmbeddingProviderRequest>,
 ) -> Result<Json<EmbeddingProviderResponse>> {
+    let existing = get_embedding_provider(&state.db, &id)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("Embedding provider not found: {}", id)))?;
+
+    if existing.name == "gemini" {
+        if let Some(ref mut cfg) = req.config {
+            validate_gemini_embedding_config(cfg)?;
+        }
+    }
+
     let provider = update_embedding_provider(
         &state.db,
         &id,
@@ -1306,10 +1346,9 @@ async fn test_gemini_embedding(
     model: &str,
 ) -> std::result::Result<(usize, ProviderTestUsage), (String, String)> {
     let url = format!(
-        "{}/models/{}:embedContent?key={}",
+        "{}/models/{}:embedContent",
         base_url.trim_end_matches('/'),
-        model,
-        api_key
+        model
     );
 
     let body = json!({
@@ -1322,10 +1361,11 @@ async fn test_gemini_embedding(
 
     let response = client
         .post(&url)
+        .header("x-goog-api-key", api_key)
         .json(&body)
         .send()
         .await
-        .map_err(|e| ("REQUEST_FAILED".to_string(), e.to_string()))?;
+        .map_err(|e| ("REQUEST_FAILED".to_string(), e.without_url().to_string()))?;
 
     if !response.status().is_success() {
         let status = response.status().as_u16();
@@ -1336,7 +1376,7 @@ async fn test_gemini_embedding(
     let json: JsonValue = response
         .json()
         .await
-        .map_err(|e| ("PARSE_ERROR".to_string(), e.to_string()))?;
+        .map_err(|e| ("PARSE_ERROR".to_string(), e.without_url().to_string()))?;
 
     let embedding = json["embedding"]["values"].as_array().ok_or_else(|| {
         (
@@ -1876,19 +1916,28 @@ fn build_llm_provider_response(provider: LlmProviderRow) -> LlmProviderResponse 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{extract::Query, http::Uri, routing::post, Router};
-    use std::collections::HashMap;
+    use axum::{http::Uri, routing::post, Router};
     use std::sync::{Arc, Mutex};
 
     #[tokio::test]
-    async fn test_gemini_embedding_uses_configured_base_url() {
-        let seen: Arc<Mutex<Option<(String, Option<String>)>>> = Arc::new(Mutex::new(None));
+    async fn test_gemini_embedding_uses_configured_base_url_and_header_key() {
+        type SeenRequest = (String, Option<String>, Option<String>);
+
+        let seen: Arc<Mutex<Option<SeenRequest>>> = Arc::new(Mutex::new(None));
         let app = Router::new().fallback(post({
             let seen = seen.clone();
-            move |uri: Uri, Query(q): Query<HashMap<String, String>>| {
+            move |uri: Uri, headers: HeaderMap| {
                 let seen = seen.clone();
                 async move {
-                    *seen.lock().unwrap() = Some((uri.path().to_string(), q.get("key").cloned()));
+                    let key_header = headers
+                        .get("x-goog-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToString::to_string);
+                    *seen.lock().unwrap() = Some((
+                        uri.path().to_string(),
+                        uri.query().map(ToString::to_string),
+                        key_header,
+                    ));
                     Json(json!({
                         "embedding": { "values": vec![0.25_f32; 768] }
                     }))
@@ -1914,10 +1963,68 @@ mod tests {
             seen.lock().unwrap().as_ref(),
             Some(&(
                 "/gemini/v1beta/models/gemini-embedding-001:embedContent".to_string(),
+                None,
                 Some("p1m_probe_key".to_string())
             ))
         );
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_gemini_embedding_failed_call_never_leaks_api_key() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let client = reqwest::Client::new();
+        let base_url = format!("http://{closed_addr}/gemini/v1beta");
+        let secret = "p1m_test_secret_never_leak";
+        let (code, details) =
+            test_gemini_embedding(&client, &base_url, secret, "gemini-embedding-001")
+                .await
+                .unwrap_err();
+        assert_eq!(code, "REQUEST_FAILED");
+        assert!(
+            !details.contains(secret),
+            "test_gemini_embedding error leaked key: {details}"
+        );
+    }
+
+    #[test]
+    fn validate_gemini_embedding_config_enforces_env_rules() {
+        let mut ok_https = json!({ "endpoint": " https://proxy.example.com/gemini/v1beta/// " });
+        validate_gemini_embedding_config(&mut ok_https).unwrap();
+        assert_eq!(
+            ok_https["endpoint"],
+            "https://proxy.example.com/gemini/v1beta"
+        );
+
+        let mut ok_loopback = json!({ "endpoint": "http://127.0.0.1:8080/gemini/v1beta/" });
+        validate_gemini_embedding_config(&mut ok_loopback).unwrap();
+        assert_eq!(
+            ok_loopback["endpoint"],
+            "http://127.0.0.1:8080/gemini/v1beta"
+        );
+
+        let mut ok_null = json!({ "endpoint": null });
+        validate_gemini_embedding_config(&mut ok_null).unwrap();
+
+        let with_userinfo = format!("https://{}:{}@proxy.example.com/v1beta", "user", "pass");
+        for bad in [
+            json!({ "endpoint": "http://proxy.example.com/gemini/v1beta" }),
+            json!({ "endpoint": "http://10.0.0.5:8080/gemini/v1beta" }),
+            json!({ "endpoint": "ftp://proxy.example.com/gemini/v1beta" }),
+            json!({ "endpoint": "https://proxy.example.com/gemini/v1beta?extra=1" }),
+            json!({ "endpoint": "https://proxy.example.com/gemini/v1beta#frag" }),
+            json!({ "endpoint": with_userinfo }),
+            json!({ "endpoint": 12345 }),
+        ] {
+            let mut candidate = bad.clone();
+            assert!(
+                validate_gemini_embedding_config(&mut candidate).is_err(),
+                "expected invalid config {bad} to fail"
+            );
+        }
     }
 }

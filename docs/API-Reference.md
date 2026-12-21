@@ -68,9 +68,9 @@ All errors follow this format:
 
 **Endpoint**: `POST /projects`
 
-**Auth**: Bearer token
+**Auth**: Bearer token (admin only)
 
-**Description**: Create a new project. Every project is a repository with a provider type and root path.
+**Description**: Create a new project. Every project is a repository with a provider type and root path. Restricted to global admin users with an unscoped token (non-admins receive `403 Forbidden`).
 
 **Request**:
 ```json
@@ -83,7 +83,9 @@ All errors follow this format:
   "remote_owner": null,
   "remote_repo": null,
   "remote_branch": null,
-  "access_token": null
+  "access_token": null,
+  "paused": false,
+  "webhook": true
 }
 ```
 
@@ -97,13 +99,15 @@ All errors follow this format:
 - `name` (required) - Display name
 - `description` (optional) - Project description
 - `provider` (required) - One of: local, github, gitlab
-- `root_path` (required) - Path where fold/ directory lives
+- `root_path` (required for `local`) - Path where fold/ directory lives
 - `remote_owner` (optional) - GitHub/GitLab username or organisation
 - `remote_repo` (optional) - Repository name
 - `remote_branch` (optional) - Branch to index (default: main). **Confirm the correct branch before creating the project.** Repositories may use `main`, `master`, `develop`, or another default.
 - `access_token` (optional) - GitHub/GitLab personal access token
+- `paused` (optional, default: `false`) - When `true`, creates the project in a paused state so no initial sync or reindex job is queued until resumed (`DELETE /projects/:id/pause`)
+- `webhook` (optional, default: `true`) - When `false`, skips registering a push/PR webhook on remote GitHub/GitLab repositories (sync by schedule or manual trigger instead)
 
-**Response**: 201 Created
+**Response**: 200 OK
 
 ```json
 {

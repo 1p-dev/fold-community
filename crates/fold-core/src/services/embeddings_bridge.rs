@@ -39,8 +39,10 @@ fn is_sqlite_busy_or_locked(error: &Error) -> bool {
         Error::Database(sqlx::Error::PoolTimedOut) => true,
         Error::Database(sqlx::Error::Database(db_err)) => {
             let msg = db_err.message().to_ascii_lowercase();
-            matches!(db_err.code().as_deref(), Some("5" | "6" | "261" | "262" | "517"))
-                || msg.contains("database is locked")
+            matches!(
+                db_err.code().as_deref(),
+                Some("5" | "6" | "261" | "262" | "517")
+            ) || msg.contains("database is locked")
                 || msg.contains("database table is locked")
                 || msg.contains("database is busy")
         }
@@ -394,10 +396,7 @@ impl EmbeddingService {
 
     /// Generate embedding for a single text.
     pub async fn embed_single(&self, text: &str) -> Result<Vec<f32>> {
-        self.inner
-            .embed_single(text)
-            .await
-            .map_err(Self::classify)
+        self.inner.embed_single(text).await.map_err(Self::classify)
     }
 
     /// Generate one embedding and attribute the successful provider call to one project.
@@ -714,7 +713,10 @@ mod tests {
             fold_embeddings::Error::AllProvidersFailed,
         ] {
             let mapped = EmbeddingService::classify(outage);
-            assert!(matches!(mapped, Error::EmbeddingUnavailable(_)), "{mapped:?}");
+            assert!(
+                matches!(mapped, Error::EmbeddingUnavailable(_)),
+                "{mapped:?}"
+            );
         }
     }
 
@@ -732,28 +734,39 @@ mod tests {
     #[tokio::test]
     async fn startup_reconcile_moves_gemini_endpoint_to_proxy_and_back_and_routes_calls() {
         use axum::{
-            extract::{Query, State},
-            http::Uri,
+            extract::State,
+            http::{HeaderMap, Uri},
             routing::post,
             Json, Router,
         };
         use std::collections::HashMap;
         use std::sync::{Arc, Mutex};
 
-        let captured: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+        type CapturedCall = (String, Option<String>, Option<String>);
+        type CapturedCalls = Arc<Mutex<Vec<CapturedCall>>>;
+
+        let captured: CapturedCalls = Arc::new(Mutex::new(Vec::new()));
         // Use fallback on Uri::path() because Axum 0.7 treats `:suffix` segments as path params.
         let app = Router::new()
             .fallback(post(
-                |State(log): State<Arc<Mutex<Vec<(String, Option<String>)>>>>,
-                 uri: Uri,
-                 Query(q): Query<HashMap<String, String>>| async move {
+                |State(log): State<CapturedCalls>, uri: Uri, headers: HeaderMap| async move {
                     let path = uri.path().to_string();
-                    log.lock().unwrap().push((path.clone(), q.get("key").cloned()));
+                    let key_header = headers
+                        .get("x-goog-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToString::to_string);
+                    log.lock().unwrap().push((
+                        path.clone(),
+                        uri.query().map(ToString::to_string),
+                        key_header,
+                    ));
                     if path == "/gemini/v1beta/models/gemini-embedding-001:embedContent" {
                         Json(serde_json::json!({
                             "embedding": { "values": vec![0.1_f32; 768] }
                         }))
-                    } else if path == "/gemini/v1beta/models/gemini-embedding-001:batchEmbedContents" {
+                    } else if path
+                        == "/gemini/v1beta/models/gemini-embedding-001:batchEmbedContents"
+                    {
                         Json(serde_json::json!({
                             "embeddings": [
                                 { "values": vec![0.1_f32; 768] },
@@ -813,7 +826,7 @@ mod tests {
         assert_eq!(row.api_key.as_deref(), Some("p1m_derived_tenant_key"));
         assert_eq!(row.endpoint().as_deref(), Some(proxy_base.as_str()));
 
-        // Live single + batch calls must hit the proxy with ?key=p1m_derived_tenant_key.
+        // Live single + batch calls must hit the proxy with x-goog-api-key header and no URL query key.
         let single = svc2.embed_single("hello").await.unwrap();
         assert_eq!(single.len(), 768);
         let batch = svc2
@@ -828,10 +841,12 @@ mod tests {
                 &[
                     (
                         "/gemini/v1beta/models/gemini-embedding-001:embedContent".to_string(),
+                        None,
                         Some("p1m_derived_tenant_key".to_string())
                     ),
                     (
                         "/gemini/v1beta/models/gemini-embedding-001:batchEmbedContents".to_string(),
+                        None,
                         Some("p1m_derived_tenant_key".to_string())
                     ),
                 ]

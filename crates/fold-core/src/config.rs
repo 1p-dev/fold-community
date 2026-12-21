@@ -848,7 +848,7 @@ pub const DEFAULT_GEMINI_EMBEDDING_BASE_URL: &str =
 /// Any non-empty value must be an `https` URL (or `http` strictly for loopback
 /// hosts: `localhost`, `127.0.0.0/8`, `::1`) with a host and without userinfo,
 /// query parameters, or fragments; trailing slashes are stripped.
-fn parse_gemini_embedding_base_url(
+pub fn parse_gemini_embedding_base_url(
     raw: Option<String>,
 ) -> std::result::Result<String, &'static str> {
     let Some(raw) = raw else {
@@ -862,7 +862,9 @@ fn parse_gemini_embedding_base_url(
     let parsed = url::Url::parse(trimmed).map_err(|_| "malformed URL")?;
     let loopback = matches!(parsed.host(), Some(url::Host::Ipv4(a)) if a.is_loopback())
         || matches!(parsed.host(), Some(url::Host::Ipv6(a)) if a.is_loopback())
-        || parsed.host_str().is_some_and(|h| h.eq_ignore_ascii_case("localhost"));
+        || parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("localhost"));
     if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
         return Err("scheme must be https (http only for loopback)");
     }
@@ -1022,10 +1024,7 @@ mod tests {
             ("AUTH_PROVIDER_GITHUB_TYPE".into(), "github".into()),
             ("AUTH_PROVIDER_GITHUB_CLIENT_ID".into(), "cid".into()),
             ("AUTH_PROVIDER_GITHUB_CLIENT_SECRET".into(), "csec".into()),
-            (
-                "AUTH_PROVIDER_GITHUB_ALLOW_NEW_USERS".into(),
-                "true".into(),
-            ),
+            ("AUTH_PROVIDER_GITHUB_ALLOW_NEW_USERS".into(), "true".into()),
         ];
 
         let providers = Config::parse_auth_providers_from_iter(vars);
@@ -1061,10 +1060,7 @@ mod tests {
             ("AUTH_PROVIDER_GITLAB_TYPE".into(), "gitlab".into()),
             ("AUTH_PROVIDER_GITLAB_CLIENT_ID".into(), "gid".into()),
             ("AUTH_PROVIDER_GITLAB_CLIENT_SECRET".into(), "gsec".into()),
-            (
-                "AUTH_PROVIDER_GITLAB_ALLOW_NEW_USERS".into(),
-                "true".into(),
-            ),
+            ("AUTH_PROVIDER_GITLAB_ALLOW_NEW_USERS".into(), "true".into()),
             ("AUTH_PROVIDER_GITLAB_ENABLED".into(), "0".into()),
         ];
 

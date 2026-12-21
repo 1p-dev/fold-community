@@ -26,12 +26,94 @@ on:
 permissions:
   contents: read
 
+# Serialize concurrent runs targeting the same image tag across both tag pushes
+# (vX.Y.Z) and workflow_dispatch (X.Y.Z-suffix) without cancelling an in-progress
+# publish; a second run for the same tag queues and then fails the no-overwrite
+# check.
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.tag) || github.ref_name }}
+  cancel-in-progress: false
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  tag-preflight:
+    if: github.event_name == 'push' && !github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      image_repo: ${{ steps.meta.outputs.image_repo }}
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+
+    steps:
+      - name: Validate tag and compute image references
+        id: meta
+        env:
+          REGISTRY_HOST: ${{ env.REGISTRY }}
+          REPO_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Release tag ${GITHUB_REF_NAME} must be semver vX.Y.Z or vX.Y.Z-prerelease"
+            exit 1
+          fi
+          repo_lc="${REPO_NAME,,}"
+          image_repo="${REGISTRY_HOST}/${repo_lc}"
+          {
+            echo "image_repo=${image_repo}"
+            echo "image_tag=${image_repo}:${ver}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tagged commit is on main
+        run: |
+          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::Tag ${GITHUB_REF_NAME} (${GITHUB_SHA}) is not an ancestor of origin/main"
+            exit 1
+          fi
+          echo "Verified ${GITHUB_REF_NAME} (${GITHUB_SHA}) is on origin/main"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Refuse to overwrite an existing image tag
+        env:
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+        run: |
+          check_tag_absent() {
+            local target="$1"
+            local out=""
+            if out="$(docker buildx imagetools inspect "$target" 2>&1)"; then
+              echo "::error::Image tag ${target} already exists in GHCR; refusing to overwrite"
+              exit 1
+            fi
+            if ! grep -qiE 'not found|MANIFEST_UNKNOWN' <<< "$out"; then
+              echo "::error::Could not verify whether ${target} exists in GHCR (failing closed): ${out}"
+              exit 1
+            fi
+          }
+          check_tag_absent "$IMAGE_TAG"
+          echo "Verified ${IMAGE_TAG} does not exist yet"
+
   build-release:
+    needs: tag-preflight
     if: github.event_name == 'push' && !github.event.repository.private
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -153,7 +235,7 @@ jobs:
           retention-days: 1
 
   merge-and-release:
-    needs: build-release
+    needs: [tag-preflight, build-release]
     if: github.event_name == 'push' && !github.event.repository.private
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -193,6 +275,21 @@ jobs:
           ver="${GITHUB_REF_NAME#v}"
           repo_lc="${REPO_NAME,,}"
           image_repo="${REGISTRY_HOST}/${repo_lc}"
+          image_tag="${image_repo}:${ver}"
+
+          check_tag_absent() {
+            local target="$1"
+            local out=""
+            if out="$(docker buildx imagetools inspect "$target" 2>&1)"; then
+              echo "::error::Image tag ${target} already exists in GHCR; refusing to overwrite"
+              exit 1
+            fi
+            if ! grep -qiE 'not found|MANIFEST_UNKNOWN' <<< "$out"; then
+              echo "::error::Could not verify whether ${target} exists in GHCR (failing closed): ${out}"
+              exit 1
+            fi
+          }
+          check_tag_absent "$image_tag"
 
           for arch in amd64 arm64; do
             f="${DIGEST_DIR}/${arch}.digest"
@@ -319,10 +416,19 @@ jobs:
         env:
           IMAGE_TAG: ${{ steps.validate.outputs.image_tag }}
         run: |
-          if docker buildx imagetools inspect "$IMAGE_TAG" >/dev/null 2>&1; then
-            echo "::error::Image tag ${IMAGE_TAG} already exists in GHCR; refusing to overwrite"
-            exit 1
-          fi
+          check_tag_absent() {
+            local target="$1"
+            local out=""
+            if out="$(docker buildx imagetools inspect "$target" 2>&1)"; then
+              echo "::error::Image tag ${target} already exists in GHCR; refusing to overwrite"
+              exit 1
+            fi
+            if ! grep -qiE 'not found|MANIFEST_UNKNOWN' <<< "$out"; then
+              echo "::error::Could not verify whether ${target} exists in GHCR (failing closed): ${out}"
+              exit 1
+            fi
+          }
+          check_tag_absent "$IMAGE_TAG"
           echo "Verified ${IMAGE_TAG} does not exist yet"
 
   dispatch-build:
@@ -463,10 +569,19 @@ jobs:
             echo "::error::Refusing to publish :latest from workflow_dispatch"
             exit 1
           fi
-          if docker buildx imagetools inspect "$IMAGE_TAG" >/dev/null 2>&1; then
-            echo "::error::Image tag ${IMAGE_TAG} already exists in GHCR; refusing to overwrite"
-            exit 1
-          fi
+          check_tag_absent() {
+            local target="$1"
+            local out=""
+            if out="$(docker buildx imagetools inspect "$target" 2>&1)"; then
+              echo "::error::Image tag ${target} already exists in GHCR; refusing to overwrite"
+              exit 1
+            fi
+            if ! grep -qiE 'not found|MANIFEST_UNKNOWN' <<< "$out"; then
+              echo "::error::Could not verify whether ${target} exists in GHCR (failing closed): ${out}"
+              exit 1
+            fi
+          }
+          check_tag_absent "$IMAGE_TAG"
 
           for arch in amd64 arm64; do
             f="${DIGEST_DIR}/${arch}.digest"

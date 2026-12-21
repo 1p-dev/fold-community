@@ -505,6 +505,7 @@ impl LlmService {
                         "oauth-2025-04-20, claude-code-20250219, interleaved-thinking-2025-05-14",
                     )
             }
+            "gemini" => request.header("x-goog-api-key", auth_token),
             _ => request.header("Authorization", format!("Bearer {}", auth_token)),
         };
 
@@ -512,7 +513,7 @@ impl LlmService {
             .json(&body)
             .send()
             .await
-            .map_err(|e| Error::Request(format!("Request failed: {}", e)))?;
+            .map_err(|e| Error::Request(format!("Request failed: {}", e.without_url())))?;
 
         let status = response.status();
         let text = response
@@ -541,10 +542,10 @@ impl LlmService {
         prompt: &str,
         max_tokens: u32,
     ) -> (String, Value) {
-        let auth_token = provider.auth_token().unwrap_or("");
         let url = format!(
-            "{}/models/{}:generateContent?key={}",
-            provider.base_url, provider.model, auth_token
+            "{}/models/{}:generateContent",
+            provider.base_url.trim_end_matches('/'),
+            provider.model
         );
 
         let body = json!({
