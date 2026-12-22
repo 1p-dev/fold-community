@@ -27,6 +27,10 @@ pub enum Error {
     #[error("Invalid token")]
     InvalidToken,
 
+    /// An API or bootstrap token matching a publicly disclosed example key.
+    #[error("{0}")]
+    PublicTokenRefused(String),
+
     #[error("Token expired")]
     TokenExpired,
 
@@ -122,6 +126,7 @@ impl Error {
             // 401
             Self::Unauthenticated
             | Self::InvalidToken
+            | Self::PublicTokenRefused(_)
             | Self::TokenExpired
             | Self::WebhookRejected(_) => StatusCode::UNAUTHORIZED,
 
@@ -172,7 +177,7 @@ impl Error {
         match self {
             Self::Unauthenticated => "UNAUTHENTICATED",
             Self::Forbidden | Self::PermissionDenied(_) => "FORBIDDEN",
-            Self::InvalidToken => "INVALID_TOKEN",
+            Self::InvalidToken | Self::PublicTokenRefused(_) => "INVALID_TOKEN",
             Self::TokenExpired => "TOKEN_EXPIRED",
             Self::InvalidCredentials => "INVALID_CREDENTIALS",
             Self::NotFound(_) => "NOT_FOUND",

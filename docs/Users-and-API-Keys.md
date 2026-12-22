@@ -161,22 +161,26 @@ Groups are implemented:
 **Via API**
 
 ```bash
-curl -X POST https://fold.example.com/me/tokens \
-  -H "Authorization: Bearer <session_token>" \
+curl -X POST https://fold.example.com/auth/tokens \
+  -H "Authorization: Bearer <token>" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "CI Pipeline"
   }'
 ```
 
-**Response**: 201 Created
+(Pass `-b "fold_session=<session_id>"` instead of `Authorization` when authenticating with a browser session cookie. Optional fields: `"expires_in_days"` and, for admins, `"user_id"`.)
+
+**Response**: `200 OK`
 
 ```json
 {
-  "id": "tok_abc123",
+  "id": "550e8400-e29b-41d4-a716-446655440000",
   "name": "CI Pipeline",
-  "token": "fold_xxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-  "created_at": "2026-02-03T10:00:00Z"
+  "token": "fold_<8-char-prefix>_<32-char-secret>",
+  "token_prefix": "<8-char-prefix>",
+  "created_at": "2026-02-03 10:00:00",
+  "expires_at": null
 }
 ```
 
@@ -204,19 +208,22 @@ claude mcp add -t http -s user fold http://localhost:8765/mcp \
 
 ```bash
 curl -H "Authorization: Bearer <token>" \
-  https://fold.example.com/me/tokens
+  https://fold.example.com/auth/tokens
 ```
 
-Response:
+Response (`200 OK`):
 
 ```json
 {
   "tokens": [
     {
-      "id": "tok_abc123",
+      "id": "550e8400-e29b-41d4-a716-446655440000",
       "name": "CI Pipeline",
-      "created_at": "2026-02-03T10:00:00Z",
-      "last_used": "2026-02-04T15:30:00Z"
+      "token_prefix": "<8-char-prefix>",
+      "created_at": "2026-02-03 10:00:00",
+      "last_used": "2026-02-04 15:30:00",
+      "expires_at": null,
+      "revoked_at": null
     }
   ]
 }
@@ -225,8 +232,17 @@ Response:
 ### Revoking a Token
 
 ```bash
-curl -X DELETE https://fold.example.com/me/tokens/tok_abc123 \
+curl -X DELETE https://fold.example.com/auth/tokens/550e8400-e29b-41d4-a716-446655440000 \
   -H "Authorization: Bearer <token>"
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "message": "Token revoked successfully",
+  "token_id": "550e8400-e29b-41d4-a716-446655440000"
+}
 ```
 
 ### Token Security
@@ -244,10 +260,10 @@ curl -X DELETE https://fold.example.com/me/tokens/tok_abc123 \
 **Token Format**
 
 ```
-fold_<16-char-random>
+fold_<8-char-prefix>_<32-char-secret>
 ```
 
-Tokens are hashed with SHA256 in the database. Only the full token is shown once at creation.
+Tokens start with `fold_`, followed by an 8-character lookup prefix, `_`, and a 32-character secret. They are hashed with SHA-256 in the database, and the full token is shown once at creation.
 
 ---
 
@@ -407,8 +423,8 @@ Sessions are automatically rotated:
 
 ### Creating Tokens
 
-1. User logs in via OIDC
-2. User creates API token via `/me/tokens` endpoint
+1. User logs in via OIDC (or authenticates with an existing unrestricted API token)
+2. User creates API token via `POST /auth/tokens`
 3. Token is generated and hashed
 4. Token returned once (show to user to copy)
 
@@ -421,10 +437,10 @@ Sessions are automatically rotated:
 
 ### Expiring Tokens
 
-Tokens do not expire automatically. Users must revoke manually:
+Tokens do not expire automatically unless `expires_in_days` is set. Users can revoke manually:
 
 ```bash
-curl -X DELETE https://fold.example.com/me/tokens/:id \
+curl -X DELETE https://fold.example.com/auth/tokens/:token_id \
   -H "Authorization: Bearer <token>"
 ```
 
@@ -443,8 +459,9 @@ Future feature: Log all token usage for security auditing.
 # User must have access to the project(s) being indexed
 
 # 2. Create API token for the service account
-curl -X POST https://fold.example.com/me/tokens \
-  -H "Authorization: Bearer <session>" \
+curl -X POST https://fold.example.com/auth/tokens \
+  -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
   -d '{
     "name": "GitHub Actions"
   }'
@@ -474,7 +491,7 @@ Token will have access to all projects that the service account user has access 
 ### Revoke Access
 
 1. Remove user from project membership (direct or group)
-2. Or delete API token: `DELETE /me/tokens/:id`
+2. Or delete API token: `DELETE /auth/tokens/:token_id`
 3. Or disable OIDC provider in user's identity provider
 
 ---

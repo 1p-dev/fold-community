@@ -48,8 +48,9 @@
 //! entirely and is never refused: somebody asked, and they can see the
 //! result. It gets an advisory instead, via [`IndexGuard::advise`].
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -83,8 +84,12 @@ const PROBE_TTL: Duration = Duration::from_secs(30);
 /// Upper bound on a single embedding readiness probe.
 const EMBEDDING_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Minimum interval between repeated refusal warnings for the same
+/// `(IndexPath, RefusalCode)` while a refusal state persists.
+const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Which self-initiated path is asking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IndexPath {
     /// The startup scan for memories whose vector never reached Qdrant.
@@ -172,7 +177,7 @@ pub enum WorkOrigin {
 }
 
 /// Why the guard said no.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefusalCode {
     EmbeddingProviderFailing,
@@ -345,6 +350,65 @@ enum ProviderKind {
     Llm,
 }
 
+struct RefusalLogState {
+    last_logged_at: Instant,
+    suppressed: u64,
+}
+
+/// Per-`(IndexPath, RefusalCode)` throttle for the refusal warning log.
+///
+/// Logs once when a refusal state starts, then at most once per
+/// [`REFUSAL_LOG_INTERVAL`] (30 s) while it continues. Clearing a path on a
+/// self-initiated `Allow` ensures a new refusal episode logs immediately.
+/// Key space is bounded to `IndexPath` x `RefusalCode` (at most 36 entries).
+#[derive(Default)]
+struct RefusalLogThrottle {
+    entries: HashMap<(IndexPath, RefusalCode), RefusalLogState>,
+}
+
+impl RefusalLogThrottle {
+    /// Record a refusal at `now`. Returns `Some(suppressed_count)` when a warn
+    /// line should be emitted, or `None` when suppressed inside the interval.
+    fn record_at(&mut self, path: IndexPath, code: RefusalCode, now: Instant) -> Option<u64> {
+        match self.entries.get_mut(&(path, code)) {
+            None => {
+                self.entries.insert(
+                    (path, code),
+                    RefusalLogState {
+                        last_logged_at: now,
+                        suppressed: 0,
+                    },
+                );
+                Some(0)
+            }
+            Some(state) => {
+                if now.saturating_duration_since(state.last_logged_at) >= REFUSAL_LOG_INTERVAL {
+                    let suppressed = state.suppressed;
+                    state.last_logged_at = now;
+                    state.suppressed = 0;
+                    Some(suppressed)
+                } else {
+                    state.suppressed += 1;
+                    None
+                }
+            }
+        }
+    }
+
+    /// Clear provider-failure refusal throttle entries for `path` that this
+    /// allowed check just proved healthy. An embeddings-only `Allow` does not
+    /// clear `LlmProviderFailing`, so embeddings-only installs do not defeat
+    /// the 30 s throttle on LLM refusals.
+    fn clear_recovered(&mut self, path: IndexPath, needs: ProviderNeeds) {
+        self.entries
+            .remove(&(path, RefusalCode::EmbeddingProviderFailing));
+        if needs == ProviderNeeds::EmbeddingAndLlm {
+            self.entries
+                .remove(&(path, RefusalCode::LlmProviderFailing));
+        }
+    }
+}
+
 struct IndexGuardInner {
     llm: Arc<LlmService>,
     embeddings: Arc<EmbeddingService>,
@@ -370,6 +434,7 @@ struct IndexGuardInner {
     /// instead of waking every paused job every 30 s.
     llm_canary_armed_at_seq: RwLock<Option<u64>>,
     last_refusal: RwLock<Option<GuardRefusalStatus>>,
+    refusal_log_throttle: StdMutex<RefusalLogThrottle>,
 }
 
 /// The shared guard. Cheap to clone; every clone shares one probe cache.
@@ -391,6 +456,7 @@ impl IndexGuard {
                 llm_probe: Mutex::new(None),
                 llm_canary_armed_at_seq: RwLock::new(None),
                 last_refusal: RwLock::new(None),
+                refusal_log_throttle: StdMutex::new(RefusalLogThrottle::default()),
             }),
         }
     }
@@ -423,6 +489,14 @@ impl IndexGuard {
         if let Some(reason) = Self::scope_verdict(request.scope) {
             return self.refuse(&request, reason).await;
         }
+
+        // Provider-failure refusal states proven healthy by this check have
+        // cleared; a future refusal episode should log immediately when it starts.
+        self.inner
+            .refusal_log_throttle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear_recovered(request.path, request.needs);
 
         debug!(
             path = request.path.as_str(),
@@ -690,15 +764,44 @@ impl IndexGuard {
         self.inner.last_refusal.read().await.clone()
     }
 
-    /// Record and log a refusal, then return it.
+    /// Record and log a refusal (rate-limited per path and reason), then return it.
     async fn refuse(&self, request: &GuardRequest, reason: RefusalReason) -> GuardVerdict {
-        warn!(
-            path = request.path.as_str(),
-            project = request.project_slug.as_deref().unwrap_or("-"),
-            code = reason.code.as_str(),
-            "Index guard refused self-initiated indexing: {}",
-            reason.detail
-        );
+        self.refuse_at(request, reason, Instant::now()).await
+    }
+
+    async fn refuse_at(
+        &self,
+        request: &GuardRequest,
+        reason: RefusalReason,
+        now: Instant,
+    ) -> GuardVerdict {
+        let emit = self
+            .inner
+            .refusal_log_throttle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record_at(request.path, reason.code, now);
+
+        if let Some(suppressed) = emit {
+            if suppressed > 0 {
+                warn!(
+                    path = request.path.as_str(),
+                    project = request.project_slug.as_deref().unwrap_or("-"),
+                    code = reason.code.as_str(),
+                    suppressed,
+                    "Index guard refused self-initiated indexing: {}",
+                    reason.detail
+                );
+            } else {
+                warn!(
+                    path = request.path.as_str(),
+                    project = request.project_slug.as_deref().unwrap_or("-"),
+                    code = reason.code.as_str(),
+                    "Index guard refused self-initiated indexing: {}",
+                    reason.detail
+                );
+            }
+        }
         {
             let mut slot = self.inner.last_refusal.write().await;
             *slot = Some(GuardRefusalStatus {
@@ -1579,5 +1682,222 @@ mod tests {
 
         stub.server.abort();
         llm_server.abort();
+    }
+
+    // ── Refusal warning throttle ────────────────────────────────────
+
+    #[test]
+    fn refusal_log_throttle_logs_on_start_then_at_most_once_per_30s_per_path_and_reason() {
+        let mut throttle = RefusalLogThrottle::default();
+        let t0 = Instant::now();
+
+        // First refusal logs immediately.
+        assert_eq!(
+            throttle.record_at(IndexPath::JobResume, RefusalCode::LlmProviderFailing, t0),
+            Some(0)
+        );
+
+        // Repeats every 2 s inside the 30 s window are suppressed.
+        for secs in (2..30).step_by(2) {
+            assert_eq!(
+                throttle.record_at(
+                    IndexPath::JobResume,
+                    RefusalCode::LlmProviderFailing,
+                    t0 + Duration::from_secs(secs),
+                ),
+                None,
+                "repeat at +{secs}s must be suppressed"
+            );
+        }
+
+        // Different path logs immediately even inside the 30 s window.
+        assert_eq!(
+            throttle.record_at(
+                IndexPath::StartupHeal,
+                RefusalCode::LlmProviderFailing,
+                t0 + Duration::from_secs(4),
+            ),
+            Some(0)
+        );
+
+        // Different reason on the same path also logs immediately.
+        assert_eq!(
+            throttle.record_at(
+                IndexPath::JobResume,
+                RefusalCode::EmbeddingProviderFailing,
+                t0 + Duration::from_secs(6),
+            ),
+            Some(0)
+        );
+
+        // At +30 s, the original (path, reason) logs once with the 14 suppressed repeats.
+        assert_eq!(
+            throttle.record_at(
+                IndexPath::JobResume,
+                RefusalCode::LlmProviderFailing,
+                t0 + Duration::from_secs(30),
+            ),
+            Some(14)
+        );
+        // Immediate repeat after +30 s is suppressed again.
+        assert_eq!(
+            throttle.record_at(
+                IndexPath::JobResume,
+                RefusalCode::LlmProviderFailing,
+                t0 + Duration::from_secs(32),
+            ),
+            None
+        );
+
+        // An embeddings-only Allow must NOT clear an active LLM refusal on the same path.
+        throttle.clear_recovered(IndexPath::JobResume, ProviderNeeds::Embedding);
+        assert_eq!(
+            throttle.record_at(
+                IndexPath::JobResume,
+                RefusalCode::LlmProviderFailing,
+                t0 + Duration::from_secs(34),
+            ),
+            None
+        );
+
+        // Clearing with EmbeddingAndLlm recovery means a fresh refusal state logs immediately.
+        throttle.clear_recovered(IndexPath::JobResume, ProviderNeeds::EmbeddingAndLlm);
+        assert_eq!(
+            throttle.record_at(
+                IndexPath::JobResume,
+                RefusalCode::LlmProviderFailing,
+                t0 + Duration::from_secs(36),
+            ),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn refuse_throttles_warn_logs_while_updating_last_refusal_for_status() {
+        use tracing::instrument::WithSubscriber;
+
+        #[derive(Clone)]
+        struct Buf(Arc<StdMutex<Vec<u8>>>);
+        struct BufWriter(Arc<StdMutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+            type Writer = BufWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                BufWriter(self.0.clone())
+            }
+        }
+
+        let log_buf = Arc::new(StdMutex::new(Vec::<u8>::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(Buf(log_buf.clone()))
+            .finish();
+
+        async {
+            let stub = embedding_stub(true).await;
+            let guard = IndexGuard::new(no_llm(), embeddings_for(stub.address));
+            let req_a = GuardRequest::self_initiated(
+                IndexPath::JobResume,
+                ScopeEstimate::incremental(),
+                ProviderNeeds::EmbeddingAndLlm,
+            )
+            .for_project("p1", "proj-a");
+            let req_b = GuardRequest::self_initiated(
+                IndexPath::JobResume,
+                ScopeEstimate::incremental(),
+                ProviderNeeds::EmbeddingAndLlm,
+            )
+            .for_project("p2", "proj-b");
+            let reason = RefusalReason::new(
+                RefusalCode::LlmProviderFailing,
+                "no LLM provider is configured",
+            );
+
+            let t0 = Instant::now();
+            // 15 refusals spaced 2 s apart (t=0..28s): only 1 warn emitted,
+            // while last_refusal still reflects the latest refusal for /status.
+            for i in 0..15 {
+                let req = if i == 14 { &req_b } else { &req_a };
+                let verdict = guard
+                    .refuse_at(req, reason.clone(), t0 + Duration::from_secs(i * 2))
+                    .await;
+                assert!(!verdict.is_allowed());
+            }
+
+            let log = String::from_utf8_lossy(&log_buf.lock().unwrap()).into_owned();
+            assert_eq!(
+                log.matches("Index guard refused self-initiated indexing").count(),
+                1,
+                "expected 1 warn across 28 s of 2 s polls, got: {log}"
+            );
+            let status = guard.last_refusal().await.expect("last_refusal set");
+            assert_eq!(status.path, "job_resume");
+            assert_eq!(status.code, RefusalCode::LlmProviderFailing);
+            assert_eq!(status.project_slug.as_deref(), Some("proj-b"));
+
+            // At t=30s, next refusal emits a second warn (with suppressed=14).
+            let _ = guard
+                .refuse_at(&req_b, reason.clone(), t0 + Duration::from_secs(30))
+                .await;
+            let log = String::from_utf8_lossy(&log_buf.lock().unwrap()).into_owned();
+            assert_eq!(
+                log.matches("Index guard refused self-initiated indexing").count(),
+                2,
+                "expected second warn at +30 s, got: {log}"
+            );
+            assert!(log.contains("suppressed=14"), "expected suppressed=14: {log}");
+
+            // An embeddings-only Allow on the same path must NOT reset the LLM refusal throttle.
+            let allow_embed = guard
+                .check(GuardRequest::self_initiated(
+                    IndexPath::JobResume,
+                    ScopeEstimate::incremental(),
+                    ProviderNeeds::Embedding,
+                ))
+                .await;
+            assert!(allow_embed.is_allowed());
+
+            let _ = guard
+                .refuse_at(&req_a, reason.clone(), t0 + Duration::from_secs(32))
+                .await;
+            let log = String::from_utf8_lossy(&log_buf.lock().unwrap()).into_owned();
+            assert_eq!(
+                log.matches("Index guard refused self-initiated indexing")
+                    .count(),
+                2,
+                "embeddings-only Allow must not reset LLM refusal throttle: {log}"
+            );
+
+            // Once EmbeddingAndLlm recovers, a subsequent LLM refusal logs immediately.
+            guard
+                .inner
+                .refusal_log_throttle
+                .lock()
+                .unwrap()
+                .clear_recovered(IndexPath::JobResume, ProviderNeeds::EmbeddingAndLlm);
+            let _ = guard
+                .refuse_at(&req_a, reason, t0 + Duration::from_secs(34))
+                .await;
+            let log = String::from_utf8_lossy(&log_buf.lock().unwrap()).into_owned();
+            assert_eq!(
+                log.matches("Index guard refused self-initiated indexing")
+                    .count(),
+                3,
+                "expected immediate warn after LLM state recovered and refused again: {log}"
+            );
+
+            stub.server.abort();
+        }
+        .with_subscriber(subscriber)
+        .await;
     }
 }

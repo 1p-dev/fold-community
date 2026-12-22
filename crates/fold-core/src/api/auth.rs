@@ -14,7 +14,7 @@
 //! - DELETE /auth/tokens/:id - Revoke an API token
 
 use axum::{
-    extract::{Extension, Path, Query, State},
+    extract::{ConnectInfo, Extension, OriginalUri, Path, Query, State},
     middleware,
     response::{IntoResponse, Redirect, Response},
     routing::{delete, get, post},
@@ -28,6 +28,7 @@ use sha2::{Digest, Sha256};
 use time;
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 use tokio::sync::RwLock;
 
@@ -798,16 +799,48 @@ async fn get_current_user(
 #[axum::debug_handler]
 async fn bootstrap(
     State(state): State<AppState>,
+    original_uri: OriginalUri,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
     Json(request): Json<BootstrapRequest>,
 ) -> Result<Json<BootstrapResponse>> {
     let config = crate::config();
+    let client_ip = connect_info.map(|ci| ci.0.ip());
+    bootstrap_with_token(
+        &state,
+        config.auth.bootstrap_token.as_deref(),
+        original_uri.0.path(),
+        client_ip,
+        request,
+    )
+    .await
+}
 
-    // Verify bootstrap token
-    let expected_token = config
-        .auth
-        .bootstrap_token
-        .as_ref()
-        .ok_or_else(|| Error::Forbidden)?;
+pub(crate) async fn bootstrap_with_token(
+    state: &AppState,
+    configured_bootstrap_token: Option<&str>,
+    route: &str,
+    client_ip: Option<IpAddr>,
+    request: BootstrapRequest,
+) -> Result<Json<BootstrapResponse>> {
+    // Refuse known-public keys even when configured as ADMIN_BOOTSTRAP_TOKEN.
+    if crate::middleware::is_known_public_token(&request.token) {
+        crate::middleware::log_rejected_token(
+            crate::middleware::RejectionReason::PublicKey,
+            None,
+            "public_key",
+            route,
+            client_ip,
+        );
+        return Err(Error::PublicTokenRefused(
+            crate::middleware::KNOWN_PUBLIC_TOKEN_REFUSAL_MESSAGE.to_string(),
+        ));
+    }
+
+    // Verify bootstrap token (refuse missing, empty, whitespace-only, or
+    // quoted-blank configured tokens here as well so config parsing is not the only guard).
+    let expected_token = configured_bootstrap_token
+        .filter(|token| !crate::config::is_blank_setting(token))
+        .ok_or(Error::Forbidden)?;
 
     // Constant-time comparison: prevents byte-by-byte timing oracle. The plain
     // `!=` short-circuits on first mismatch and leaks the matched prefix length
@@ -1435,19 +1468,26 @@ async fn resolve_connect_user(
     state: &AppState,
     jar: &CookieJar,
     query_token: Option<&str>,
+    route: &str,
+    client_ip: Option<IpAddr>,
 ) -> Result<AuthUser> {
     // 1. Try query param token
     if let Some(token) = query_token {
-        if let Ok(ctx) = crate::middleware::validate_token_public(state, token).await {
-            require_unscoped_token_or_session(Some(&ctx))?;
-            if let Ok(user) = crate::db::get_user(&state.db, &ctx.user_id).await {
-                return Ok(AuthUser {
-                    user_id: user.id,
-                    email: user.email,
-                    name: user.display_name,
-                    role: user.role,
-                });
+        match crate::middleware::validate_token_with_logging(state, token, route, client_ip).await {
+            Ok(ctx) => {
+                require_unscoped_token_or_session(Some(&ctx))?;
+                if let Ok(user) = crate::db::get_user(&state.db, &ctx.user_id).await {
+                    return Ok(AuthUser {
+                        user_id: user.id,
+                        email: user.email,
+                        name: user.display_name,
+                        role: user.role,
+                    });
+                }
             }
+            // Never swallow a known-public key refusal or silently fall back to a session cookie.
+            Err(err @ Error::PublicTokenRefused(_)) => return Err(err),
+            Err(_) => {}
         }
     }
 
@@ -1487,11 +1527,23 @@ async fn resolve_connect_user(
 #[axum::debug_handler]
 async fn connect_redirect(
     State(app_state): State<AppState>,
+    original_uri: OriginalUri,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
     jar: CookieJar,
     Path(provider): Path<String>,
     Query(query): Query<ConnectQuery>,
 ) -> Result<Response> {
-    connect_redirect_with_config(app_state, jar, provider, query, crate::config()).await
+    let client_ip = connect_info.map(|ci| ci.0.ip());
+    connect_redirect_inner(
+        app_state,
+        jar,
+        provider,
+        query,
+        crate::config(),
+        original_uri.0.path(),
+        client_ip,
+    )
+    .await
 }
 
 /// Core connect redirect handler parameterized by config for offline testing.
@@ -1502,8 +1554,22 @@ pub async fn connect_redirect_with_config(
     query: ConnectQuery,
     config: &crate::config::Config,
 ) -> Result<Response> {
+    let route = format!("/auth/connect/{}", provider);
+    connect_redirect_inner(app_state, jar, provider, query, config, &route, None).await
+}
+
+async fn connect_redirect_inner(
+    app_state: AppState,
+    jar: CookieJar,
+    provider: String,
+    query: ConnectQuery,
+    config: &crate::config::Config,
+    route: &str,
+    client_ip: Option<IpAddr>,
+) -> Result<Response> {
     // Authenticate: try query ?token=, then session cookie
-    let user = resolve_connect_user(&app_state, &jar, query.token.as_deref()).await?;
+    let user =
+        resolve_connect_user(&app_state, &jar, query.token.as_deref(), route, client_ip).await?;
 
     let provider_config = config
         .auth

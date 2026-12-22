@@ -509,8 +509,8 @@ impl Config {
             embedding: Self::parse_embedding_config(),
             auth: AuthConfig {
                 providers: Self::parse_auth_providers(),
-                bootstrap_token: env::var("ADMIN_BOOTSTRAP_TOKEN").ok(),
-                admin_api_key: env::var("ADMIN_API_KEY").ok(),
+                bootstrap_token: env_non_blank("ADMIN_BOOTSTRAP_TOKEN"),
+                admin_api_key: env_non_blank("ADMIN_API_KEY"),
             },
             llm: LlmConfig {
                 providers: llm_providers,
@@ -1061,8 +1061,36 @@ pub fn parse_gemini_embedding_base_url(
     Ok(trimmed.trim_end_matches('/').to_string())
 }
 
+/// Default `RUST_LOG` filter when unset, matching the Dockerfile so
+/// `tower_http` debug request logging does not write `?token=` values to logs.
+pub const DEFAULT_RUST_LOG: &str = "fold=info,tower_http=info";
+
 fn env_or(key: &str, default: &str) -> String {
     env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+/// Trim leading and trailing whitespace and surrounding `"` / `'` quote marks
+/// (which Docker `--env-file` and Compose list syntax can pass verbatim).
+///
+/// Used only to decide blankness and check known-public key refusal; non-blank
+/// values themselves are kept unchanged.
+pub(crate) fn trim_setting_wrappers(value: &str) -> &str {
+    value.trim_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+}
+
+/// Return `true` when an environment setting is effectively blank after
+/// trimming whitespace and surrounding quote marks (`""`, `''`, `" "`, etc.).
+pub(crate) fn is_blank_setting(value: &str) -> bool {
+    trim_setting_wrappers(value).is_empty()
+}
+
+/// Treat missing, empty, whitespace-only, or quoted-blank values as unset.
+fn non_blank_value(raw: Option<String>) -> Option<String> {
+    raw.filter(|value| !is_blank_setting(value))
+}
+
+fn env_non_blank(key: &str) -> Option<String> {
+    non_blank_value(env::var(key).ok())
 }
 
 fn lookup_config_value<F>(lookup: &mut F, key: &str, alias: Option<&str>) -> Option<String>
@@ -1586,5 +1614,41 @@ mod tests {
                 "expected invalid GEMINI_EMBEDDING_BASE_URL {bad:?} to fail closed"
             );
         }
+    }
+
+    #[test]
+    fn non_blank_env_treats_blank_and_whitespace_as_unset() {
+        for blank in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("\n"),
+            Some(" \r\n\t "),
+            Some("\"\""),
+            Some("''"),
+            Some("\" \""),
+        ] {
+            assert_eq!(
+                non_blank_value(blank.map(ToString::to_string)),
+                None,
+                "expected {blank:?} to count as unset"
+            );
+        }
+        assert_eq!(
+            non_blank_value(Some("fold_abc12345_secret".to_string())).as_deref(),
+            Some("fold_abc12345_secret")
+        );
+        // Non-blank values with stray whitespace are preserved so downstream checks
+        // (such as known-public key detection) still see them.
+        assert_eq!(
+            non_blank_value(Some("fold_abc12345_secret\n".to_string())).as_deref(),
+            Some("fold_abc12345_secret\n")
+        );
+    }
+
+    #[test]
+    fn default_rust_log_matches_dockerfile_info_level() {
+        assert_eq!(DEFAULT_RUST_LOG, "fold=info,tower_http=info");
+        assert!(!DEFAULT_RUST_LOG.contains("debug"));
     }
 }

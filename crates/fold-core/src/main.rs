@@ -44,7 +44,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "fold=debug,tower_http=debug".into()),
+                .unwrap_or_else(|_| config::DEFAULT_RUST_LOG.into()),
         )
         .with(tracing_subscriber::fmt::layer())
         .with(services::SseTracingLayer::new(events.clone()))
@@ -71,10 +71,13 @@ async fn main() -> Result<()> {
     let state = AppState::new_with_events(events).await?;
     tracing::info!("Application state initialized");
 
-    // Provision injected admin API key if configured
-    if let Some(ref admin_key) = config.auth.admin_api_key {
-        db::ensure_admin_api_key(&state.db, admin_key).await?;
-    }
+    // Apply startup admin key settings (refusing known-public keys without failing boot)
+    db::apply_startup_admin_keys(
+        &state.db,
+        config.auth.admin_api_key.as_deref(),
+        config.auth.bootstrap_token.as_deref(),
+    )
+    .await?;
 
     // Initialize startup time for uptime tracking
     api::status::init_startup_time();

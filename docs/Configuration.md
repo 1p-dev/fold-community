@@ -59,7 +59,7 @@ PORT=8765                       # Port number
 PUBLIC_URL=https://fold.example.com
 
 # Environment
-RUST_LOG=fold=debug,tower_http=debug  # Logging level
+RUST_LOG=fold=info,tower_http=info  # Logging level
 ```
 
 **Why they matter:**

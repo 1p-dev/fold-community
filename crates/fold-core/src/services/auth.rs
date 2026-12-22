@@ -565,6 +565,11 @@ impl AuthService {
 
     /// Validate an API token and return the user.
     pub async fn validate_api_token(&self, token: &str) -> Result<User> {
+        if crate::middleware::is_known_public_token(token) {
+            return Err(Error::PublicTokenRefused(
+                crate::middleware::KNOWN_PUBLIC_TOKEN_REFUSAL_MESSAGE.to_string(),
+            ));
+        }
         let token_hash = self.hash_token(token);
 
         let api_token: ApiToken = sqlx::query_as(

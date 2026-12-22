@@ -144,9 +144,9 @@ mv data/fold.db data/fold.db.bak
 ### API token expired / Invalid
 
 ```bash
-# Create a new token
-curl -X POST http://localhost:8765/me/tokens \
-  -H "Authorization: Bearer $SESSION_TOKEN" \
+# Create a new token (using an existing unrestricted API token, or a browser session cookie)
+curl -X POST http://localhost:8765/auth/tokens \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"name": "new-token"}'
 

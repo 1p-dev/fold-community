@@ -579,6 +579,12 @@ pub async fn cleanup_expired_api_tokens(pool: &DbPool) -> Result<u64> {
 /// Verify an API token and get associated user.
 /// This is the main authentication flow for API requests.
 pub async fn verify_api_token(pool: &DbPool, token_hash: &str) -> Result<Option<(ApiToken, User)>> {
+    if crate::middleware::is_known_public_token_hash(token_hash) {
+        return Err(Error::PublicTokenRefused(
+            crate::middleware::KNOWN_PUBLIC_TOKEN_REFUSAL_MESSAGE.to_string(),
+        ));
+    }
+
     let token = match get_valid_api_token_by_hash(pool, token_hash).await? {
         Some(t) => t,
         None => return Ok(None),
@@ -600,7 +606,21 @@ pub async fn verify_api_token(pool: &DbPool, token_hash: &str) -> Result<Option<
 ///
 /// The key must use the standard `fold_{prefix}_{secret}` format.
 pub async fn ensure_admin_api_key(pool: &DbPool, api_key: &str) -> Result<()> {
-    use sha2::{Digest, Sha256};
+    // Treat empty, whitespace-only, or quoted-blank values as unset so a blank
+    // ADMIN_API_KEY (e.g. from Compose defaults or --env-file) never blocks startup.
+    if crate::config::is_blank_setting(api_key) {
+        return Ok(());
+    }
+
+    // Refuse known publicly disclosed keys (including stray leading/trailing
+    // whitespace) without provisioning a row; Fold still starts so the operator
+    // can configure a fresh key and restart.
+    if crate::middleware::is_known_public_token(api_key) {
+        tracing::error!(
+            "ADMIN_API_KEY is a publicly known key from an older documentation example and was not accepted (no admin token provisioned). Fold will continue starting. Generate a new key and restart following docs/deployment.md (\"Manual Token Creation\") or skills/fold-users-keys/SKILL.md (\"Rotation playbook\")."
+        );
+        return Ok(());
+    }
 
     // Validate format
     if !api_key.starts_with("fold_") {
@@ -621,10 +641,7 @@ pub async fn ensure_admin_api_key(pool: &DbPool, api_key: &str) -> Result<()> {
         ));
     };
 
-    // Hash the key
-    let mut hasher = Sha256::new();
-    hasher.update(api_key.as_bytes());
-    let token_hash = hex::encode(hasher.finalize());
+    let token_hash = crate::middleware::hash_token(api_key);
 
     // Check if a token with this hash already exists
     if get_api_token_by_hash(pool, &token_hash).await?.is_some() {
@@ -689,6 +706,26 @@ pub async fn ensure_admin_api_key(pool: &DbPool, api_key: &str) -> Result<()> {
     .await?;
 
     tracing::info!("Admin API key provisioned (prefix: {}...)", prefix);
+    Ok(())
+}
+
+/// Apply startup admin key settings (`ADMIN_API_KEY` and `ADMIN_BOOTSTRAP_TOKEN`).
+///
+/// If either or both are set to a known publicly disclosed key, logs a clear
+/// error explaining that the value is refused and how to generate a new one,
+/// creates no row for it, and returns `Ok(())` so Fold still starts and keeps
+/// serving every other valid key in the database.
+pub async fn apply_startup_admin_keys(
+    pool: &DbPool,
+    admin_api_key: Option<&str>,
+    bootstrap_token: Option<&str>,
+) -> Result<()> {
+    if let Some(admin_key) = admin_api_key.filter(|k| !crate::config::is_blank_setting(k)) {
+        ensure_admin_api_key(pool, admin_key).await?;
+    }
+    if let Some(token) = bootstrap_token.filter(|t| !crate::config::is_blank_setting(t)) {
+        crate::middleware::warn_if_known_public_bootstrap_token(token);
+    }
     Ok(())
 }
 

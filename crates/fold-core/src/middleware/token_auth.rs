@@ -118,6 +118,7 @@ pub(crate) enum RejectionReason {
     Unknown,
     Revoked,
     Expired,
+    PublicKey,
 }
 
 impl RejectionReason {
@@ -127,12 +128,75 @@ impl RejectionReason {
             Self::Unknown => "unknown",
             Self::Revoked => "revoked",
             Self::Expired => "expired",
+            Self::PublicKey => "public_key",
         }
     }
 
-    /// True when the rejection matched a real token row's hash in the database.
+    /// True when the rejection matched a real token row's hash in the database
+    /// or a known-public blocklisted key.
     fn is_known_token(self) -> bool {
-        matches!(self, Self::Revoked | Self::Expired)
+        matches!(self, Self::Revoked | Self::Expired | Self::PublicKey)
+    }
+}
+
+/// Caller-facing message returned (HTTP 401) when a known-public API or
+/// bootstrap key is presented. Never repeats the key value.
+pub(crate) const KNOWN_PUBLIC_TOKEN_REFUSAL_MESSAGE: &str =
+    "This API key is publicly known from an older documentation example and is refused. Generate a new key and replace it following docs/deployment.md (\"Manual Token Creation\") or skills/fold-users-keys/SKILL.md (\"Rotation playbook\").";
+
+/// SHA-256 hex digests of keys known to have been published in older
+/// documentation. Only the hashes live here; raw key values never appear in
+/// code, tests, logs, or responses.
+const KNOWN_PUBLIC_TOKEN_HASHES: &[&str] = &[
+    // Sample admin token previously shown in docs/deployment.md.
+    "84db8b22b9b740b8b0fd0577199ff5779dacedd28658fff0d96d5c26c5c914db",
+    #[cfg(test)]
+    TEST_ONLY_KNOWN_PUBLIC_TOKEN_HASH,
+];
+
+/// Test-only synthetic token hash compiled exclusively into unit tests.
+#[cfg(test)]
+const TEST_ONLY_KNOWN_PUBLIC_TOKEN_HASH: &str =
+    "24d63dee4d6611841a1500a8cb8b6ca01e88df262d1e61b47ea6261a7ba2c57e";
+
+/// Return `true` when `token_hash` (hex-encoded SHA-256) matches a known
+/// publicly disclosed key. Compares every entry in constant time.
+pub(crate) fn is_known_public_token_hash(token_hash: &str) -> bool {
+    let normalized = token_hash.to_ascii_lowercase();
+    let mut matched = false;
+    for known_hash in KNOWN_PUBLIC_TOKEN_HASHES {
+        if constant_time_eq(&normalized, known_hash) {
+            matched = true;
+        }
+    }
+    matched
+}
+
+/// Return `true` when `token` (either verbatim or after trimming leading or
+/// trailing whitespace and surrounding `"` / `'` quote marks) hashes to a known
+/// publicly disclosed key.
+///
+/// Used only for refusal checks so stray whitespace or literal quotes in
+/// `ADMIN_API_KEY`, `ADMIN_BOOTSTRAP_TOKEN`, or a URL-decoded `?token=` cannot
+/// bypass the blocklist.
+pub(crate) fn is_known_public_token(token: &str) -> bool {
+    let raw_matched = is_known_public_token_hash(&hash_token(token));
+    let trimmed = crate::config::trim_setting_wrappers(token);
+    let trimmed_matched = trimmed != token && is_known_public_token_hash(&hash_token(trimmed));
+    raw_matched || trimmed_matched
+}
+
+/// Log a clear startup error if `ADMIN_BOOTSTRAP_TOKEN` is set to a known
+/// publicly disclosed key. Returns `true` when the key was refused; Fold
+/// continues starting and `POST /auth/bootstrap` refuses that key.
+pub(crate) fn warn_if_known_public_bootstrap_token(bootstrap_token: &str) -> bool {
+    if is_known_public_token(bootstrap_token) {
+        tracing::error!(
+            "ADMIN_BOOTSTRAP_TOKEN is a publicly known key from an older documentation example and will not be accepted. Fold will continue starting, and POST /auth/bootstrap will refuse it. Generate a new key and restart following docs/deployment.md (\"Manual Token Creation\") or skills/fold-users-keys/SKILL.md (\"Rotation playbook\")."
+        );
+        true
+    } else {
+        false
     }
 }
 
@@ -576,6 +640,18 @@ async fn validate_token_detailed(
     // Prefix is first 8 chars after "fold_", used for lookup
     // Full token is hashed and compared
 
+    // Check the known-public blocklist (including trimmed whitespace) before
+    // format or database checks so a leaked key is refused even when a valid
+    // row exists (including rows created with stray whitespace).
+    if is_known_public_token(token) {
+        return Ok(Err(TokenRejection {
+            reason: RejectionReason::PublicKey,
+            token_id: None,
+            token_prefix: "public_key".to_string(),
+            error: Error::PublicTokenRefused(KNOWN_PUBLIC_TOKEN_REFUSAL_MESSAGE.to_string()),
+        }));
+    }
+
     // Basic format validation
     if !token.starts_with("fold_") {
         return Ok(Err(TokenRejection {
@@ -689,7 +765,7 @@ async fn validate_token_detailed(
 }
 
 /// Hash a token using SHA-256.
-fn hash_token(token: &str) -> String {
+pub(crate) fn hash_token(token: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
     hex::encode(hasher.finalize())
@@ -922,5 +998,1038 @@ mod tests {
         assert_eq!(safe_log_prefix("short"), "malformed");
         assert_eq!(safe_log_prefix("bad\nline"), "malformed");
         assert_eq!(safe_log_prefix("bad char"), "malformed");
+    }
+
+    const TEST_ONLY_KNOWN_PUBLIC_SECRET: &str = "test_public_key_only";
+
+    fn test_only_known_public_token() -> String {
+        format!("fold_testpub0_{TEST_ONLY_KNOWN_PUBLIC_SECRET}")
+    }
+
+    /// Serialise unit tests that share `global_rejection_limiter()` so concurrent
+    /// tests cannot interfere with per-bucket rate-limit counts.
+    fn rejection_limiter_test_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    #[test]
+    fn known_public_token_blocklist_contains_docs_hash_and_matches_case_insensitively() {
+        assert!(KNOWN_PUBLIC_TOKEN_HASHES
+            .contains(&"84db8b22b9b740b8b0fd0577199ff5779dacedd28658fff0d96d5c26c5c914db"));
+
+        let fake_public = test_only_known_public_token();
+        assert_eq!(hash_token(&fake_public), TEST_ONLY_KNOWN_PUBLIC_TOKEN_HASH);
+        assert!(is_known_public_token(&fake_public));
+        assert!(is_known_public_token_hash(
+            &TEST_ONLY_KNOWN_PUBLIC_TOKEN_HASH.to_ascii_uppercase()
+        ));
+        assert!(!is_known_public_token("fold_other123_some_other_secret"));
+        assert!(RejectionReason::PublicKey.is_known_token());
+    }
+
+    #[derive(Clone)]
+    struct TestLogBuffer(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    struct TestLogWriter(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for TestLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TestLogBuffer {
+        type Writer = TestLogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            TestLogWriter(self.0.clone())
+        }
+    }
+
+    async fn build_unit_test_state(pool: crate::db::DbPool) -> AppState {
+        use crate::config::{AuthConfig, EmbeddingConfig, LlmConfig};
+        use crate::services::{
+            AuthService, ContentResolverService, EmbeddingService, EventBroadcaster,
+            FoldStorageService, GitHubService, GitLabService, GitLocalService, GitService,
+            GraphService, IndexGuard, IndexerService, LinkerService, LlmService, MemoryService,
+            MetaStorageService, ProjectService, ProviderRegistry, QdrantService,
+        };
+        use std::sync::Arc;
+
+        let qdrant = Arc::new(
+            QdrantService::new_unchecked(&fold_qdrant::QdrantConfig {
+                url: "http://localhost:6334".to_string(),
+                collection_prefix: "test_".to_string(),
+            })
+            .expect("qdrant client"),
+        );
+        let embeddings = Arc::new(
+            EmbeddingService::new(
+                pool.clone(),
+                &EmbeddingConfig {
+                    providers: vec![],
+                    dimension: 768,
+                },
+            )
+            .await
+            .expect("embedding service"),
+        );
+        let llm = Arc::new(LlmService::from_config(&LlmConfig { providers: vec![] }));
+        let github = Arc::new(GitHubService::new());
+        let gitlab = Arc::new(GitLabService::new());
+        let git_local = Arc::new(GitLocalService::new());
+        let meta_storage = Arc::new(MetaStorageService::new(std::path::PathBuf::from(
+            "./test_fold",
+        )));
+        let fold_storage = Arc::new(FoldStorageService::new());
+        let content_resolver = Arc::new(ContentResolverService::new(
+            pool.clone(),
+            meta_storage.clone(),
+        ));
+        let memory = MemoryService::new(
+            pool.clone(),
+            qdrant.clone(),
+            embeddings.clone(),
+            llm.clone(),
+            fold_storage.clone(),
+        );
+        let project = ProjectService::new(pool.clone(), qdrant.clone(), embeddings.clone());
+        let git_service = Arc::new(GitService::new(
+            pool.clone(),
+            memory.clone(),
+            fold_storage.clone(),
+            qdrant.clone(),
+            embeddings.clone(),
+        ));
+        let indexer = IndexerService::new(memory.clone(), llm.clone());
+        let graph = GraphService::new(pool.clone());
+        let linker = LinkerService::new(
+            pool.clone(),
+            memory.clone(),
+            llm.clone(),
+            qdrant.clone(),
+            embeddings.clone(),
+        );
+        let auth = AuthService::new(
+            pool.clone(),
+            AuthConfig {
+                providers: HashMap::new(),
+                bootstrap_token: None,
+                admin_api_key: None,
+            },
+        );
+        let providers = Arc::new(ProviderRegistry::with_defaults());
+        let index_guard = IndexGuard::new(llm.clone(), embeddings.clone());
+
+        AppState {
+            db: pool,
+            qdrant,
+            embeddings,
+            llm,
+            github,
+            gitlab,
+            git_local,
+            git_service,
+            providers,
+            memory,
+            project,
+            indexer,
+            graph,
+            linker: Arc::new(linker),
+            auth,
+            content_resolver,
+            fold_storage,
+            events: Arc::new(EventBroadcaster::new()),
+            index_guard,
+        }
+    }
+
+    #[tokio::test]
+    async fn known_public_token_refused_at_boot_across_all_routes_and_recovers_with_new_key() {
+        use axum::http::{Method, StatusCode};
+        use axum::Router;
+        use tower::ServiceExt;
+        use tracing::instrument::WithSubscriber;
+
+        let _limiter_guard = rejection_limiter_test_lock().lock().await;
+
+        let log_buf = std::sync::Arc::new(Mutex::new(Vec::<u8>::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(TestLogBuffer(log_buf.clone()))
+            .finish();
+
+        async {
+            let pool = crate::db::init_pool(":memory:").await.unwrap();
+            crate::db::migrate(&pool).await.unwrap();
+
+            let fake_public = test_only_known_public_token();
+
+            // 1. At boot as ADMIN_API_KEY: refused, no user/token rows made, returns Ok so Fold still starts.
+            crate::db::ensure_admin_api_key(&pool, &fake_public)
+                .await
+                .expect("known-public ADMIN_API_KEY must not prevent server startup");
+
+            let user_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            let token_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_tokens")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(user_count.0, 0, "no admin user row may be created");
+            assert_eq!(token_count.0, 0, "no api_tokens row may be created");
+
+            let boot_log = String::from_utf8_lossy(&log_buf.lock().unwrap()).into_owned();
+            assert!(boot_log.contains("ADMIN_API_KEY"), "{boot_log}");
+            assert!(boot_log.contains("publicly known"), "{boot_log}");
+            assert!(boot_log.contains("Manual Token Creation"), "{boot_log}");
+            assert!(boot_log.contains("Rotation playbook"), "{boot_log}");
+            assert!(
+                !boot_log.contains(TEST_ONLY_KNOWN_PUBLIC_SECRET),
+                "boot log must never repeat the key: {boot_log}"
+            );
+
+            // 2. At boot as ADMIN_BOOTSTRAP_TOKEN: clearly logged, server still starts.
+            log_buf.lock().unwrap().clear();
+            assert!(warn_if_known_public_bootstrap_token(&fake_public));
+            assert!(!warn_if_known_public_bootstrap_token(
+                "fold_goodboot_SomeFreshBootstrapSecret"
+            ));
+            let bootstrap_boot_log =
+                String::from_utf8_lossy(&log_buf.lock().unwrap()).into_owned();
+            assert!(
+                bootstrap_boot_log.contains("ADMIN_BOOTSTRAP_TOKEN"),
+                "{bootstrap_boot_log}"
+            );
+            assert!(
+                bootstrap_boot_log.contains("publicly known"),
+                "{bootstrap_boot_log}"
+            );
+            assert!(
+                bootstrap_boot_log.contains("Rotation playbook"),
+                "{bootstrap_boot_log}"
+            );
+            assert!(
+                !bootstrap_boot_log.contains(TEST_ONLY_KNOWN_PUBLIC_SECRET),
+                "bootstrap boot log must never repeat the key: {bootstrap_boot_log}"
+            );
+
+            // 3. POST /auth/bootstrap refuses the known-public key even when configured as ADMIN_BOOTSTRAP_TOKEN.
+            let state = build_unit_test_state(pool.clone()).await;
+            log_buf.lock().unwrap().clear();
+            let bootstrap_err = crate::api::auth::bootstrap_with_token(
+                &state,
+                Some(&fake_public),
+                "/auth/bootstrap",
+                Some(IpAddr::from([127, 0, 0, 1])),
+                crate::api::auth::BootstrapRequest {
+                    token: fake_public.clone(),
+                    email: "attacker@example.invalid".to_string(),
+                    name: "Attacker".to_string(),
+                },
+            )
+            .await
+            .expect_err("bootstrap must refuse known-public token");
+            assert_eq!(bootstrap_err.status_code(), StatusCode::UNAUTHORIZED);
+            let msg = bootstrap_err.to_string();
+            assert!(msg.contains("publicly known"), "{msg}");
+            assert!(msg.contains("refused"), "{msg}");
+            assert!(msg.contains("Manual Token Creation"), "{msg}");
+            assert!(msg.contains("Rotation playbook"), "{msg}");
+            assert!(!msg.contains(TEST_ONLY_KNOWN_PUBLIC_SECRET), "{msg}");
+
+            // A stranger sending an unrelated token when ADMIN_BOOTSTRAP_TOKEN is the
+            // known-public key must get 403 InvalidCredentials (not 401 PublicTokenRefused)
+            // so we neither reveal server config nor consume the public_key log budget.
+            let bootstrap_err_other = crate::api::auth::bootstrap_with_token(
+                &state,
+                Some(&fake_public),
+                "/auth/bootstrap",
+                Some(IpAddr::from([127, 0, 0, 1])),
+                crate::api::auth::BootstrapRequest {
+                    token: "some-other-token".to_string(),
+                    email: "attacker@example.invalid".to_string(),
+                    name: "Attacker".to_string(),
+                },
+            )
+            .await
+            .expect_err("unrelated token must fail bootstrap comparison");
+            assert_eq!(bootstrap_err_other.status_code(), StatusCode::FORBIDDEN);
+            assert!(matches!(bootstrap_err_other, Error::InvalidCredentials));
+
+            let admin_count: (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM users WHERE role = 'admin'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(admin_count.0, 0, "bootstrap must not create any admin user");
+
+            // 4. Seed a pre-existing valid admin user + active api_tokens row + valid session cookie
+            //    to simulate an install whose only admin key was the leaked one.
+            sqlx::query(
+                "INSERT INTO users (id, provider, subject, email, display_name, role, created_at) \
+                 VALUES ('legacy-admin', 'injected', 'admin_api_key', 'admin@fold.local', 'Admin (API Key)', 'admin', datetime('now'))",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO api_tokens (id, user_id, name, token_prefix, token_hash, project_ids, created_at) \
+                 VALUES ('legacy-tok', 'legacy-admin', 'Injected Admin Key', 'testpub0', ?, '[]', datetime('now'))",
+            )
+            .bind(TEST_ONLY_KNOWN_PUBLIC_TOKEN_HASH)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO sessions (id, user_id, expires_at, created_at) \
+                 VALUES ('valid-session-id', 'legacy-admin', datetime('now', '+1 day'), datetime('now'))",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            // Defense-in-depth library checks also refuse the active row.
+            assert!(matches!(
+                crate::db::verify_api_token(&pool, TEST_ONLY_KNOWN_PUBLIC_TOKEN_HASH).await,
+                Err(Error::PublicTokenRefused(_))
+            ));
+            assert!(matches!(
+                state.auth.validate_api_token(&fake_public).await,
+                Err(Error::PublicTokenRefused(_))
+            ));
+
+            let app = Router::new()
+                .merge(crate::api::routes(state.clone()))
+                .with_state(state.clone());
+
+            let assert_refused = |status: StatusCode, body: &str, label: &str| {
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{label}: body={body}");
+                assert!(body.contains("publicly known"), "{label}: {body}");
+                assert!(body.contains("refused"), "{label}: {body}");
+                assert!(body.contains("Manual Token Creation"), "{label}: {body}");
+                assert!(body.contains("Rotation playbook"), "{label}: {body}");
+                assert!(
+                    !body.contains(TEST_ONLY_KNOWN_PUBLIC_SECRET),
+                    "{label}: leaked key in body: {body}"
+                );
+            };
+
+            let send_req = |req: Request<Body>| {
+                let app = app.clone();
+                async move {
+                    let resp = app.oneshot(req).await.unwrap();
+                    let status = resp.status();
+                    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    (status, String::from_utf8_lossy(&bytes).into_owned())
+                }
+            };
+
+            // Every route that accepts a token must refuse with 401 + clear message:
+            let routes: Vec<(&str, Request<Body>)> = vec![
+                (
+                    "GET /projects (Bearer)",
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/projects")
+                        .header("Authorization", format!("Bearer {fake_public}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+                (
+                    "GET /projects (?token=)",
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("/projects?token={fake_public}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+                (
+                    "GET /projects (Basic + ?token=)",
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("/projects?token={fake_public}"))
+                        .header("Authorization", "Basic dXNlcjpwYXNz")
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+                (
+                    "POST /mcp (Bearer)",
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/mcp")
+                        .header("Authorization", format!("Bearer {fake_public}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+                (
+                    "POST /mcp (?token=)",
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/mcp?token={fake_public}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+                (
+                    "GET /events (?token=)",
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("/events?token={fake_public}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+                (
+                    "GET /status (require_auth Bearer)",
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/status")
+                        .header("Authorization", format!("Bearer {fake_public}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+                (
+                    "GET /auth/tokens (require_auth Bearer)",
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/auth/tokens")
+                        .header("Authorization", format!("Bearer {fake_public}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+                (
+                    "GET /auth/connect/github (?token= without cookie)",
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("/auth/connect/github?token={fake_public}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+                (
+                    "GET /auth/connect/github (?token= with valid cookie must not fall back)",
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("/auth/connect/github?token={fake_public}"))
+                        .header("Cookie", "fold_session=valid-session-id")
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+                (
+                    "GET /providers/llm/anthropic/oauth/authorize (Bearer)",
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/providers/llm/anthropic/oauth/authorize")
+                        .header("Authorization", format!("Bearer {fake_public}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+                (
+                    "GET /providers/llm/anthropic/oauth/authorize (?token=)",
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!(
+                            "/providers/llm/anthropic/oauth/authorize?token={fake_public}"
+                        ))
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            ];
+
+            // Verify rate-limited logging across all these rejections.
+            log_buf.lock().unwrap().clear();
+            // Reset global limiter window for the public_key bucket if earlier bootstrap calls hit it.
+            {
+                let mut guard = global_rejection_limiter()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                guard.buckets.remove("public_key");
+            }
+
+            for (label, mut req) in routes {
+                req.extensions_mut()
+                    .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45678))));
+                let (status, body) = send_req(req).await;
+                assert_refused(status, &body, label);
+            }
+
+            let route_log = String::from_utf8_lossy(&log_buf.lock().unwrap()).into_owned();
+            assert!(
+                route_log.contains("reason=\"public_key\"") || route_log.contains("reason=public_key"),
+                "expected reason=public_key in rejection warn: {route_log}"
+            );
+            assert!(
+                route_log.contains("127.0.0.1"),
+                "expected socket IP in rejection warn: {route_log}"
+            );
+            assert!(
+                !route_log.contains(TEST_ONLY_KNOWN_PUBLIC_SECRET),
+                "rejection warn must never leak the key: {route_log}"
+            );
+            let warn_count = route_log.matches("API token rejected").count();
+            assert_eq!(
+                warn_count, REJECTION_LOG_MAX_PER_PREFIX as usize,
+                "repeated public_key rejections must be rate-limited to {REJECTION_LOG_MAX_PER_PREFIX}, got {warn_count}: {route_log}"
+            );
+
+            // 5. Recovery: owner sets a new fresh ADMIN_API_KEY and restarts Fold.
+            let recovery_key = "fold_recov123_FreshRecoverySecret0001";
+            crate::db::ensure_admin_api_key(&pool, recovery_key)
+                .await
+                .expect("new ADMIN_API_KEY must be provisioned cleanly");
+
+            // New key works immediately as admin on /auth/tokens and /projects.
+            let (status, body) = send_req(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/auth/tokens")
+                    .header("Authorization", format!("Bearer {recovery_key}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "recovery key must work on /auth/tokens: {body}");
+            assert!(body.contains("recov123"), "{body}");
+
+            let (status, body) = send_req(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/projects")
+                    .header("Authorization", format!("Bearer {recovery_key}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "recovery key must work on /projects: {body}");
+
+            // The old known-public key is STILL refused even while its legacy row exists.
+            let (status, body) = send_req(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/auth/tokens")
+                    .header("Authorization", format!("Bearer {fake_public}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_refused(status, &body, "legacy public key after recovery");
+        }
+        .with_subscriber(subscriber)
+        .await;
+    }
+
+    #[tokio::test]
+    async fn startup_succeeds_and_keeps_serving_other_valid_keys_for_all_three_public_key_env_cases()
+    {
+        use axum::http::{Method, StatusCode};
+        use axum::Router;
+        use tower::ServiceExt;
+        use tracing::instrument::WithSubscriber;
+
+        let _limiter_guard = rejection_limiter_test_lock().lock().await;
+
+        let fake_public = test_only_known_public_token();
+        let existing_admin_key = "fold_valid999_ExistingValidAdminKey0001";
+
+        let cases: [(&str, Option<&str>, Option<&str>, bool, bool); 3] = [
+            (
+                "ADMIN_BOOTSTRAP_TOKEN only",
+                None,
+                Some(fake_public.as_str()),
+                false,
+                true,
+            ),
+            (
+                "ADMIN_API_KEY only",
+                Some(fake_public.as_str()),
+                None,
+                true,
+                false,
+            ),
+            (
+                "both ADMIN_API_KEY and ADMIN_BOOTSTRAP_TOKEN",
+                Some(fake_public.as_str()),
+                Some(fake_public.as_str()),
+                true,
+                true,
+            ),
+        ];
+
+        for (label, admin_env, bootstrap_env, expect_admin_log, expect_bootstrap_log) in cases {
+            let log_buf = std::sync::Arc::new(Mutex::new(Vec::<u8>::new()));
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(TestLogBuffer(log_buf.clone()))
+                .finish();
+
+            async {
+                let pool = crate::db::init_pool(":memory:").await.unwrap();
+                crate::db::migrate(&pool).await.unwrap();
+
+                // Another valid admin key already exists in the database.
+                crate::db::ensure_admin_api_key(&pool, existing_admin_key)
+                    .await
+                    .expect("existing valid admin key must provision");
+
+                // Startup must succeed (never fail to start) for all three env combinations.
+                crate::db::apply_startup_admin_keys(&pool, admin_env, bootstrap_env)
+                    .await
+                    .unwrap_or_else(|e| panic!("{label}: startup failed: {e}"));
+
+                // Only the existing valid admin key row exists (no row created for the public key).
+                let token_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_tokens")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    token_count.0, 1,
+                    "{label}: public key must not create an api_tokens row"
+                );
+                let public_row: Option<(String,)> =
+                    sqlx::query_as("SELECT id FROM api_tokens WHERE token_hash = ?")
+                        .bind(TEST_ONLY_KNOWN_PUBLIC_TOKEN_HASH)
+                        .fetch_optional(&pool)
+                        .await
+                        .unwrap();
+                assert!(
+                    public_row.is_none(),
+                    "{label}: public key hash must not be stored"
+                );
+
+                // Startup logs clearly explain the refusal and recovery guide, never repeating the key.
+                let boot_log = String::from_utf8_lossy(&log_buf.lock().unwrap()).into_owned();
+                if expect_admin_log {
+                    assert!(
+                        boot_log.contains("ADMIN_API_KEY"),
+                        "{label}: missing ADMIN_API_KEY boot error: {boot_log}"
+                    );
+                }
+                if expect_bootstrap_log {
+                    assert!(
+                        boot_log.contains("ADMIN_BOOTSTRAP_TOKEN"),
+                        "{label}: missing ADMIN_BOOTSTRAP_TOKEN boot error: {boot_log}"
+                    );
+                }
+                assert!(
+                    boot_log.contains("publicly known"),
+                    "{label}: missing publicly known text: {boot_log}"
+                );
+                assert!(
+                    boot_log.contains("Manual Token Creation")
+                        && boot_log.contains("Rotation playbook"),
+                    "{label}: missing guide pointers: {boot_log}"
+                );
+                assert!(
+                    !boot_log.contains(TEST_ONLY_KNOWN_PUBLIC_SECRET),
+                    "{label}: boot log leaked key: {boot_log}"
+                );
+
+                // Fold keeps serving the existing valid admin key normally.
+                let state = build_unit_test_state(pool.clone()).await;
+                let app = Router::new()
+                    .merge(crate::api::routes(state.clone()))
+                    .with_state(state.clone());
+
+                for uri in ["/auth/tokens", "/projects"] {
+                    let resp = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method(Method::GET)
+                                .uri(uri)
+                                .header("Authorization", format!("Bearer {existing_admin_key}"))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        resp.status(),
+                        StatusCode::OK,
+                        "{label}: existing valid admin key must still work on {uri}"
+                    );
+                }
+
+                // And the public key itself is refused on both API routes and /auth/bootstrap.
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::GET)
+                            .uri("/projects")
+                            .header("Authorization", format!("Bearer {fake_public}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "{label}: public key must still be refused on /projects"
+                );
+
+                let boot_err = crate::api::auth::bootstrap_with_token(
+                    &state,
+                    bootstrap_env,
+                    "/auth/bootstrap",
+                    None,
+                    crate::api::auth::BootstrapRequest {
+                        token: fake_public.clone(),
+                        email: "attacker@example.invalid".to_string(),
+                        name: "Attacker".to_string(),
+                    },
+                )
+                .await
+                .expect_err("bootstrap must refuse the public key");
+                assert_eq!(boot_err.status_code(), StatusCode::UNAUTHORIZED);
+            }
+            .with_subscriber(subscriber)
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn known_public_token_whitespace_refused_at_startup_without_creating_rows() {
+        use tracing::instrument::WithSubscriber;
+
+        let _limiter_guard = rejection_limiter_test_lock().lock().await;
+        let fake_public = test_only_known_public_token();
+        let variants = [
+            ("trailing LF", format!("{fake_public}\n")),
+            ("trailing CR", format!("{fake_public}\r")),
+            ("trailing space", format!("{fake_public} ")),
+            ("leading space", format!(" {fake_public}")),
+            ("double quoted", format!("\"{fake_public}\"")),
+            ("single quoted", format!("'{fake_public}'")),
+        ];
+
+        let log_buf = std::sync::Arc::new(Mutex::new(Vec::<u8>::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(TestLogBuffer(log_buf.clone()))
+            .finish();
+
+        async {
+            let pool = crate::db::init_pool(":memory:").await.unwrap();
+            crate::db::migrate(&pool).await.unwrap();
+
+            for (label, variant) in &variants {
+                log_buf.lock().unwrap().clear();
+                crate::db::apply_startup_admin_keys(&pool, Some(variant), Some(variant))
+                    .await
+                    .unwrap_or_else(|e| panic!("{label}: startup failed: {e}"));
+
+                let token_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_tokens")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(token_count.0, 0, "{label}: must not create api_tokens row");
+
+                let boot_log = String::from_utf8_lossy(&log_buf.lock().unwrap()).into_owned();
+                assert!(
+                    boot_log.contains("ADMIN_API_KEY") && boot_log.contains("ADMIN_BOOTSTRAP_TOKEN"),
+                    "{label}: expected both startup refusal logs, got: {boot_log}"
+                );
+                assert!(
+                    !boot_log.contains(TEST_ONLY_KNOWN_PUBLIC_SECRET),
+                    "{label}: startup log leaked key: {boot_log}"
+                );
+            }
+        }
+        .with_subscriber(subscriber)
+        .await;
+    }
+
+    #[tokio::test]
+    async fn known_public_token_whitespace_refused_at_bootstrap() {
+        use axum::http::StatusCode;
+
+        let _limiter_guard = rejection_limiter_test_lock().lock().await;
+        let fake_public = test_only_known_public_token();
+        let variants = [
+            ("trailing LF", format!("{fake_public}\n")),
+            ("trailing CR", format!("{fake_public}\r")),
+            ("trailing space", format!("{fake_public} ")),
+            ("leading space", format!(" {fake_public}")),
+            ("double quoted", format!("\"{fake_public}\"")),
+            ("single quoted", format!("'{fake_public}'")),
+        ];
+
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        crate::db::migrate(&pool).await.unwrap();
+        let state = build_unit_test_state(pool.clone()).await;
+
+        for (label, variant) in &variants {
+            let err = crate::api::auth::bootstrap_with_token(
+                &state,
+                Some(variant),
+                "/auth/bootstrap",
+                None,
+                crate::api::auth::BootstrapRequest {
+                    token: variant.clone(),
+                    email: "attacker@example.invalid".to_string(),
+                    name: "Attacker".to_string(),
+                },
+            )
+            .await
+            .expect_err("bootstrap must refuse whitespace-padded public key");
+            assert_eq!(
+                err.status_code(),
+                StatusCode::UNAUTHORIZED,
+                "{label}: expected 401"
+            );
+            assert!(matches!(err, Error::PublicTokenRefused(_)), "{label}: {err}");
+        }
+
+        let admin_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users WHERE role = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(admin_count.0, 0, "bootstrap must not create any admin user");
+    }
+
+    #[tokio::test]
+    async fn known_public_token_whitespace_refused_in_query_with_active_row() {
+        use axum::http::{Method, StatusCode};
+        use axum::Router;
+        use tower::ServiceExt;
+
+        let _limiter_guard = rejection_limiter_test_lock().lock().await;
+        let fake_public = test_only_known_public_token();
+
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        crate::db::migrate(&pool).await.unwrap();
+
+        // Active DB row created with trailing "\n" (e.g. by an older version reading a
+        // secret with a trailing newline) must still be refused via ?token=<key>%0A
+        // and AuthService::validate_api_token.
+        let nl_token = format!("{fake_public}\n");
+        let nl_hash = hash_token(&nl_token);
+        sqlx::query(
+            "INSERT INTO users (id, provider, subject, email, display_name, role, created_at) \
+             VALUES ('ws-admin', 'injected', 'admin_api_key', 'admin@fold.local', 'Admin (API Key)', 'admin', datetime('now'))",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO api_tokens (id, user_id, name, token_prefix, token_hash, project_ids, created_at) \
+             VALUES ('ws-tok', 'ws-admin', 'Injected Admin Key', 'testpub0', ?, '[]', datetime('now'))",
+        )
+        .bind(&nl_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let state = build_unit_test_state(pool).await;
+        assert!(matches!(
+            state.auth.validate_api_token(&nl_token).await,
+            Err(Error::PublicTokenRefused(_))
+        ));
+        assert!(matches!(
+            state
+                .auth
+                .validate_api_token(&format!(" {fake_public}"))
+                .await,
+            Err(Error::PublicTokenRefused(_))
+        ));
+
+        let app = Router::new()
+            .merge(crate::api::routes(state.clone()))
+            .with_state(state);
+
+        for (label, uri) in [
+            ("trailing LF", format!("/projects?token={fake_public}%0A")),
+            ("trailing CR", format!("/projects?token={fake_public}%0D")),
+            ("trailing space", format!("/projects?token={fake_public}%20")),
+            ("leading space", format!("/projects?token=%20{fake_public}")),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{label}");
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&bytes);
+            assert!(body.contains("publicly known"), "{label}: {body}");
+            assert!(
+                !body.contains(TEST_ONLY_KNOWN_PUBLIC_SECRET),
+                "{label}: leaked key: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn blank_or_whitespace_admin_settings_allow_startup_without_creating_rows() {
+        let blanks = [
+            ("empty", ""),
+            ("spaces", "   "),
+            ("newline", "\n"),
+            ("double quotes", "\"\""),
+            ("single quotes", "''"),
+            ("quoted space", "\" \""),
+        ];
+
+        for (label, value) in blanks {
+            for (case_label, admin_env, bootstrap_env) in [
+                ("ADMIN_API_KEY only", Some(value), None),
+                ("ADMIN_BOOTSTRAP_TOKEN only", None, Some(value)),
+                ("both", Some(value), Some(value)),
+            ] {
+                let pool = crate::db::init_pool(":memory:").await.unwrap();
+                crate::db::migrate(&pool).await.unwrap();
+
+                crate::db::apply_startup_admin_keys(&pool, admin_env, bootstrap_env)
+                    .await
+                    .unwrap_or_else(|e| panic!("{label} ({case_label}): startup failed: {e}"));
+
+                if let Some(admin_val) = admin_env {
+                    crate::db::ensure_admin_api_key(&pool, admin_val)
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("{label} ({case_label}): ensure_admin_api_key failed: {e}")
+                        });
+                }
+
+                let user_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                let token_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_tokens")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(user_count.0, 0, "{label} ({case_label}): user row created");
+                assert_eq!(token_count.0, 0, "{label} ({case_label}): token row created");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn blank_or_whitespace_bootstrap_token_refuses_all_callers_while_real_token_works_once() {
+        use axum::http::{Method, StatusCode};
+        use axum::Router;
+        use tower::ServiceExt;
+
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        crate::db::migrate(&pool).await.unwrap();
+        let state = build_unit_test_state(pool.clone()).await;
+
+        // Every blank/whitespace-only/quoted-blank configured bootstrap token refuses
+        // empty, whitespace, matching quoted-blank, and random tokens without creating an admin.
+        for (cfg_label, configured) in [
+            ("empty", Some("")),
+            ("spaces", Some("   ")),
+            ("newline", Some("\n")),
+            ("double quotes", Some("\"\"")),
+            ("single quotes", Some("''")),
+            ("quoted space", Some("\" \"")),
+            ("unset", None),
+        ] {
+            for (req_label, presented) in [
+                ("empty", ""),
+                ("spaces", "   "),
+                ("newline", "\n"),
+                ("double quotes", "\"\""),
+                ("single quotes", "''"),
+                ("quoted space", "\" \""),
+                ("random", "random-caller-token"),
+            ] {
+                let err = crate::api::auth::bootstrap_with_token(
+                    &state,
+                    configured,
+                    "/auth/bootstrap",
+                    None,
+                    crate::api::auth::BootstrapRequest {
+                        token: presented.to_string(),
+                        email: "attacker@example.invalid".to_string(),
+                        name: "Attacker".to_string(),
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    err.status_code(),
+                    StatusCode::FORBIDDEN,
+                    "configured={cfg_label}, presented={req_label}: expected 403, got {err}"
+                );
+            }
+        }
+
+        let admin_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users WHERE role = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(admin_count.0, 0, "blank bootstrap must never create an admin");
+
+        // A real non-blank bootstrap token still works once, and returns a working admin token.
+        let real_bootstrap = "fold_realboot_RealBootstrapSecret0001";
+        let resp = crate::api::auth::bootstrap_with_token(
+            &state,
+            Some(real_bootstrap),
+            "/auth/bootstrap",
+            None,
+            crate::api::auth::BootstrapRequest {
+                token: real_bootstrap.to_string(),
+                email: "owner@example.invalid".to_string(),
+                name: "Owner".to_string(),
+            },
+        )
+        .await
+        .expect("real bootstrap token must succeed once")
+        .0;
+        assert!(resp.api_token.starts_with("fold_"));
+
+        let app = Router::new()
+            .merge(crate::api::routes(state.clone()))
+            .with_state(state.clone());
+        let check = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/auth/tokens")
+                    .header("Authorization", format!("Bearer {}", resp.api_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(check.status(), StatusCode::OK);
+
+        // Second bootstrap attempt with the same real token is refused.
+        let second = crate::api::auth::bootstrap_with_token(
+            &state,
+            Some(real_bootstrap),
+            "/auth/bootstrap",
+            None,
+            crate::api::auth::BootstrapRequest {
+                token: real_bootstrap.to_string(),
+                email: "second@example.invalid".to_string(),
+                name: "Second".to_string(),
+            },
+        )
+        .await
+        .expect_err("bootstrap must only work once");
+        assert_eq!(second.status_code(), StatusCode::BAD_REQUEST);
     }
 }

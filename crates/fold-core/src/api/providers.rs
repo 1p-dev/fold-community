@@ -21,10 +21,11 @@
 //! OAuth routes (admin-only):
 //! - GET /providers/:type/:name/oauth/authorize - Start OAuth flow (admin auth via header, query param, or session)
 
+use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, OriginalUri, Path, Query, State},
     http::{header::AUTHORIZATION, HeaderMap},
     response::Redirect,
     routing::{get, post},
@@ -1688,13 +1689,16 @@ async fn resolve_admin_user(
     headers: &HeaderMap,
     jar: &CookieJar,
     query_token: Option<&str>,
+    route: &str,
+    client_ip: Option<IpAddr>,
 ) -> Result<AuthUser> {
     if let Some(auth_header) = headers.get(AUTHORIZATION) {
         let auth_str = auth_header.to_str().map_err(|_| Error::Unauthenticated)?;
         let token = auth_str
             .strip_prefix("Bearer ")
             .ok_or(Error::Unauthenticated)?;
-        let ctx = crate::middleware::validate_token_public(state, token).await?;
+        let ctx =
+            crate::middleware::validate_token_with_logging(state, token, route, client_ip).await?;
         if ctx.is_project_scoped() {
             return Err(Error::Forbidden);
         }
@@ -1714,7 +1718,8 @@ async fn resolve_admin_user(
     }
 
     if let Some(token) = query_token {
-        let ctx = crate::middleware::validate_token_public(state, token).await?;
+        let ctx =
+            crate::middleware::validate_token_with_logging(state, token, route, client_ip).await?;
         if ctx.is_project_scoped() {
             return Err(Error::Forbidden);
         }
@@ -1771,12 +1776,23 @@ async fn resolve_admin_user(
 #[axum::debug_handler]
 async fn oauth_authorize(
     State(state): State<AppState>,
+    original_uri: OriginalUri,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     jar: CookieJar,
     Path((provider_type, provider_name)): Path<(String, String)>,
     Query(query): Query<OAuthAuthorizeQuery>,
 ) -> Result<Redirect> {
-    let admin = resolve_admin_user(&state, &headers, &jar, query.token.as_deref()).await?;
+    let client_ip = connect_info.map(|ci| ci.0.ip());
+    let admin = resolve_admin_user(
+        &state,
+        &headers,
+        &jar,
+        query.token.as_deref(),
+        original_uri.0.path(),
+        client_ip,
+    )
+    .await?;
 
     if provider_type != "llm" && provider_type != "embedding" {
         return Err(Error::Validation(format!(

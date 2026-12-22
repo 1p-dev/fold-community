@@ -161,7 +161,7 @@ The start script returns the log path on startup. Tail it:
 Get-Content -Wait <log-path>
 ```
 
-Set `RUST_LOG=fold=debug,tower_http=debug` for verbose logs (the default). Drop to `fold=info` in production.
+The default log level is `fold=info,tower_http=info`. For verbose troubleshooting logs, temporarily set `RUST_LOG=fold=debug,tower_http=debug`, then return to `info` — debug request logging can write API tokens (such as `?token=` query parameters) into the log.
 
 Key log signals:
 

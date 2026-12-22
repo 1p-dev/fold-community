@@ -15,6 +15,11 @@ pub use project_auth::{
 };
 pub use session_auth::{require_session, SessionUser, SESSION_COOKIE_NAME};
 pub use token_auth::{require_token, validate_token as validate_token_public, AuthContext};
+pub(crate) use token_auth::{
+    hash_token, is_known_public_token, is_known_public_token_hash, log_rejected_token,
+    validate_token_with_logging, warn_if_known_public_bootstrap_token, RejectionReason,
+    KNOWN_PUBLIC_TOKEN_REFUSAL_MESSAGE,
+};
 
 use crate::{error::Error, AppState};
 use axum::{

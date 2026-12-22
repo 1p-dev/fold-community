@@ -51,8 +51,8 @@ If you do not yet have a token:
 2. Create a token via the API:
 
 ```bash
-curl -X POST https://fold.example.com/me/tokens \
-  -H "Authorization: Bearer <session_or_admin_token>" \
+curl -X POST https://fold.example.com/auth/tokens \
+  -H "Authorization: Bearer <admin_or_api_token>" \
   -H "Content-Type: application/json" \
   -d '{"name": "openclaw-agent"}'
 ```
