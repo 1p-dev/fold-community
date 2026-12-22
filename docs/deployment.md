@@ -617,10 +617,12 @@ If you need to manually add a token (e.g., lost the original):
 # Stop the container
 docker compose stop fold
 
-# Generate hash (SHA256 of full token)
-TOKEN="REPLACE_WITH_GENERATED_TOKEN"
-PREFIX=$(echo "$TOKEN" | sed 's/fold_//' | cut -c1-8)
-HASH=$(echo -n "$TOKEN" | sha256sum | cut -d' ' -f1)
+# Generate a fresh token (fold_<8-char prefix>_<32-char secret>) and its SHA-256 hash
+PREFIX=$(head -c 512 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-8)
+SECRET=$(head -c 512 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-32)
+TOKEN="fold_${PREFIX}_${SECRET}"
+HASH=$(printf '%s' "$TOKEN" | sha256sum | cut -d' ' -f1)
+echo "Save this token (shown once): $TOKEN"
 
 # Update database
 sudo sqlite3 ./data/fold/fold.db "UPDATE api_tokens SET token_prefix='$PREFIX', token_hash='$HASH' WHERE name='Bootstrap Token';"

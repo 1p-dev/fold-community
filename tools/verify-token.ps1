@@ -1,7 +1,7 @@
 # Verify that a token exists in the database and check its configuration
 param(
     [string]$Token,
-    [string]$DbPath = "d:\hh\git\g1\fold\srv\data\fold.db"
+    [string]$DbPath = ".\data\fold.db"
 )
 
 if (-not $Token) {

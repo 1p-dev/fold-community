@@ -17,10 +17,18 @@ Header: `Authorization: Bearer fold_<prefix>_<secret>`
 
 ### 1. ADMIN_API_KEY env var (recommended)
 
-Set before server boot:
+Generate a fresh key (`fold_<8-char prefix>_<32-char secret>`):
+
+```bash
+PREFIX=$(head -c 512 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-8)
+SECRET=$(head -c 512 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-32)
+echo "ADMIN_API_KEY=fold_${PREFIX}_${SECRET}"
+```
+
+Set it in your `.env` before server boot (replace the placeholder with the generated value):
 
 ```env
-ADMIN_API_KEY=fold_abcd1234_mysecretkey1234567890abcdef
+ADMIN_API_KEY=REPLACE_WITH_GENERATED_TOKEN
 ```
 
 On startup, Fold:
@@ -29,7 +37,7 @@ On startup, Fold:
 - Creates an injected admin user (if not present) and attaches the token.
 - Adds that user to the system admin group.
 
-Idempotent. Safe to redeploy with the same key. To rotate, change the value — the new key replaces the old token on the same admin user.
+Idempotent. Safe to redeploy with the same key. Changing the value **adds a second key** on the same admin user — the old key keeps full admin rights until you explicitly revoke it (see [Rotation playbook](#rotation-playbook) below).
 
 ### 2. Bootstrap endpoint
 
@@ -193,14 +201,24 @@ MCP exposes `list_connections` and `connect_account` for this flow.
 
 ## Rotation playbook
 
-To rotate `ADMIN_API_KEY`:
+To rotate `ADMIN_API_KEY` (changing the env var **adds** a new key; it does **not** revoke the old one):
 
-1. Generate a new key in the right format.
-2. Update the env var.
-3. Restart the server.
-4. Old key is **revoked**; new key is active. Update any CI/agents that used the old key.
+1. Generate a new key in the right format (`fold_<8-char prefix>_<32-char secret>`).
+2. Update `ADMIN_API_KEY` in `.env` and restart the server.
+3. Update any CI/agents to use the new key.
+4. List the injected admin's tokens with the new key, find the old key's `id` by its `token_prefix` (the 8 characters after `fold_`), and revoke it immediately:
 
-To rotate a regular token: create new → update consumers → revoke old.
+```bash
+# List tokens for the injected admin (shows id, token_prefix, created_at, revoked_at)
+curl -H "Authorization: Bearer $NEW_ADMIN_API_KEY" \
+  http://localhost:8765/auth/tokens
+
+# Revoke the old key by its id (immediate)
+curl -X DELETE -H "Authorization: Bearer $NEW_ADMIN_API_KEY" \
+  "http://localhost:8765/auth/tokens/$OLD_TOKEN_ID"
+```
+
+To rotate a regular token: create new → update consumers → revoke old (`DELETE /auth/tokens/$OLD_TOKEN_ID`).
 
 ## Permissions cheat sheet
 
