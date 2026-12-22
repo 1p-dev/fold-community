@@ -59,8 +59,8 @@ A comprehensive guide for deploying and operating Fold in production.
 Pre-built images are available from GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/1p-dev/fold-community-community:latest
-docker pull ghcr.io/1p-dev/fold-community-community-ui:latest
+docker pull ghcr.io/1p-dev/fold-community:latest
+docker pull ghcr.io/1p-dev/fold-community-ui:latest
 ```
 
 ### Quick Start with Docker Compose
@@ -70,7 +70,7 @@ version: '3.8'
 
 services:
   fold:
-    image: ghcr.io/1p-dev/fold-community-community:latest
+    image: ghcr.io/1p-dev/fold-community:latest
     ports:
       - "8765:8765"
     environment:
@@ -118,7 +118,7 @@ version: '3.8'
 
 services:
   fold:
-    image: ghcr.io/1p-dev/fold-community-community:0.1.0  # Pin specific version
+    image: ghcr.io/1p-dev/fold-community:0.6.4  # Pin specific version
     replicas: 3                 # Scale horizontally
     environment:
       DATABASE_PATH: /shared/fold.db

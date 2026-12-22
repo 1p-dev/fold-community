@@ -114,4 +114,4 @@ Research links for A-MEM, SDM, HRR, VSA, and Zettelkasten are collected in [Refe
 
 ---
 
-**Questions or feedback?** Open an issue at [github.com/1p-dev/fold-community-community](https://github.com/1p-dev/fold-community-community/issues)
+**Questions or feedback?** Open an issue at [github.com/1p-dev/fold-community](https://github.com/1p-dev/fold-community/issues)

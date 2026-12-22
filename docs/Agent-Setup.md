@@ -24,7 +24,7 @@ If your agent connects via MCP, start with the Claude Code guide (it applies to 
 Follow [Getting Started](./Getting-Started.md) to set up a Fold instance. The quickest path is the pre-built Docker image:
 
 ```bash
-docker pull ghcr.io/1p-dev/fold-community-community:latest
+docker pull ghcr.io/1p-dev/fold-community:latest
 ```
 
 ### 2. Get an API token

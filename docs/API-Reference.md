@@ -680,12 +680,14 @@ Redirects to UI with session cookie set.
 
 **Auth**: None (requires `ADMIN_BOOTSTRAP_TOKEN` in server config)
 
-**Description**: Create the first admin user. Only works when no admin users exist or when the correct bootstrap token is provided.
+**Description**: Create the first admin user. Only works when no admin users exist and the configured bootstrap token is provided.
 
 **Request**:
 ```json
 {
-  "token": "your-bootstrap-token-from-env"
+  "token": "your-bootstrap-token-from-env",
+  "email": "admin@example.com",
+  "name": "Admin"
 }
 ```
 
@@ -693,9 +695,9 @@ Redirects to UI with session cookie set.
 
 ```json
 {
-  "user_id": "user_abc123",
-  "role": "admin",
-  "token": "fold_xxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  "user_id": "550e8400-e29b-41d4-a716-446655440000",
+  "api_token": "fold_<8-char-prefix>_<32-char-secret>",
+  "message": "Admin user created successfully"
 }
 ```
 

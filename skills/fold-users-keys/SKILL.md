@@ -45,11 +45,11 @@ If `ADMIN_BOOTSTRAP_TOKEN` is set and no admin users exist yet:
 
 ```bash
 curl -X POST -H "Content-Type: application/json" \
-  -d "{\"bootstrap_token\": \"$ADMIN_BOOTSTRAP_TOKEN\", \"name\": \"first admin\"}" \
+  -d "{\"token\": \"$ADMIN_BOOTSTRAP_TOKEN\", \"email\": \"admin@example.com\", \"name\": \"Admin\"}" \
   http://localhost:8765/auth/bootstrap
 ```
 
-Returns a full token. One-time only — fails once any admin exists.
+Returns `200 OK` with `user_id`, `api_token` (shown once — save it), and `message`. One-time only — fails once any admin exists.
 
 ### 3. The create-admin.sh helper
 
@@ -66,7 +66,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "email": "alice@example.com",
-    "name": "Alice",
+    "display_name": "Alice",
     "role": "member"
   }' \
   http://localhost:8765/users

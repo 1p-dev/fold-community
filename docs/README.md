@@ -281,8 +281,8 @@ Complete documentation for Fold, a holographic memory system for development tea
 
 ## 🔗 External Resources
 
-- **GitHub**: https://github.com/1p-dev/fold-community-community
-- **Web UI**: https://github.com/1p-dev/fold-community-community-ui
+- **GitHub**: https://github.com/1p-dev/fold-community
+- **Web UI**: https://github.com/1p-dev/fold-community-ui
 - **MCP Protocol**: https://modelcontextprotocol.io/
 - **Qdrant**: https://qdrant.tech/
 - **Claude Code**: https://claude.com/claude-code
@@ -299,4 +299,4 @@ These docs are maintained alongside the codebase. If you find:
 - **Confusing explanations**: Please let us know
 - **Examples that don't work**: Please report them
 
-GitHub Issues: https://github.com/1p-dev/fold-community-community/issues
+GitHub Issues: https://github.com/1p-dev/fold-community/issues

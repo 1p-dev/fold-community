@@ -4,7 +4,7 @@ Fold is configured entirely through **environment variables**, making it easy to
 
 ## Quick Start
 
-Get Fold running in 5 minutes:
+Get Fold running in 5 minutes (for a new install only — `cat > .env` replaces an existing `.env`):
 
 ```bash
 # 1. Create .env file

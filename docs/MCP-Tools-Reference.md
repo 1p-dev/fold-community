@@ -628,8 +628,8 @@ Fold limits API calls per token. Retry after the `Retry-After` header duration.
 ### Something else not working?
 
 If you encounter a bug or unexpected behaviour, file an issue:
-- Backend problems: [1p-dev/fold-community](https://github.com/1p-dev/fold-community-community/issues)
-- Frontend problems: [1p-dev/fold-community-ui](https://github.com/1p-dev/fold-community-community-ui/issues)
+- Backend problems: [1p-dev/fold-community](https://github.com/1p-dev/fold-community/issues)
+- Frontend problems: [1p-dev/fold-community-ui](https://github.com/1p-dev/fold-community-ui/issues)
 
 AI agents should do the same. If a tool call fails in a way that looks like a bug (not a configuration error), use `gh issue create` to report it with the error details.
 

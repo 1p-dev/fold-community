@@ -26,25 +26,22 @@ Pre-built images are available from GitHub Container Registry. This is the faste
 ### Step 1: Pull the Images
 
 ```bash
-docker pull ghcr.io/1p-dev/fold-community-community:latest
-docker pull ghcr.io/1p-dev/fold-community-community-ui:latest  # Optional: Web UI
+docker pull ghcr.io/1p-dev/fold-community:latest
+docker pull ghcr.io/1p-dev/fold-community-ui:latest  # Optional: Web UI
 ```
 
 ### Step 2: Create Your Environment File
 
-```bash
-# Create .env with your settings
-nano .env  # or use your favorite editor
-```
-
-Minimally, you need:
+For a new install only (`cat > .env` replaces an existing `.env`; if you already have one, add the generated `ADMIN_BOOTSTRAP_TOKEN=...` line to it instead). Generate a random `ADMIN_BOOTSTRAP_TOKEN` and write your `.env` file (replace the LLM key placeholder with your own key):
 
 ```bash
-# Required
-ADMIN_BOOTSTRAP_TOKEN=your-secret-admin-token-change-this
+ADMIN_BOOTSTRAP_TOKEN=$(head -c 512 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-32)
+cat > .env <<EOF
+# Required (generated randomly above)
+ADMIN_BOOTSTRAP_TOKEN=$ADMIN_BOOTSTRAP_TOKEN
 
 # LLM Provider (pick at least one)
-GOOGLE_API_KEY=your-gemini-api-key     # Free tier available
+GOOGLE_API_KEY=your-gemini-api-key
 # OPENROUTER_API_KEY=your-openrouter-key
 # OPENAI_API_KEY=your-openai-key
 
@@ -52,6 +49,7 @@ GOOGLE_API_KEY=your-gemini-api-key     # Free tier available
 # AUTH_PROVIDER_GOOGLE_TYPE=oidc
 # AUTH_PROVIDER_GOOGLE_DISPLAY_NAME=Google
 # ... etc (see Configuration section)
+EOF
 ```
 
 **Getting API keys:**
@@ -64,7 +62,7 @@ GOOGLE_API_KEY=your-gemini-api-key     # Free tier available
 ```yaml
 services:
   fold:
-    image: ghcr.io/1p-dev/fold-community-community:latest
+    image: ghcr.io/1p-dev/fold-community:latest
     ports:
       - "8765:8765"
     environment:
@@ -88,11 +86,10 @@ services:
 
   # Optional: Web UI
   fold-ui:
-    image: ghcr.io/1p-dev/fold-community-community-ui:latest
+    image: ghcr.io/1p-dev/fold-community-ui:latest
     ports:
       - "80:80"
     environment:
-      - QDRANT__TELEMETRY_DISABLED=true
       - VITE_API_URL=http://localhost:8765
 
 volumes:
@@ -112,33 +109,40 @@ Services start on:
 - Fold: `http://localhost:8765`
 - Qdrant: `http://localhost:6333` (REST), `http://localhost:6334` (gRPC)
 
-### Step 4: Create Admin User
+### Step 5: Create Admin User
 
 ```bash
-# Bootstrap the first admin
+# Load the generated ADMIN_BOOTSTRAP_TOKEN from .env and bootstrap the first admin
+# (works once, while no admin user exists)
+ADMIN_BOOTSTRAP_TOKEN=$(grep -E '^ADMIN_BOOTSTRAP_TOKEN=' .env | cut -d= -f2-)
 curl -X POST http://localhost:8765/auth/bootstrap \
   -H "Content-Type: application/json" \
-  -d '{
-    "token": "your-secret-admin-token-from-.env",
-    "provider": "google",  # or whichever you configured
-    "subject": "admin@example.com"  # Email or ID from your provider
-  }'
+  -d "{\"token\":\"$ADMIN_BOOTSTRAP_TOKEN\",\"email\":\"admin@example.com\",\"name\":\"Admin\"}"
 
-# Response: { "user_id": "user_123", "role": "admin", ... }
+# Response (200 OK):
+# {
+#   "user_id": "<uuid>",
+#   "api_token": "fold_<8-char-prefix>_<32-char-secret>",
+#   "message": "Admin user created successfully"
+# }
 ```
 
-### Step 5: Create an API Token
+Save `api_token` from the response — it is shown once and is a working admin API token for API calls and MCP setup.
+
+### Step 6: Create Additional API Tokens (Optional)
+
+Use the `api_token` returned by bootstrap (or any unrestricted API token) to mint additional named tokens:
 
 ```bash
 # Create an API token for API/MCP access
 curl -X POST http://localhost:8765/auth/tokens \
-  -H "Authorization: Bearer $SESSION_COOKIE" \
+  -H "Authorization: Bearer $ADMIN_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "my-api-token"
   }'
 
-# Response includes: { "token": "fold_abc123...", ... }
+# Response (200 OK) includes: { "id": "...", "name": "my-api-token", "token": "fold_...", "token_prefix": "...", ... }
 ```
 
 Save this token: you will need it for API calls and MCP setup.
@@ -154,20 +158,22 @@ For development or if you need to modify the code.
 ### Step 1: Clone the Repository
 
 ```bash
-git clone https://github.com/1p-dev/fold-community-community.git
-cd fold  # Navigate to the Rust server
+git clone https://github.com/1p-dev/fold-community.git
+cd fold-community  # Navigate to the Rust server
 ```
 
 ### Step 2: Create Environment File
 
 ```bash
 cp .env.example .env
+# Generate a random bootstrap token and print the line to put in .env
+ADMIN_BOOTSTRAP_TOKEN=$(head -c 512 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-32)
+echo "ADMIN_BOOTSTRAP_TOKEN=$ADMIN_BOOTSTRAP_TOKEN"
 nano .env
 ```
 
-Set at minimum:
+Set at minimum (using the generated `ADMIN_BOOTSTRAP_TOKEN` above):
 ```bash
-ADMIN_BOOTSTRAP_TOKEN=your-secret-token
 GOOGLE_API_KEY=your-gemini-key
 DATABASE_PATH=./data/fold.db
 QDRANT_URL=http://localhost:6334
@@ -194,21 +200,21 @@ Server runs at `http://localhost:8765`.
 
 ### Step 5: Bootstrap Admin & Create Token
 
-Same as Docker setup (Step 4-5 above).
+Same as Docker setup (Steps 5–6 above).
 
 ---
 
 ## Option 3: Web UI
 
-A React-based web interface is available at [fold-ui](https://github.com/1p-dev/fold-community-community-ui).
+A React-based web interface is available at [fold-community-ui](https://github.com/1p-dev/fold-community-ui).
 
 ### Pre-built Image (Recommended)
 
 ```bash
-docker pull ghcr.io/1p-dev/fold-community-community-ui:latest
+docker pull ghcr.io/1p-dev/fold-community-ui:latest
 
 # Run with your Fold API URL
-docker run -d -p 80:80 -e VITE_API_URL=http://localhost:8765 ghcr.io/1p-dev/fold-community-community-ui:latest
+docker run -d -p 80:80 -e VITE_API_URL=http://localhost:8765 ghcr.io/1p-dev/fold-community-ui:latest
 ```
 
 The `VITE_API_URL` is configured at container startup (runtime), so you can change it without rebuilding the image.
@@ -216,8 +222,8 @@ The `VITE_API_URL` is configured at container startup (runtime), so you can chan
 ### Build from Source
 
 ```bash
-git clone https://github.com/1p-dev/fold-community-community-ui.git
-cd fold-ui
+git clone https://github.com/1p-dev/fold-community-ui.git
+cd fold-community-ui
 
 # With Docker Compose
 docker compose up -d --build

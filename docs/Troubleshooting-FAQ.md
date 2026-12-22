@@ -127,15 +127,18 @@ mv data/fold.db data/fold.db.bak
 ### Bootstrap token not working
 
 ```bash
-# Error: 401 when trying to bootstrap admin
+# Error: 403 when trying to bootstrap admin
 
 # Check:
-1. Token is set in .env
-   ADMIN_BOOTSTRAP_TOKEN=your-token
+1. Generate a random token and set it in .env (do not leave it blank or use a sample value)
+   ADMIN_BOOTSTRAP_TOKEN=$(head -c 512 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-32)
+   echo "ADMIN_BOOTSTRAP_TOKEN=$ADMIN_BOOTSTRAP_TOKEN"
 
-2. Token in bootstrap request matches
+2. Token in bootstrap request matches .env (token, email, and name are all required)
+   ADMIN_BOOTSTRAP_TOKEN=$(grep -E '^ADMIN_BOOTSTRAP_TOKEN=' .env | cut -d= -f2-)
    curl -X POST http://localhost:8765/auth/bootstrap \
-     -d '{"token": "your-token", ...}'
+     -H "Content-Type: application/json" \
+     -d "{\"token\":\"$ADMIN_BOOTSTRAP_TOKEN\",\"email\":\"admin@example.com\",\"name\":\"Admin\"}"
 
 3. First admin hasn't been created yet
    (You can only bootstrap once)
@@ -677,7 +680,7 @@ du -sh data/fold.db
 1. Collect debug info (above)
 2. Describe steps to reproduce
 3. Include relevant error messages/logs
-4. Report at: https://github.com/1p-dev/fold-community-community/issues
+4. Report at: https://github.com/1p-dev/fold-community/issues
 
 ---
 

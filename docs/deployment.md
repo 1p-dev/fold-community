@@ -448,22 +448,25 @@ docker logs -f traefik 2>&1 | grep -i acme
 
 ## Environment Configuration
 
-Create `.env` file:
+For a new install only (`cat > .env` replaces an existing `.env`; if you already have one, add the generated `ADMIN_BOOTSTRAP_TOKEN=...` line to it instead). Generate a random bootstrap token and create your `.env` file:
 
 ```bash
+ADMIN_BOOTSTRAP_TOKEN=$(head -c 512 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-32)
+cat > .env <<EOF
 # Required
 GOOGLE_API_KEY=your-key         # For Gemini embeddings
 OPENROUTER_API_KEY=your-key     # For LLM
 
-# Bootstrap (first run only)
-ADMIN_BOOTSTRAP_TOKEN=fold_yourtoken_here
+# Bootstrap (first run only, generated randomly above)
+ADMIN_BOOTSTRAP_TOKEN=$ADMIN_BOOTSTRAP_TOKEN
 
 # Optional
-SESSION_SECRET=generate-secure-secret
+# SESSION_SECRET=<generate-a-random-secret>
 
 # Optional: folders non-admin users may root local projects in, split like
 # PATH. Unset: only admins can create or relocate local projects.
 FOLD_LOCAL_ROOTS=/data/projects
+EOF
 ```
 
 **Note**: Provider configuration is stored in the database, not just env vars.
@@ -596,18 +599,16 @@ Tokens follow the format: `fold_{prefix}_{secret}`
 
 ## Bootstrap Token
 
-On first run with `ADMIN_BOOTSTRAP_TOKEN` set, hit the bootstrap endpoint to create an admin user:
+On first run with `ADMIN_BOOTSTRAP_TOKEN` set, read the generated value from `.env` and call the bootstrap endpoint to create an admin user:
 
 ```bash
+ADMIN_BOOTSTRAP_TOKEN=$(grep -E '^ADMIN_BOOTSTRAP_TOKEN=' .env | cut -d= -f2-)
 curl -X POST http://localhost:8765/auth/bootstrap \
   -H "Content-Type: application/json" \
-  -d '{
-    "bootstrap_token": "fold_yourtoken_here",
-    "email": "admin@example.com"
-  }'
+  -d "{\"token\":\"$ADMIN_BOOTSTRAP_TOKEN\",\"email\":\"admin@example.com\",\"name\":\"Admin\"}"
 ```
 
-This only works when no admin users exist.
+Returns `200 OK` with `user_id`, `api_token` (shown once — save it), and `message`. This only works when no admin users exist.
 
 ## Manual Token Creation
 

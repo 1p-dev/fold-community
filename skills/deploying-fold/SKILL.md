@@ -207,10 +207,10 @@ curl http://localhost:8765/health
 # Bootstrap admin user
 curl -X POST http://localhost:8765/auth/bootstrap \
   -H "Content-Type: application/json" \
-  -d '{"bootstrap_token":"fold-<your-token>","email":"admin@example.com"}'
+  -d '{"token":"fold-<your-token>","email":"admin@example.com","name":"Admin"}'
 ```
 
-The bootstrap response returns an API token. **Save it** -- you need it for everything below.
+The bootstrap response (`200 OK`) returns `user_id`, `api_token`, and `message`. **Save `api_token`** -- you need it for everything below.
 
 ---
 
@@ -235,7 +235,7 @@ After Fold is running, verify each component before adding projects:
 
 ```bash
 curl http://localhost:6333/healthz
-# Expected: {"title":"qdrant - vectorass engine","version":"..."}
+# Expected: healthz check passed (HTTP 200; GET / returns {"title":"qdrant - vector search engine","version":"..."})
 ```
 
 **2. Fold health check passes**

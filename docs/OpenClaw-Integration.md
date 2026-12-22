@@ -159,12 +159,12 @@ cp -r skills/fold-memory /path/to/your/skills/
 
 # Or clone just the skill
 git clone --depth 1 --filter=blob:none --sparse \
-  https://github.com/1p-dev/fold-community-community.git /tmp/fold-skill
+  https://github.com/1p-dev/fold-community.git /tmp/fold-skill
 cd /tmp/fold-skill && git sparse-checkout set skills/fold-memory
 cp -r skills/fold-memory /path/to/your/skills/
 ```
 
-The skill is at [`skills/fold-memory/`](https://github.com/1p-dev/fold-community-community/tree/main/skills/fold-memory) in the Fold repository. Read the `SKILL.md` file for full documentation on the memory architecture, workspace layout, and all available scripts.
+The skill is at [`skills/fold-memory/`](https://github.com/1p-dev/fold-community/tree/main/skills/fold-memory) in the Fold repository. Read the `SKILL.md` file for full documentation on the memory architecture, workspace layout, and all available scripts.
 
 #### Set up the workspace
 
@@ -300,7 +300,7 @@ For full API documentation, see [API Reference](./API-Reference.md).
 
 ## Next steps
 
-- [fold-memory SKILL.md](https://github.com/1p-dev/fold-community-community/blob/main/skills/fold-memory/SKILL.md) for full skill documentation
+- [fold-memory SKILL.md](https://github.com/1p-dev/fold-community/blob/main/skills/fold-memory/SKILL.md) for full skill documentation
 - [MCP Tools Reference](./MCP-Tools-Reference.md) if your agent connects via MCP instead of REST
 - [Configuration](./Configuration.md) for advanced Fold settings
 - [Core Concepts](./Core-Concepts.md) for how memories, embeddings, and the knowledge graph work
