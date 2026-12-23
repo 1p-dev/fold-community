@@ -657,7 +657,7 @@ For local development (provider: local):
 
 ## Project Configuration
 
-> **Fold 0.6.4 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. The next update fixes it.
+> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 indexes them, apart from installed dependencies.
 
 Each project has optional `fold/project.toml`:
 
@@ -1044,7 +1044,7 @@ docker exec <container-id> ollama pull bge-large
 
 ### "Memory not indexed"
 
-> **Fold 0.6.4 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. The next update fixes it.
+> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 indexes them, apart from installed dependencies.
 
 Check:
 1. Repository is connected
