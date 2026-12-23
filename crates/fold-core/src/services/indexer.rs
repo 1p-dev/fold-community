@@ -4222,6 +4222,90 @@ mod tests {
         }
     }
 
+    /// A monorepo's own source under `packages/` is indexed; dependencies
+    /// and build output installed there are not.
+    #[test]
+    fn packages_folder_source_is_indexed_but_installed_dependencies_are_not() {
+        let include = vec!["**/*".to_string()];
+        let safety = fold_models::safety_ignore_patterns();
+        for path in [
+            "packages/ui/src/button.tsx",
+            "packages/README.md",
+            "packages/@scope/core/index.ts",
+            "apps/web/packages/api/src/lib.rs",
+            // Dots or digits in a name do not make it a NuGet package.
+            "packages/Acme.Billing.Core/Invoice.cs",
+            "packages/plugin-v2.1/src/index.ts",
+            "packages/db/migrations/1.2.3/up.txt",
+            "packages/release-notes.1.2.3.md",
+        ] {
+            assert!(
+                !IndexerService::is_path_excluded(path, &include, &safety),
+                "{path} is source and must be indexed"
+            );
+        }
+        for path in [
+            "packages/Some.Library.1.2.3/readme.txt",
+            "packages/Some.Library.1.2.3/lib/net45/Some.Library.xml",
+            "packages/Some.Library.10.0.0-beta1/content/app.js",
+            "src/packages/jQuery.3.7.1.2/Content/jquery.js",
+            "packages/api/node_modules/left-pad/index.js",
+            "packages/node_modules/left-pad/index.js",
+            "packages/api/dist/index.js",
+            "packages/api/build/index.js",
+            "packages/core/target/debug/build.txt",
+            "packages/tool/lib/python3.12/site-packages/six.py",
+            "packages/site-packages/six.py",
+        ] {
+            assert!(
+                IndexerService::is_path_excluded(path, &include, &safety),
+                "{path} is installed or built and must stay out"
+            );
+        }
+    }
+
+    /// A project can still leave its whole `packages/` folder out.
+    #[test]
+    fn project_can_exclude_its_packages_folder() {
+        let include = vec!["**/*".to_string()];
+        let mut exclude = fold_models::safety_ignore_patterns();
+        exclude.push("**/packages/**".to_string());
+        assert!(IndexerService::is_path_excluded(
+            "packages/ui/src/button.tsx",
+            &include,
+            &exclude
+        ));
+    }
+
+    /// The rules for `packages` folders may only cover paths the former
+    /// `**/packages/**` covered. A wider rule would make the next full pass
+    /// delete memories of files that are already indexed.
+    #[test]
+    fn packages_rules_never_reach_outside_a_packages_folder() {
+        let safety = fold_models::safety_ignore_patterns();
+        assert!(!safety.iter().any(|p| p == "**/packages/**"));
+        let rules: Vec<_> = safety
+            .iter()
+            .filter(|p| p.contains("/packages/") || p.contains("site-packages"))
+            .collect();
+        assert_eq!(rules.len(), 2);
+        for rule in rules {
+            assert!(
+                rule.starts_with("**/packages/") && rule.ends_with("/**"),
+                "{rule} reaches beyond a packages folder"
+            );
+        }
+        for path in [
+            "vendored/Some.Library.1.2.3/readme.txt",
+            "python/lib/python3.12/site-packages/six.py",
+        ] {
+            assert!(
+                !IndexerService::matches_patterns(path, &safety),
+                "{path} was indexed before and must stay so"
+            );
+        }
+    }
+
     /// The default dotfile layer excludes dotfiles at any depth under a
     /// generic include, and leaves normal files alone.
     #[test]

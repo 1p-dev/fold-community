@@ -355,8 +355,12 @@ pub fn safety_ignore_patterns() -> Vec<String> {
         "**/.gradle/**",
         "**/.m2/**",
         "**/.mvn/**",
-        // .NET / NuGet
-        "**/packages/**",
+        // Dependencies installed under a `packages` folder. The folder itself
+        // is not skipped: monorepos keep their own source there.
+        // - NuGet's `packages/<Name>.<version>/`, e.g. `Some.Library.1.2.3`
+        "**/packages/*.[0-9]*.[0-9]*.[0-9]*/**",
+        // - Python packages installed inside one of the monorepo's packages
+        "**/packages/**/site-packages/**",
         // Coverage and test output
         "**/coverage/**",
         "**/htmlcov/**",
