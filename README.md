@@ -80,7 +80,7 @@ Development knowledge is scattered: architecture decisions live in old PRs, the 
 | **OAuth and RBAC** | GitHub and OIDC auth with per-project access control |
 | **Real-time events** | SSE streaming for job progress and system activity |
 
-> **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, replace that GitLab token.
+> **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, or signed in to Fold with GitLab, replace that GitLab token: it may have been sent to another service.
 
 ---
 

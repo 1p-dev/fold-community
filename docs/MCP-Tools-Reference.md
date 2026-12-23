@@ -436,7 +436,7 @@ Get a URL to connect a GitHub or GitLab account via OAuth. Returns a link the us
 **Parameters:**
 - `provider` (required) - The OAuth provider to connect: `github` or `gitlab`
 
-> **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, replace that GitLab token.
+> **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, or signed in to Fold with GitLab, replace that GitLab token: it may have been sent to another service.
 
 **Response Example:**
 ```json

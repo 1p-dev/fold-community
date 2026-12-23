@@ -2,7 +2,7 @@
 
 Fold lets users link their GitHub or GitLab accounts so that repository tokens are managed automatically. Instead of creating and pasting personal access tokens, users authorise through their provider's OAuth flow and Fold stores the resulting token. Multiple accounts per provider are supported -- useful when you have separate personal and work GitHub identities.
 
-> **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, replace that GitLab token.
+> **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, or signed in to Fold with GitLab, replace that GitLab token: it may have been sent to another service.
 
 ---
 
