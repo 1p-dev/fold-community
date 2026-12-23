@@ -134,7 +134,7 @@ AUTH_PROVIDER_GITLAB_SCOPES=read_user api
 AUTH_PROVIDER_GITLAB_ENABLED=true
 ```
 
-For self-hosted GitLab, set the `ISSUER` to your instance URL.
+For self-hosted GitLab, set the `ISSUER` to your instance URL. That covers signing in only: repositories on a self-hosted GitLab are not supported yet.
 
 ### Scopes and Permissions
 

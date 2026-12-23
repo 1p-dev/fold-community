@@ -1310,6 +1310,26 @@ async fn delete_connection(
 ) -> Result<Json<serde_json::Value>> {
     require_unscoped_token_or_session(token_auth.as_ref().map(|extension| &extension.0))?;
 
+    let account = db::get_connected_account_for_user(&state.db, &connection_id, &user.user_id)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("Connection {}", connection_id)))?;
+
+    // Drop the copied token on any project this account cannot be used with,
+    // so removing the connection does not fall back to it. Matching GitHub
+    // projects keep their token as before.
+    for provider in ["github", "gitlab"] {
+        if crate::services::check_account_provider(&account, provider).is_err() {
+            sqlx::query(
+                "UPDATE projects SET access_token = NULL, connected_account_id = NULL \
+                 WHERE provider = ? AND connected_account_id = ?",
+            )
+            .bind(provider)
+            .bind(&connection_id)
+            .execute(&state.db)
+            .await?;
+        }
+    }
+
     let deleted = db::delete_connected_account(&state.db, &connection_id, &user.user_id).await?;
 
     if !deleted {
@@ -1359,7 +1379,7 @@ async fn list_connection_repos(
         .ok_or_else(|| Error::NotFound(format!("Connection {}", connection_id)))?;
 
     // Get a valid (possibly refreshed) token
-    let token = crate::services::get_valid_token(&state.db, &account).await?;
+    let token = crate::services::get_token_for_provider(&state.db, &account, "github").await?;
 
     // Use installation-based listing for GitHub App accounts
     let repos = if account.provider == "github" && account.installation_id.is_some() {
@@ -1373,7 +1393,7 @@ async fn list_connection_repos(
             )
             .await?
     } else {
-        // Fallback for GitLab or legacy OAuth App tokens
+        // Fallback for legacy OAuth App tokens
         state
             .github
             .list_user_repos(query.per_page.min(100), query.page, &token)
@@ -1429,7 +1449,7 @@ async fn list_connection_repo_branches(
     let account = db::get_connected_account_for_user(&state.db, &connection_id, &user.user_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("Connection {}", connection_id)))?;
-    let token = crate::services::get_valid_token(&state.db, &account).await?;
+    let token = crate::services::get_token_for_provider(&state.db, &account, "github").await?;
 
     let branches = state
         .github

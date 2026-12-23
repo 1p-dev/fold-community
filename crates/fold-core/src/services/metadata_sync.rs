@@ -39,9 +39,19 @@ impl MetadataSyncService {
     /// Falls back to the project's stored `access_token` for legacy tokens
     /// or projects without a connected account.
     async fn resolve_project_token(&self, project: &Project) -> Result<String> {
+        if !project.is_remote() {
+            return Err(Error::Validation(
+                "Metadata sync needs a GitHub or GitLab project".into(),
+            ));
+        }
         if let Some(ref account_id) = project.connected_account_id {
             if let Some(account) = db::get_connected_account(&self.db, account_id).await? {
-                return crate::services::get_valid_token(&self.db, &account).await;
+                return crate::services::get_token_for_provider(
+                    &self.db,
+                    &account,
+                    &project.provider,
+                )
+                .await;
             }
             warn!(
                 project = %project.full_name(),
@@ -580,6 +590,102 @@ impl FileChange {
         match self {
             FileChange::Created(p) => p,
             FileChange::Updated(p) => p,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_a_github_or_gitlab_project_has_a_token_here() {
+        let pool = db::init_pool(":memory:").await.unwrap();
+        db::migrate(&pool).await.unwrap();
+        let sync = MetadataSyncService::new(pool.clone(), PathBuf::from("./test-repos"));
+        for (provider, has_token) in [("local", false), ("gitlab", true), ("github", true)] {
+            let project = db::create_project(
+                &pool,
+                db::CreateProject {
+                    id: provider.to_string(),
+                    slug: provider.to_string(),
+                    name: provider.to_string(),
+                    description: None,
+                    provider: provider.to_string(),
+                    root_path: format!("/tmp/{provider}"),
+                    remote_owner: Some("owner".to_string()),
+                    remote_repo: Some("repo".to_string()),
+                    remote_branch: None,
+                    access_token: Some("test-value".to_string()),
+                    connected_account_id: None,
+                    project_group: None,
+                    index_patterns: None,
+                    ignore_patterns: None,
+                },
+            )
+            .await
+            .unwrap();
+            let token = sync.resolve_project_token(&project).await;
+            assert_eq!(token.is_ok(), has_token, "{provider}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_project_does_not_use_an_account_of_another_type() {
+        let pool = db::init_pool(":memory:").await.unwrap();
+        db::migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, provider, subject, role) VALUES ('u', 'github', 's', 'admin')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let sync = MetadataSyncService::new(pool.clone(), PathBuf::from("./test-repos"));
+        for (provider, other, why) in [
+            ("github", "gitlab", "needs a connected GitHub account"),
+            ("gitlab", "github", "needs a connected GitLab account"),
+        ] {
+            db::create_or_update_connected_account(
+                &pool,
+                db::CreateConnectedAccount {
+                    id: format!("{other}-account"),
+                    user_id: "u".to_string(),
+                    provider: other.to_string(),
+                    provider_user_id: "1".to_string(),
+                    provider_username: "alice".to_string(),
+                    access_token: "test-value".to_string(),
+                    refresh_token: None,
+                    token_expires_at: None,
+                    refresh_token_expires_at: None,
+                    installation_id: None,
+                    scopes: None,
+                },
+            )
+            .await
+            .unwrap();
+            let project = db::create_project(
+                &pool,
+                db::CreateProject {
+                    id: provider.to_string(),
+                    slug: provider.to_string(),
+                    name: provider.to_string(),
+                    description: None,
+                    provider: provider.to_string(),
+                    root_path: format!("/tmp/{provider}"),
+                    remote_owner: Some("owner".to_string()),
+                    remote_repo: Some("repo".to_string()),
+                    remote_branch: None,
+                    access_token: Some("test-value".to_string()),
+                    connected_account_id: Some(format!("{other}-account")),
+                    project_group: None,
+                    index_patterns: None,
+                    ignore_patterns: None,
+                },
+            )
+            .await
+            .unwrap();
+            let refusal = sync.resolve_project_token(&project).await.unwrap_err();
+            assert!(refusal.to_string().contains(why), "{refusal}");
         }
     }
 }

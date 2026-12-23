@@ -979,6 +979,72 @@ async fn refresh_github_token_at(
     })
 }
 
+/// Refuse a connected account that can't be used with `provider`, the project
+/// type its token is meant for: the account must be of the same type, and a
+/// GitLab one must be on gitlab.com, the only GitLab Fold talks to.
+///
+/// An account is stored under the name of the sign-in provider it came from,
+/// which the operator chooses, so that provider's settings decide. The name
+/// decides only when the provider is no longer configured.
+pub fn check_account_provider(account: &crate::db::ConnectedAccount, provider: &str) -> Result<()> {
+    check_account_provider_with_config(account, provider, crate::config())
+}
+
+fn account_provider_type(
+    account: &crate::db::ConnectedAccount,
+    config: &crate::config::Config,
+) -> Option<crate::config::AuthProviderType> {
+    match config.auth.providers.get(&account.provider) {
+        Some(p) => Some(p.provider_type),
+        None => account.provider.parse().ok(),
+    }
+}
+
+fn check_account_provider_with_config(
+    account: &crate::db::ConnectedAccount,
+    provider: &str,
+    config: &crate::config::Config,
+) -> Result<()> {
+    use crate::config::AuthProviderType::{GitHub, GitLab};
+
+    let name = &account.provider;
+    let configured = config.auth.providers.get(name);
+    let account_type = account_provider_type(account, config);
+    let refusal = match provider {
+        "github" if account_type != Some(GitHub) => format!(
+            "This needs a connected GitHub account, and this one is from '{name}'. \
+             GitLab accounts are not supported here yet."
+        ),
+        "gitlab" if account_type != Some(GitLab) => {
+            format!("This needs a connected GitLab account, and this one is from '{name}'.")
+        }
+        "gitlab" if !configured.is_some_and(is_on_gitlab_com) => format!(
+            "Self-hosted GitLab is not supported yet: this needs an account on gitlab.com, \
+             and the sign-in provider '{name}' is not set up for it."
+        ),
+        _ => return Ok(()),
+    };
+    Err(Error::Validation(refusal))
+}
+
+/// Whether a GitLab sign-in provider is gitlab.com, the default.
+fn is_on_gitlab_com(provider: &crate::config::AuthProvider) -> bool {
+    provider.issuer.as_deref().map_or(true, |issuer| {
+        url::Url::parse(issuer.trim()).is_ok_and(|url| url.host_str() == Some("gitlab.com"))
+    })
+}
+
+/// The valid token of a connected account, for use with `provider` only. See
+/// [`check_account_provider`].
+pub async fn get_token_for_provider(
+    pool: &crate::db::DbPool,
+    account: &crate::db::ConnectedAccount,
+    provider: &str,
+) -> Result<String> {
+    check_account_provider(account, provider)?;
+    get_valid_token(pool, account).await
+}
+
 /// Get a valid GitHub token for a connected account, refreshing if expired.
 ///
 /// For non-GitHub accounts or accounts without expiry (legacy OAuth App tokens),
@@ -1003,7 +1069,9 @@ pub async fn get_valid_token_with_config(
     token_url: &str,
 ) -> Result<String> {
     // For non-GitHub accounts, or accounts without expiry tracking, return as-is
-    if account.provider != "github" || account.token_expires_at.is_none() {
+    if account_provider_type(account, config) != Some(crate::config::AuthProviderType::GitHub)
+        || account.token_expires_at.is_none()
+    {
         return Ok(account.access_token.clone());
     }
 
@@ -1026,8 +1094,15 @@ pub async fn get_valid_token_with_config(
     let github_provider = config
         .auth
         .providers
-        .values()
-        .find(|p| matches!(p.provider_type, crate::config::AuthProviderType::GitHub))
+        .get(&account.provider)
+        .filter(|p| matches!(p.provider_type, crate::config::AuthProviderType::GitHub))
+        .or_else(|| {
+            config
+                .auth
+                .providers
+                .values()
+                .find(|p| matches!(p.provider_type, crate::config::AuthProviderType::GitHub))
+        })
         .ok_or_else(|| Error::Internal("GitHub auth provider not configured".into()))?;
 
     let result = refresh_github_token_at(
@@ -1050,4 +1125,136 @@ pub async fn get_valid_token_with_config(
     .await?;
 
     Ok(result.access_token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The operator names the sign-in providers, so the name says nothing
+    /// while the provider is configured.
+    #[test]
+    fn an_account_is_used_only_with_projects_of_its_own_type() {
+        let mut config = crate::config().clone();
+        config.auth.providers = crate::config::Config::parse_auth_providers_from_iter(
+            [
+                ("WORK", "github", None),
+                ("CODE", "gitlab", None),
+                ("SLASH", "gitlab", Some("https://gitlab.com/")),
+                ("HOSTED", "gitlab", Some("https://gitlab.example.com")),
+                ("ALIKE", "gitlab", Some("https://gitlab.com.example.com")),
+                ("USERINFO", "gitlab", Some("https://gitlab.com@example.com")),
+                ("BROKEN", "gitlab", Some("gitlab.com")),
+                ("CORP", "oidc", Some("https://gitlab.com")),
+            ]
+            .into_iter()
+            .flat_map(|(name, kind, issuer)| {
+                let mut fields = vec![("TYPE", kind), ("CLIENT_ID", "id"), ("CLIENT_SECRET", "s")];
+                fields.extend(issuer.map(|issuer| ("ISSUER", issuer)));
+                fields
+                    .into_iter()
+                    .map(move |(key, v)| (format!("AUTH_PROVIDER_{name}_{key}"), v.to_string()))
+            }),
+        );
+        let check = |account_provider: &str, provider: &str| {
+            let account = crate::db::ConnectedAccount {
+                id: "a".into(),
+                user_id: "u".into(),
+                provider: account_provider.into(),
+                provider_user_id: "1".into(),
+                provider_username: "alice".into(),
+                access_token: "t".into(),
+                refresh_token: None,
+                token_expires_at: None,
+                refresh_token_expires_at: None,
+                installation_id: None,
+                scopes: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            };
+            match check_account_provider_with_config(&account, provider, &config) {
+                Ok(()) => "ok".to_string(),
+                Err(e) => e.to_string(),
+            }
+        };
+
+        // "github" is not configured here, and GitHub is one place only.
+        for account in ["work", "github"] {
+            assert_eq!(check(account, "github"), "ok");
+            let why = check(account, "gitlab");
+            assert!(why.contains("needs a connected GitLab account"), "{why}");
+        }
+        for account in ["code", "slash"] {
+            assert_eq!(check(account, "gitlab"), "ok");
+        }
+        // "gitlab" is not configured here, so where it was is not known.
+        for account in ["hosted", "alike", "userinfo", "broken", "gitlab"] {
+            let why = check(account, "gitlab");
+            assert!(why.contains("Self-hosted GitLab is not supported"), "{why}");
+        }
+        for account in ["corp", "other"] {
+            let why = check(account, "gitlab");
+            assert!(why.contains("needs a connected GitLab account"), "{why}");
+        }
+        for account in ["code", "slash", "hosted", "gitlab", "corp", "other"] {
+            let why = check(account, "github");
+            assert!(why.contains("needs a connected GitHub account"), "{why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_follows_provider_type_not_name() {
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        crate::db::migrate(&pool).await.unwrap();
+
+        let mut config = crate::config().clone();
+        config.auth.providers = crate::config::Config::parse_auth_providers_from_iter(
+            [("GITHUB", "gitlab"), ("WORK", "github")]
+                .into_iter()
+                .flat_map(|(name, kind)| {
+                    [("TYPE", kind), ("CLIENT_ID", "id"), ("CLIENT_SECRET", "s")]
+                        .map(|(key, v)| (format!("AUTH_PROVIDER_{name}_{key}"), v.to_string()))
+                }),
+        );
+
+        let expired = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let gitlab_named_github = crate::db::ConnectedAccount {
+            id: "gl".into(),
+            user_id: "u".into(),
+            provider: "github".into(),
+            provider_user_id: "1".into(),
+            provider_username: "alice".into(),
+            access_token: "stored-token".into(),
+            refresh_token: Some("stored-refresh".into()),
+            token_expires_at: Some(expired),
+            refresh_token_expires_at: None,
+            installation_id: None,
+            scopes: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        // A non-GitHub provider named "github" must not call the GitHub token endpoint.
+        let token = get_valid_token_with_config(
+            &pool,
+            &gitlab_named_github,
+            &config,
+            "http://127.0.0.1:1/never",
+        )
+        .await
+        .unwrap();
+        assert_eq!(token, "stored-token");
+
+        // A custom-named GitHub provider still enters the refresh path when expired.
+        let custom_github = crate::db::ConnectedAccount {
+            provider: "work".into(),
+            refresh_token: None,
+            ..gitlab_named_github
+        };
+        let err =
+            get_valid_token_with_config(&pool, &custom_github, &config, "http://127.0.0.1:1/never")
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("no refresh token"), "{err}");
+    }
 }

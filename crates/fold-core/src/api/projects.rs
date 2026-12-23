@@ -2515,6 +2515,7 @@ async fn create_project(
                 .await
                 .unwrap_or(None);
         if let Some(account) = account {
+            crate::services::check_account_provider(&account, &request.provider)?;
             let token = crate::services::get_valid_token(&state.db, &account)
                 .await
                 .ok();
@@ -2532,6 +2533,7 @@ async fn create_project(
         .await
         .unwrap_or_default();
         if let Some(account) = accounts.into_iter().next() {
+            crate::services::check_account_provider(&account, &request.provider)?;
             let account_id = account.id.clone();
             let token = crate::services::get_valid_token(&state.db, &account)
                 .await
@@ -2829,6 +2831,11 @@ async fn list_project_branches(
             "Branch listing is not available for local projects".into(),
         ));
     }
+    if project.provider != "github" {
+        return Err(Error::Validation(
+            "Branch listing is not supported for GitLab projects yet".into(),
+        ));
+    }
 
     let account_id = project
         .connected_account_id
@@ -2846,7 +2853,7 @@ async fn list_project_branches(
     let account = crate::db::get_connected_account(&state.db, account_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("Connected account {}", account_id)))?;
-    let token = crate::services::get_valid_token(&state.db, &account).await?;
+    let token = crate::services::get_token_for_provider(&state.db, &account, "github").await?;
 
     let branches = state.github.list_branches(owner, repo, 100, &token).await?;
 
@@ -2893,10 +2900,20 @@ async fn delete_project(
         .project_deleted(&existing.id, &existing.name, &existing.provider);
 
     // Clean up webhook on the remote provider (best-effort)
+    let mut webhook_warning = None;
     if existing.is_remote() {
         if let Some(ref webhook_id_str) = existing.webhook_id {
             if let Ok(wh_id) = webhook_id_str.parse::<i64>() {
-                let token = resolve_project_access_token(&state, &existing).await.ok();
+                let token = match resolve_project_access_token(&state, &existing).await {
+                    Ok(token) => Some(token),
+                    Err(e) => {
+                        warn!(project_id = %existing.id, error = %e, "Webhook left on the remote");
+                        if let Error::Validation(why) = e {
+                            webhook_warning = Some(format!("The webhook was not removed. {why}"));
+                        }
+                        None
+                    }
+                };
                 if let (Some(owner), Some(repo), Some(token)) =
                     (&existing.remote_owner, &existing.remote_repo, token)
                 {
@@ -2963,7 +2980,8 @@ async fn delete_project(
         "deleted": true,
         "id": existing.id,
         "jobs_cancelled": cancelled_jobs,
-        "jobs_deleted": deleted_jobs
+        "jobs_deleted": deleted_jobs,
+        "webhook_warning": webhook_warning,
     })))
 }
 
@@ -5209,6 +5227,11 @@ async fn sync_commits(
             "sync-commits only works with remote (git-backed) projects".into(),
         ));
     }
+    if project.provider != "github" {
+        return Err(Error::Validation(
+            "Commit sync is not supported for GitLab projects yet".into(),
+        ));
+    }
 
     let force = query.force.unwrap_or(false);
 
@@ -5486,7 +5509,8 @@ async fn resolve_project_access_token(
 ) -> Result<String> {
     if let Some(ref account_id) = project.connected_account_id {
         if let Some(account) = crate::db::get_connected_account(&state.db, account_id).await? {
-            return crate::services::get_valid_token(&state.db, &account).await;
+            return crate::services::get_token_for_provider(&state.db, &account, &project.provider)
+                .await;
         }
     }
     project
@@ -5533,8 +5557,13 @@ async fn get_webhook_status(
     let registered = project.webhook_id.is_some();
 
     // If we have a webhook_id, try to verify it still exists on the remote
+    let mut reason = None;
     if registered {
-        if let Ok(token) = resolve_project_access_token(&state, &project).await {
+        let token = resolve_project_access_token(&state, &project).await;
+        if let Err(Error::Validation(why)) = &token {
+            reason = Some(why.clone());
+        }
+        if let Ok(token) = token {
             if let (Some(owner), Some(repo)) = (&project.remote_owner, &project.remote_repo) {
                 let webhooks = match project.provider.as_str() {
                     "github" => state.github.list_webhooks(owner, repo, &token).await.ok(),
@@ -5569,6 +5598,7 @@ async fn get_webhook_status(
         "webhook_id": project.webhook_id,
         "webhook_url": webhook_url,
         "verified": false,
+        "reason": reason,
     })))
 }
 

@@ -153,7 +153,12 @@ impl JobWorker {
     async fn resolve_project_token(&self, project: &db::Project) -> Result<String> {
         if let Some(ref account_id) = project.connected_account_id {
             if let Some(account) = db::get_connected_account(&self.inner.db, account_id).await? {
-                return crate::services::get_valid_token(&self.inner.db, &account).await;
+                return crate::services::get_token_for_provider(
+                    &self.inner.db,
+                    &account,
+                    &project.provider,
+                )
+                .await;
             }
             warn!(
                 project = %project.full_name(),
@@ -2198,6 +2203,16 @@ impl JobWorker {
         // Get project (project IS the repository now)
         let project = db::get_project(&self.inner.db, project_id).await?;
 
+        if project.provider != "github" {
+            self.log_job(
+                job_id,
+                LogLevel::Warn,
+                "Commit history is only supported for GitHub projects; no commits were indexed",
+            )
+            .await?;
+            return Ok(());
+        }
+
         info!(
             job_id,
             project = %project.full_name(),
@@ -2278,6 +2293,15 @@ impl JobWorker {
                 job_id,
                 LogLevel::Warn,
                 "SyncCommits only works with remote (git-backed) projects",
+            )
+            .await?;
+            return Ok(());
+        }
+        if project.provider != "github" {
+            self.log_job(
+                job_id,
+                LogLevel::Warn,
+                "Commit sync is not supported for GitLab projects yet; no commits were indexed",
             )
             .await?;
             return Ok(());

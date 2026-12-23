@@ -53,16 +53,41 @@ const TRANSFER_STALL: Duration = Duration::from_secs(120);
 /// a process killed mid-operation, e.g. a deploy restart) and removed.
 const STALE_LOCK_AGE: Duration = Duration::from_secs(10 * 60);
 
+/// The host of a git remote URL, in lower case.
+fn remote_host(url: &str) -> String {
+    let url = url.trim();
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let host = host.split(':').next().unwrap_or_default();
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// The credentials for a remote. A clone keeps the remote it was made from,
+/// which can be of another provider than the project of that name now.
+fn credentials(url: &str, provider: &str, token: &str) -> std::result::Result<Cred, git2::Error> {
+    let host = remote_host(url);
+    for (other, domain) in [("github", "github.com"), ("gitlab", "gitlab.com")] {
+        if provider != other && (host == domain || host.ends_with(&format!(".{domain}"))) {
+            return Err(git2::Error::from_str(&format!(
+                "this clone was made from {domain} and the project is not on it; \
+                 delete the clone's folder and sync again"
+            )));
+        }
+    }
+    // Use token as password with x-access-token as username (works for GitHub)
+    Cred::userpass_plaintext("x-access-token", token)
+}
+
 /// Build remote callbacks with token auth and a stall detector.
 ///
 /// libgit2 has no socket timeouts: a dead connection otherwise blocks the
 /// worker thread indefinitely. The transfer-progress callback aborts the
 /// transfer when no progress arrives within [`TRANSFER_STALL`].
-fn auth_callbacks(token: String) -> RemoteCallbacks<'static> {
+fn auth_callbacks(token: String, provider: String) -> RemoteCallbacks<'static> {
     let mut callbacks = RemoteCallbacks::new();
-    callbacks.credentials(move |_url, _username_from_url, _allowed_types| {
-        // Use token as password with x-access-token as username (works for GitHub)
-        Cred::userpass_plaintext("x-access-token", &token)
+    callbacks.credentials(move |url, _username_from_url, _allowed_types| {
+        credentials(url, &provider, &token)
     });
     let mut last = (0usize, 0usize, Instant::now());
     callbacks.transfer_progress(move |p| {
@@ -305,11 +330,12 @@ impl GitLocalService {
         // Clone in a blocking task since git2 is synchronous
         let local_path_clone = local_path.clone();
         let token = token.to_string();
+        let provider = provider.to_string();
         let branch = branch.to_string();
 
         let handle = tokio::task::spawn_blocking(move || {
             let mut fetch_opts = FetchOptions::new();
-            fetch_opts.remote_callbacks(auth_callbacks(token));
+            fetch_opts.remote_callbacks(auth_callbacks(token, provider));
 
             let mut builder = git2::build::RepoBuilder::new();
             builder.fetch_options(fetch_opts);
@@ -339,9 +365,10 @@ impl GitLocalService {
         local_path: &Path,
         branch: &str,
         token: &str,
-        _provider: &str,
+        provider: &str,
     ) -> Result<()> {
         let token = token.to_string();
+        let provider = provider.to_string();
         let branch = branch.to_string();
         let repo_path = local_path.to_path_buf();
 
@@ -359,7 +386,7 @@ impl GitLocalService {
             let repo = GitRepo::open(&repo_path)?;
 
             let mut fetch_opts = FetchOptions::new();
-            fetch_opts.remote_callbacks(auth_callbacks(token));
+            fetch_opts.remote_callbacks(auth_callbacks(token, provider));
             // Drop remote-tracking refs that were deleted upstream
             fetch_opts.prune(git2::FetchPrune::On);
 
@@ -836,6 +863,38 @@ mod tests {
 
         let custom = GitLocalService::with_base_dir("/tmp/repos");
         assert_eq!(custom.base_dir(), Path::new("/tmp/repos"));
+    }
+
+    #[test]
+    fn a_remote_gets_credentials_only_for_projects_on_it() {
+        let allowed = |url, provider| credentials(url, provider, "token").is_ok();
+        for url in [
+            "https://github.com/owner/repo.git",
+            "https://GitHub.com./owner/repo",
+            "https://user:pass@github.com:443/owner/repo",
+            "https://gitlab.com@www.github.com/owner/repo",
+            "ssh://git@ssh.github.com:443/owner/repo",
+            "git@github.com:owner/repo.git",
+            "https://github.com?owner/repo",
+            "https://github.com#owner/repo",
+            "https://github.com\\owner/repo",
+            "  https://github.com/owner/repo.git  ",
+        ] {
+            assert!(allowed(url, "github"), "{url}");
+            assert!(!allowed(url, "gitlab"), "{url}");
+            assert!(!allowed(url, "local"), "{url}");
+        }
+        for url in [
+            "https://gitlab.com/owner/repo.git",
+            "https://gitlab.com/github.com/repo.git",
+            "https://github.com@gitlab.com/owner/repo",
+            "https://gitlab.com?owner/repo",
+            "https://gitlab.com#owner/repo",
+            "https://gitlab.com\\owner/repo",
+        ] {
+            assert!(allowed(url, "gitlab"), "{url}");
+            assert!(!allowed(url, "github"), "{url}");
+        }
     }
 
     #[test]
