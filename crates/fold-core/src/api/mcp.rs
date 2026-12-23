@@ -1286,7 +1286,7 @@ async fn execute_list_repos(
                 Error::NotFound(format!("Connection {}", params.connected_account_id))
             })?;
 
-    let token = crate::services::get_valid_token(&state.db, &account).await?;
+    let token = crate::services::get_token_for_provider(&state.db, &account, "github").await?;
 
     let repos = if account.provider == "github" && account.installation_id.is_some() {
         state
@@ -1347,7 +1347,7 @@ async fn execute_list_branches(
                 Error::NotFound(format!("Connection {}", params.connected_account_id))
             })?;
 
-    let token = crate::services::get_valid_token(&state.db, &account).await?;
+    let token = crate::services::get_token_for_provider(&state.db, &account, "github").await?;
 
     let branches = state
         .github
@@ -1431,6 +1431,7 @@ async fn execute_github_project_create(
             .await
             .unwrap_or(None);
         if let Some(account) = account {
+            crate::services::check_account_provider(&account, "github")?;
             let token = crate::services::get_valid_token(&state.db, &account)
                 .await
                 .ok();
@@ -1448,6 +1449,7 @@ async fn execute_github_project_create(
         .await
         .unwrap_or_default();
         if let Some(account) = accounts.into_iter().next() {
+            crate::services::check_account_provider(&account, "github")?;
             let account_id = account.id.clone();
             let token = crate::services::get_valid_token(&state.db, &account)
                 .await
