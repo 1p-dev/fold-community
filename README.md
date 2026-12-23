@@ -82,6 +82,8 @@ Development knowledge is scattered: architecture decisions live in old PRs, the 
 
 > **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, or signed in to Fold with GitLab, replace that GitLab token: it may have been sent to another service.
 
+> **Fold 0.6.4 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. The next update fixes it.
+
 ---
 
 ## Quick Start
