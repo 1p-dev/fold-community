@@ -70,7 +70,7 @@ Pick the guide from the table above that matches your agent. Each one walks thro
 
 ## Key concepts
 
-**Projects** are the top-level container. Each project maps to a codebase (GitHub repo, GitLab repo, or local directory). Your agent searches within a project using its slug. When creating a GitHub/GitLab project, always confirm the correct branch with the user first (repositories may use `main`, `master`, `develop`, or another default).
+**Projects** are the top-level container. Each project maps to a codebase (GitHub repo or local directory). Your agent searches within a project using its slug. When creating a GitHub project, always confirm the correct branch with the user first (repositories may use `main`, `master`, `develop`, or another default).
 
 **Memories** are indexed chunks of knowledge: source files, commit summaries, decisions, session transcripts. Fold creates them automatically when it indexes a project.
 

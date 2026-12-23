@@ -31,7 +31,7 @@ Fold captures your codebase, team decisions, and project history in a searchable
 | Install and run Fold | [Getting Started](./Getting-Started.md) |
 | Set up auth, LLM, git integration | [Configuration](./Configuration.md) |
 | Manage users and API keys | [Users and API Keys](./Users-and-API-Keys.md) |
-| Link GitHub/GitLab accounts | [Connected Accounts](./Connected-Accounts.md) |
+| Link GitHub accounts | [Connected Accounts](./Connected-Accounts.md) |
 | Learn how it works technically | [Core Concepts](./Core-Concepts.md) |
 | Use the REST API | [API Reference](./API-Reference.md) |
 | Pause indexing or inspect project health and token usage | [Project Runtime API](./Project-Runtime-API.md) |
@@ -90,7 +90,7 @@ Fold makes any piece of your project knowledge capable of reconstructing the who
 - **[Getting Started](./Getting-Started.md)** — Installation and first steps
 - **[Configuration](./Configuration.md)** — Auth providers, LLM setup, git integration
 - **[Users and API Keys](./Users-and-API-Keys.md)** — User management, authentication, API tokens, chunking during indexing
-- **[Connected Accounts](./Connected-Accounts.md)** — Link GitHub/GitLab accounts for automatic repository access
+- **[Connected Accounts](./Connected-Accounts.md)** — Link GitHub accounts for automatic repository access
 - **[Core Concepts](./Core-Concepts.md)** — How memories, embeddings, and the knowledge graph work
 - **[API Reference](./API-Reference.md)** — Complete REST API documentation
 - **[Project Runtime API](./Project-Runtime-API.md)** — Durable project pause, health status, and seven-day token usage

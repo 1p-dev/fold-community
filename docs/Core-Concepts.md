@@ -205,7 +205,6 @@ Content: "This module implements JWT-based authentication..."
 
 Files are indexed from:
 - GitHub webhooks (on push)
-- GitLab webhooks (on push)
 - Polling loop (every 5 minutes)
 - Manual trigger via API
 
@@ -590,9 +589,8 @@ How Fold converts source files into memories.
 
 ```
 GitHub Webhook ─┐
-GitLab Webhook ─┼─→ Job Queue
-Polling Loop ──┤
-Manual API ────┘
+Polling Loop ───┼─→ Job Queue
+Manual API ─────┘
 ```
 
 ### Step 1: Job Queue

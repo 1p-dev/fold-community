@@ -1,6 +1,6 @@
 ---
 name: fold-projects
-description: "Create, list, configure, and delete Fold projects. Use when the user wants to add a new project (local folder or GitHub/GitLab repo), change include/exclude patterns, manage webhook registration, set the branch, or list/inspect existing projects. Trigger on 'add a fold project', 'create project in fold', 'change include patterns', 'fold project settings', 'connect repo to fold', 'list fold projects'."
+description: "Create, list, configure, and delete Fold projects. Use when the user wants to add a new project (local folder or GitHub repo), change include/exclude patterns, manage webhook registration, set the branch, or list/inspect existing projects. Trigger on 'add a fold project', 'create project in fold', 'change include patterns', 'fold project settings', 'connect repo to fold', 'list fold projects'."
 ---
 
 # Fold: Projects
@@ -40,7 +40,9 @@ The directory must exist and be readable by the Fold process (uid 999 in Docker)
 
 Admins can root a local project anywhere except `/proc`, `/sys` and `/dev`. A non-admin can only root one at or under a folder listed in the server setting `FOLD_LOCAL_ROOTS` (a list split like `PATH`); with it unset, only admins can create local projects, and the refusal (403) names the setting. GitHub and GitLab projects are not affected.
 
-## Create a project (remote — GitHub/GitLab)
+## Create a project (remote — GitHub)
+
+> **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, replace that GitLab token.
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" \

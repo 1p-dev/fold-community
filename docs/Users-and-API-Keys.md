@@ -18,8 +18,8 @@ Fold supports two authentication methods:
 - Bearer token authentication
 - Project-scoped access control
 
-**Connected Accounts** (GitHub/GitLab OAuth)
-- Link GitHub or GitLab accounts via OAuth
+**Connected Accounts** (GitHub OAuth)
+- Link GitHub accounts via OAuth
 - Tokens managed automatically for repository operations
 - Multiple accounts per user supported
 - See [Connected Accounts](./Connected-Accounts.md) for full details
@@ -528,4 +528,4 @@ Token will have access to all projects that the service account user has access 
 
 - [Configuration](./Configuration.md) -- OIDC provider setup details
 - [API Reference](./API-Reference.md) -- endpoint documentation
-- [Connected Accounts](./Connected-Accounts.md) -- link GitHub/GitLab accounts for automatic repository access
+- [Connected Accounts](./Connected-Accounts.md) -- link GitHub accounts for automatic repository access

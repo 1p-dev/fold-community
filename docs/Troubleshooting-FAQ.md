@@ -13,8 +13,8 @@ Solutions to common issues and frequently asked questions.
 curl http://localhost:8765/status/jobs
 
 # If stuck:
-1. Check project provider is configured (github/gitlab)
-2. Check webhook is configured in GitHub/GitLab
+1. Check project provider is configured (github)
+2. Check webhook is configured in GitHub
 3. Check file isn't in exclude patterns (fold/project.toml)
 4. Verify file < 100KB
 
