@@ -42,7 +42,7 @@ Admins can root a local project anywhere except `/proc`, `/sys` and `/dev`. A no
 
 ## Create a project (remote — GitHub)
 
-> **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, replace that GitLab token.
+> **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, or signed in to Fold with GitLab, replace that GitLab token: it may have been sent to another service.
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" \
