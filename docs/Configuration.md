@@ -548,6 +548,8 @@ Fold uses OAuth 2.0 / OpenID Connect for authentication. Configure at least one 
 
 For every provider type (`github`, `gitlab`, and `oidc`), `AUTH_PROVIDER_{NAME}_ALLOW_NEW_USERS` defaults to `false`: unknown users cannot self-register unless you explicitly set `AUTH_PROVIDER_{NAME}_ALLOW_NEW_USERS=true`. Existing users and users who already linked a connected account continue to sign in without changes.
 
+> **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, replace that GitLab token.
+
 ### Google
 
 ```bash
@@ -633,6 +635,8 @@ When creating a project with `provider: github`:
 Fold automatically verifies webhook signatures using the project's webhook secret.
 
 ### GitLab Projects
+
+> **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, replace that GitLab token.
 
 Similar to GitHub:
 

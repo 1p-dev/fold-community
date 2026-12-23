@@ -136,7 +136,7 @@ are pushed through the notification endpoint.
 ### Webhook never fires
 
 - Webhook not registered. Re-register: `POST /projects/$SLUG/webhook`.
-- GitHub/GitLab connection expired or token revoked. Reconnect via the UI or MCP `connect_account`.
+- GitHub connection expired or token revoked. Reconnect via the UI or MCP `connect_account`.
 - The connected account doesn't have admin rights on the repo. Webhooks need admin scope to register.
 
 ### MCP returns nothing / agent setup loops

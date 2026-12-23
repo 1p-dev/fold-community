@@ -2,6 +2,8 @@
 
 Fold lets users link their GitHub or GitLab accounts so that repository tokens are managed automatically. Instead of creating and pasting personal access tokens, users authorise through their provider's OAuth flow and Fold stores the resulting token. Multiple accounts per provider are supported -- useful when you have separate personal and work GitHub identities.
 
+> **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, replace that GitLab token.
+
 ---
 
 ## How It Works
@@ -35,6 +37,8 @@ User selects the account when creating a project
 GitHub App tokens expire after 8 hours. Fold automatically refreshes them using the stored refresh token (valid for 6 months). This happens transparently when a project needs repo access.
 
 ### GitLab (OAuth)
+
+> **Not for Fold 0.6.4 and earlier:** see the [note at the top](#connected-accounts).
 
 ```
 User clicks "Connect GitLab" in the UI
@@ -87,6 +91,8 @@ You need a **GitHub App** (not an OAuth App) for GitHub, or a GitLab OAuth Appli
 
 ### Creating a GitLab OAuth Application
 
+> **Not for Fold 0.6.4 and earlier:** see the [note at the top](#connected-accounts).
+
 1. Go to **GitLab > Preferences > Applications** (or Admin Area for self-hosted)
 2. Fill in:
    - **Name**: Fold
@@ -115,6 +121,8 @@ The `APP_SLUG` is used to build the installation URL (`https://github.com/apps/<
 Scopes are not needed for GitHub Apps -- permissions are configured on the App itself in GitHub's settings.
 
 ### GitLab
+
+> **Not for Fold 0.6.4 and earlier:** see the [note at the top](#connected-accounts).
 
 ```bash
 AUTH_PROVIDER_GITLAB_TYPE=gitlab
@@ -170,6 +178,8 @@ To change which repositories the App can access later, click **Manage repository
 
 ### From the Web UI (GitLab)
 
+> **Not for Fold 0.6.4 and earlier:** see the [note at the top](#connected-accounts).
+
 1. Open the **Create Project** form and select GitLab as the provider
 2. Under **Authentication**, click **Connect GitLab**
 3. You are redirected to GitLab's OAuth consent screen
@@ -178,7 +188,7 @@ To change which repositories the App can access later, click **Manage repository
 
 ### From the Login Flow
 
-When a user logs in to Fold using GitHub or GitLab as their authentication provider, the OAuth token is automatically stored as a connected account. No extra steps are needed -- the account appears in the project creation dropdown immediately.
+When a user logs in to Fold using GitHub or GitLab as their authentication provider, the OAuth token is automatically stored as a connected account. No extra steps are needed -- the account appears in the project creation dropdown immediately. Signing in with GitLab therefore counts as connecting a GitLab account: see the [note at the top](#connected-accounts).
 
 ---
 
@@ -304,7 +314,6 @@ Users can connect as many accounts as needed. Common scenarios:
 | Scenario | Setup |
 |----------|-------|
 | Personal and work GitHub | Connect both accounts, pick the right one per project |
-| GitHub and GitLab | Connect one of each, they appear filtered by provider |
 | Organisation with multiple orgs | Install the GitHub App on each org, granting access to the repos you need |
 
 Each connected account is scoped to a single provider identity. The same GitHub user cannot be connected twice (the token is updated on re-authentication instead).

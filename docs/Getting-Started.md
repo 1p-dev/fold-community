@@ -238,7 +238,7 @@ Opens at `http://localhost:5173` (dev) or `http://localhost:80` (Docker)
 
 ## First Steps: Create a Project
 
-You can create projects from local directories or connect to GitHub/GitLab repositories.
+You can create projects from local directories or connect to GitHub repositories.
 
 ### Option A: Local Directory Project
 

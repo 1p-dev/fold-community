@@ -31,14 +31,14 @@ Complete documentation for Fold, a holographic memory system for development tea
    - Environment variables (all required & optional)
    - LLM provider setup (Gemini, Anthropic, OpenAI, OpenRouter, Ollama)
    - Auth providers (Google, GitHub, corporate OIDC)
-   - Git integration (GitHub/GitLab webhooks)
+   - Git integration (GitHub webhooks)
    - Database & storage setup
    - Embedding models
    - Advanced configuration
    - Provider-specific setup guides
 
 4. **[Connected Accounts](./Connected-Accounts.md)** (10 min)
-   - Link GitHub/GitLab accounts via OAuth
+   - Link GitHub accounts via OAuth
    - Multiple accounts per user
    - Using connected accounts when creating projects
    - MCP integration for Claude Code

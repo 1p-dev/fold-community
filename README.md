@@ -70,15 +70,17 @@ Development knowledge is scattered: architecture decisions live in old PRs, the 
 | **Holographic retrieval** | Any fragment reconstructs full context |
 | **Semantic search** | Natural language queries across all knowledge |
 | **Knowledge graph** | Memories linked: code, decisions, specs, sessions |
-| **Git integration** | Auto-index from GitHub/GitLab webhooks |
+| **Git integration** | Auto-index from GitHub webhooks |
 | **MCP protocol** | Works with Claude Code, Cursor, Windsurf |
 | **ACT-R decay** | Recent and accessed memories surface first |
 | **Tree-sitter chunking** | Semantic code splitting across 25+ languages |
 | **Multi-provider LLM** | Gemini, Anthropic, OpenAI, OpenRouter, Ollama with priority fallback |
 | **Multi-provider embeddings** | Gemini, OpenAI, Ollama with automatic failover |
 | **Background jobs** | Async indexing, syncing, and commit processing |
-| **OAuth and RBAC** | GitHub, GitLab, OIDC auth with per-project access control |
+| **OAuth and RBAC** | GitHub and OIDC auth with per-project access control |
 | **Real-time events** | SSE streaming for job progress and system activity |
+
+> **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, replace that GitLab token.
 
 ---
 

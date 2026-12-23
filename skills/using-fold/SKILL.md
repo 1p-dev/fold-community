@@ -11,7 +11,7 @@ This is the **router skill**. It tells you which `fold-*` sub-skill to load for 
 
 ## What Fold gives you
 
-- **Projects** — units of indexed content. A project is either **local** (a folder on disk) or **remote** (GitHub/GitLab repo). Each has its own Qdrant collection.
+- **Projects** — units of indexed content. A project is either **local** (a folder on disk) or **remote** (GitHub repo). Each has its own Qdrant collection.
 - **Memories** — chunks of indexed content with embeddings + LLM summaries. Search returns summaries; read the file for the full content.
 - **Sources** — `file` (indexed source), `agent` (saved by agents), `git` (commit-derived).
 - **Users, groups, API tokens** — for authenticating clients (other agents, the UI, MCP).

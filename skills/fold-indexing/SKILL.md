@@ -104,7 +104,7 @@ The watcher attaches automatically when the project loads. If it's not running:
 
 ## Webhook indexing (remote projects)
 
-Webhooks from GitHub/GitLab trigger indexing of just the changed files in a push. The job filters the changed-file list against include/exclude patterns. If a webhook fires but nothing indexes, it usually means the patterns excluded everything — check `fold-projects` for pattern config.
+Webhooks from GitHub trigger indexing of just the changed files in a push. The job filters the changed-file list against include/exclude patterns. If a webhook fires but nothing indexes, it usually means the patterns excluded everything — check `fold-projects` for pattern config.
 
 ## Commit sync (git-history memories)
 

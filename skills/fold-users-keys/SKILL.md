@@ -76,7 +76,7 @@ Then create a token for them (see below).
 
 ### OIDC sign-in
 
-If OIDC is configured (Zitadel/Google/GitHub/GitLab), users sign in via the UI and a user record is created automatically on first login. Their role defaults to `viewer` unless OIDC config maps groups to roles.
+If OIDC is configured (Zitadel/Google/GitHub), users sign in via the UI and a user record is created automatically on first login. Their role defaults to `viewer` unless OIDC config maps groups to roles.
 
 ## Create an API token
 
@@ -166,7 +166,7 @@ Access roles per project: `viewer` (read), `member` (read+write). Admins bypass 
 
 ## OIDC configuration
 
-OIDC providers are configured via env vars at server start. Supported: Zitadel, Google, GitHub, GitLab. Each needs:
+OIDC providers are configured via env vars at server start. Supported: Zitadel, Google, GitHub. Each needs:
 
 ```env
 OIDC_<PROVIDER>_CLIENT_ID=...
@@ -187,7 +187,9 @@ For agents — OIDC is for browser users; agents should always use API tokens.
 
 ## Connected accounts (for remote repo OAuth, not login)
 
-This is a separate concept: a user can connect their GitHub/GitLab account so Fold can clone private repos and register webhooks on their behalf.
+This is a separate concept: a user can connect their GitHub account so Fold can clone private repos and register webhooks on their behalf.
+
+> **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, replace that GitLab token.
 
 ```bash
 # List

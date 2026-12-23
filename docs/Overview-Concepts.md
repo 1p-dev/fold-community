@@ -345,7 +345,7 @@ With Fold:
 | **Knowledge Graph** | Memories are linked: commits → files → decisions → specs → sessions |
 | **Team Awareness** | See who changed what, when decisions were made, what people are working on |
 | **Session Tracking** | Store coding notes; automatically linked to related code and decisions |
-| **Git Integration** | Auto-index GitHub/GitLab repos; webhooks keep memories in sync |
+| **Git Integration** | Auto-index GitHub repos; webhooks keep memories in sync |
 | **Multi-Project Support** | Isolated memory spaces per project with cross-project linking |
 | **Zero Friction** | Works with your existing git repos; no rewriting how you work |
 
@@ -370,7 +370,7 @@ With Fold:
 ```
                   ┌──────────────────────────┐
                   │    Your Git Repos        │
-                  │  (GitHub/GitLab)         │
+                  │  (GitHub)                │
                   └───────────┬──────────────┘
                               │
                   Git Webhooks│
