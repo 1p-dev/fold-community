@@ -8,6 +8,8 @@ Solutions to common issues and frequently asked questions.
 
 ### Memories not indexed after push
 
+> **Fold 0.6.4 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. The next update fixes it.
+
 ```bash
 # Check job queue status
 curl http://localhost:8765/status/jobs

@@ -93,6 +93,8 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/projects/$SLUG/stat
 
 ## Update include/exclude patterns
 
+> **Fold 0.6.4 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. The next update fixes it.
+
 ```bash
 curl -X PATCH -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
