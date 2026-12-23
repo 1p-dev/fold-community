@@ -2,7 +2,7 @@
 
 Fold lets users link their GitHub or GitLab accounts so that repository tokens are managed automatically. Instead of creating and pasting personal access tokens, users authorise through their provider's OAuth flow and Fold stores the resulting token. Multiple accounts per provider are supported -- useful when you have separate personal and work GitHub identities.
 
-> **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, or signed in to Fold with GitLab, replace that GitLab token: it may have been sent to another service.
+> **GitLab is not fully supported yet.** Fold 0.6.4 refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
 
 ---
 
@@ -38,7 +38,7 @@ GitHub App tokens expire after 8 hours. Fold automatically refreshes them using 
 
 ### GitLab (OAuth)
 
-> **Not for Fold 0.6.4 and earlier:** see the [note at the top](#connected-accounts).
+> **Not fully supported yet:** see the [note at the top](#connected-accounts).
 
 ```
 User clicks "Connect GitLab" in the UI
@@ -91,7 +91,7 @@ You need a **GitHub App** (not an OAuth App) for GitHub, or a GitLab OAuth Appli
 
 ### Creating a GitLab OAuth Application
 
-> **Not for Fold 0.6.4 and earlier:** see the [note at the top](#connected-accounts).
+> **Not fully supported yet:** see the [note at the top](#connected-accounts).
 
 1. Go to **GitLab > Preferences > Applications** (or Admin Area for self-hosted)
 2. Fill in:
@@ -122,7 +122,7 @@ Scopes are not needed for GitHub Apps -- permissions are configured on the App i
 
 ### GitLab
 
-> **Not for Fold 0.6.4 and earlier:** see the [note at the top](#connected-accounts).
+> **Not fully supported yet:** see the [note at the top](#connected-accounts).
 
 ```bash
 AUTH_PROVIDER_GITLAB_TYPE=gitlab
@@ -178,7 +178,7 @@ To change which repositories the App can access later, click **Manage repository
 
 ### From the Web UI (GitLab)
 
-> **Not for Fold 0.6.4 and earlier:** see the [note at the top](#connected-accounts).
+> **Not fully supported yet:** see the [note at the top](#connected-accounts).
 
 1. Open the **Create Project** form and select GitLab as the provider
 2. Under **Authentication**, click **Connect GitLab**

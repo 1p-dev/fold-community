@@ -96,7 +96,7 @@ All errors follow this format:
 - `github` - GitHub repository (requires `remote_owner`, `remote_repo`, `access_token`)
 - `gitlab` - GitLab repository (requires `remote_owner`, `remote_repo`, `access_token`)
 
-> **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, or signed in to Fold with GitLab, replace that GitLab token: it may have been sent to another service.
+> **GitLab is not fully supported yet.** Fold 0.6.4 refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
 
 **Parameters**:
 - `slug` (required) - URL-friendly identifier
@@ -772,7 +772,7 @@ Redirects to UI with session cookie set.
 
 **Description**: Initiate OAuth flow to connect a GitHub or GitLab account. Redirects the user to the provider.
 
-> **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, or signed in to Fold with GitLab, replace that GitLab token: it may have been sent to another service.
+> **GitLab is not fully supported yet.** Fold 0.6.4 refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
 
 **Response**: 302 Redirect
 
@@ -879,7 +879,7 @@ The token remains limited by the current authority of the user who created it. S
 
 **Description**: GitLab push webhook endpoint. Called automatically when code is pushed to a project with `provider: gitlab`.
 
-> **GitLab does not work properly in Fold 0.6.4 and earlier.** Do not connect a GitLab account or add a GitLab project or token until the next update. If you already did, or signed in to Fold with GitLab, replace that GitLab token: it may have been sent to another service.
+> **GitLab is not fully supported yet.** Fold 0.6.4 refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
 
 **Request**: GitLab push event payload
 
