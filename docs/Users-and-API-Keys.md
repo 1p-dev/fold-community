@@ -231,6 +231,8 @@ Response (`200 OK`):
 
 ### Revoking a Token
 
+Revoking a leaked token is not enough on its own: see [If a token has leaked](Leaked-Tokens.md).
+
 ```bash
 curl -X DELETE https://fold.example.com/auth/tokens/550e8400-e29b-41d4-a716-446655440000 \
   -H "Authorization: Bearer <token>"
