@@ -72,7 +72,7 @@ All errors follow this format:
 
 **Description**: Create a new project. Every project is a repository with a provider type and root path. Restricted to global admin users with an unscoped token (non-admins receive `403 Forbidden`).
 
-> **Fold 0.6.4 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. The next update fixes it.
+> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 indexes them, apart from installed dependencies.
 
 **Request**:
 ```json

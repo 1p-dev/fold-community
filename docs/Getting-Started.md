@@ -240,7 +240,7 @@ Opens at `http://localhost:5173` (dev) or `http://localhost:80` (Docker)
 
 You can create projects from local directories or connect to GitHub repositories.
 
-> **Fold 0.6.4 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. The next update fixes it.
+> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 indexes them, apart from installed dependencies.
 
 ### Option A: Local Directory Project
 

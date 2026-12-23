@@ -9,7 +9,7 @@ The indexer turns files into memories: it walks the project root, filters by inc
 
 ## Indexing pipeline at a glance
 
-> **Fold 0.6.4 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. The next update fixes it.
+> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 indexes them, apart from installed dependencies.
 
 1. **Discovery** — walk `root_path`, apply include/exclude patterns, skip `.fold/` and safety-ignored paths.
 2. **Change detection** — content hash compared against DB. Unchanged files skip the LLM and embedding calls.
