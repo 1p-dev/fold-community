@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use tracing::{debug, info, warn};
 
 use crate::db::{self, ChangeType, CreateLink, DbPool, LinkCreator, LinkType, Project};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::models::{MemoryCreate, MemorySource, MemoryType};
 use crate::services::github::GitHubCommit;
 use crate::services::IndexerService;
@@ -76,6 +76,11 @@ impl CommitIndexerService {
     /// `force` the dedup skip is bypassed: existing commit memories are
     /// rewritten in place (memory IDs are deterministic, so this is an
     /// upsert, never a duplicate).
+    ///
+    /// An embedding outage is returned as the error it is, so the sync stops
+    /// where it is and its cursor stays put. Passing over the commit would
+    /// lose it for good: the next sync starts after it. Any other failure is
+    /// one commit's own and only that commit is left out.
     ///
     /// `clone_root` points at the local clone; it is used to read each
     /// commit's changed files (one parent diff, no network). When absent,
@@ -300,6 +305,7 @@ impl CommitIndexerService {
 
                     result.indexed += 1;
                 }
+                Err(e @ Error::EmbeddingUnavailable(_)) => return Err(e),
                 Err(e) => {
                     warn!(
                         sha = %&sha[..7.min(sha.len())],

@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -25,10 +25,9 @@ use super::token_usage::{estimate_tokens, normalize_token_usage, ReportedTokenUs
 use super::ClaudeCodeService;
 use crate::config::LlmConfig;
 use crate::db::{
-    list_enabled_llm_providers, reconcile_llm_provider_keys_from_env,
-    seed_claudecode_provider_async, seed_llm_providers_from_env, update_llm_provider_last_used,
-    DbPool, LlmProviderRow, NewProjectTokenUsage, ProjectTokenUsageKind,
-    ProjectTokenUsageOperation,
+    list_enabled_llm_providers, reconcile_llm_provider_keys_from_env, record_llm_provider_usage,
+    seed_claudecode_provider_at_startup, seed_llm_providers_from_env, DbPool, LlmProviderRow,
+    NewProjectTokenUsage, ProjectTokenUsageKind, ProjectTokenUsageOperation,
 };
 use crate::error::{Error, Result};
 use crate::models::{CodeSummary, CommitInfo, Memory, SuggestedLink};
@@ -137,6 +136,9 @@ pub struct RuntimeLlmProvider {
     /// When `None`, summary calls use [`DEFAULT_SUMMARY_MAX_TOKENS`] (1500)
     /// or the scaled batch default.
     pub summary_max_tokens: Option<u32>,
+    /// Serve only the projects that name this provider. It is left out of the
+    /// server's default list, so no other project's calls ever reach it.
+    pub projects_only: bool,
 }
 
 impl RuntimeLlmProvider {
@@ -205,6 +207,49 @@ impl From<LlmProviderRow> for RuntimeLlmProvider {
                 .and_then(|v| v.as_u64())
                 .filter(|&n| n > 0)
                 .map(|n| n.min(u32::MAX as u64) as u32),
+            projects_only: row.projects_only != 0,
+        }
+    }
+}
+
+/// Which providers may serve a call, and so whose account pays for it.
+///
+/// Health, breaker and probe state are kept per route, so an outage on one
+/// project's provider never pauses projects that pay another one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LlmRoute {
+    /// The server's own providers in priority order, falling back from one to
+    /// the next. Providers marked `projects_only` are never part of it.
+    ServerDefault,
+    /// Exactly the provider the project names, by provider ID. When it is
+    /// missing, disabled or failing the call fails: falling back would charge
+    /// an account the project's owner didn't choose.
+    Provider(String),
+    /// The project's choice could not be read. Nothing is called, for the same
+    /// reason: a guess could charge the wrong account.
+    Unresolved,
+}
+
+impl LlmRoute {
+    /// The provider ID a project names, `None` for the server default.
+    pub fn from_provider_id(provider_id: Option<String>) -> Self {
+        provider_id.map_or(Self::ServerDefault, Self::Provider)
+    }
+
+    fn serves(&self, provider: &RuntimeLlmProvider) -> bool {
+        match self {
+            Self::ServerDefault => !provider.projects_only,
+            Self::Provider(id) => provider.id == *id,
+            Self::Unresolved => false,
+        }
+    }
+
+    /// Why no provider serves this route, in words for the project's members.
+    fn no_provider_message(&self) -> &'static str {
+        match self {
+            Self::ServerDefault => "No LLM providers configured",
+            Self::Provider(_) => "The LLM provider chosen for this project is missing or disabled",
+            Self::Unresolved => "Could not read which LLM provider this project uses",
         }
     }
 }
@@ -264,8 +309,10 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 
 /// Service for LLM operations with multi-provider fallback.
 ///
-/// Tries providers in priority order, automatically falling back
-/// on rate limits or failures. Providers are loaded from the database.
+/// Tries the server's default providers in priority order, automatically
+/// falling back on rate limits or failures. A project that names its own
+/// provider uses that one alone (see [`LlmRoute`]). Providers are loaded from
+/// the database.
 #[derive(Clone)]
 pub struct LlmService {
     inner: Arc<LlmServiceInner>,
@@ -287,19 +334,11 @@ struct RateLimitDeferral {
     provider_name: String,
 }
 
-struct LlmServiceInner {
-    db: Option<DbPool>,
-    providers: RwLock<Vec<RuntimeLlmProvider>>,
-    /// True when at least one enabled provider is loaded and every enabled
-    /// provider matches [`crate::config::is_local_llm_provider`].
-    all_providers_local: AtomicBool,
-    client: Client,
-    /// Default per-request HTTP timeout when a provider has no `timeout_secs`.
-    default_timeout: Duration,
-    /// Last error message from LLM call
+/// Breaker state for one [`LlmRoute`].
+#[derive(Default)]
+struct RouteHealth {
+    /// Last error message from an LLM call
     last_error: RwLock<Option<String>>,
-    /// When the last error occurred
-    last_error_at: RwLock<Option<Instant>>,
     /// Consecutive error count
     error_count: AtomicU32,
     /// Monotonic counter incremented only on a real completion success
@@ -308,6 +347,22 @@ struct LlmServiceInner {
     real_success_seq: AtomicU64,
     /// When we last checked health
     last_health_check: RwLock<Option<Instant>>,
+}
+
+struct LlmServiceInner {
+    db: Option<DbPool>,
+    /// Every enabled provider, `projects_only` ones included; pick a route's
+    /// own with [`LlmService::providers_on`].
+    providers: RwLock<Vec<RuntimeLlmProvider>>,
+    /// True when at least one enabled provider is loaded and every enabled
+    /// provider matches [`crate::config::is_local_llm_provider`].
+    all_providers_local: AtomicBool,
+    client: Client,
+    /// Default per-request HTTP timeout when a provider has no `timeout_secs`.
+    default_timeout: Duration,
+    /// Breaker state per route, created on first use. Bounded by the number
+    /// of providers that projects have named.
+    health: StdMutex<HashMap<LlmRoute, Arc<RouteHealth>>>,
     /// Providers deferred by an upstream 429 Retry-After, keyed by provider
     /// id (name when the id is empty), mapped to when they may be retried.
     /// In-memory only: cleared on restart or provider config refresh.
@@ -562,7 +617,7 @@ impl LlmService {
                                 subscription = ?creds.subscription_type(),
                                 "Seeding Claude Code provider from local credentials"
                             );
-                            if let Err(e) = seed_claudecode_provider_async(
+                            if let Err(e) = seed_claudecode_provider_at_startup(
                                 &db,
                                 token,
                                 creds.subscription_type(),
@@ -589,9 +644,12 @@ impl LlmService {
                 if let Ok(creds) = claudecode_service.read_credentials() {
                     if let Some(token) = creds.access_token() {
                         // Refresh the token in case it was updated
-                        let _ =
-                            seed_claudecode_provider_async(&db, token, creds.subscription_type())
-                                .await;
+                        let _ = seed_claudecode_provider_at_startup(
+                            &db,
+                            token,
+                            creds.subscription_type(),
+                        )
+                        .await;
                     }
                 }
             }
@@ -622,11 +680,7 @@ impl LlmService {
                 all_providers_local: AtomicBool::new(all_local),
                 client,
                 default_timeout,
-                last_error: RwLock::new(None),
-                last_error_at: RwLock::new(None),
-                error_count: AtomicU32::new(0),
-                real_success_seq: AtomicU64::new(0),
-                last_health_check: RwLock::new(None),
+                health: StdMutex::default(),
                 rate_limit_deferrals: RwLock::new(HashMap::new()),
                 _token_usage_retention_shutdown: Some(token_usage_retention_shutdown),
             }),
@@ -672,6 +726,7 @@ impl LlmService {
                 timeout_secs: None,
                 disable_prompt_caching: false,
                 summary_max_tokens: None,
+                projects_only: false,
             })
             .collect();
 
@@ -689,11 +744,7 @@ impl LlmService {
                 all_providers_local: AtomicBool::new(all_local),
                 client,
                 default_timeout,
-                last_error: RwLock::new(None),
-                last_error_at: RwLock::new(None),
-                error_count: AtomicU32::new(0),
-                real_success_seq: AtomicU64::new(0),
-                last_health_check: RwLock::new(None),
+                health: StdMutex::default(),
                 rate_limit_deferrals: RwLock::new(HashMap::new()),
                 _token_usage_retention_shutdown: None,
             }),
@@ -713,6 +764,9 @@ impl LlmService {
             return Ok(());
         };
 
+        // Held across the read, so of two refreshes the later one also read
+        // later and an older list can't overwrite a newer one.
+        let mut guard = self.inner.providers.write().await;
         let db_providers = list_enabled_llm_providers(db).await?;
         let providers: Vec<RuntimeLlmProvider> = db_providers
             .into_iter()
@@ -725,12 +779,11 @@ impl LlmService {
         );
 
         let all_local = Self::compute_all_local(&providers);
-        let mut guard = self.inner.providers.write().await;
         *guard = providers;
-        drop(guard);
         self.inner
             .all_providers_local
             .store(all_local, Ordering::Relaxed);
+        drop(guard);
 
         // A config edit is human intervention: give every provider a fresh
         // chance rather than holding a stale day-scale Retry-After deferral.
@@ -740,46 +793,98 @@ impl LlmService {
         Ok(())
     }
 
-    /// True when at least one provider is configured.
-    pub async fn has_providers(&self) -> bool {
-        !self.inner.providers.read().await.is_empty()
+    /// The route a project's calls take. Read from the project row on every
+    /// call, so a changed choice applies to the next call and no cached copy
+    /// can keep charging the previous account.
+    ///
+    /// Fails closed: a project that can't be read is [`LlmRoute::Unresolved`],
+    /// never the server default.
+    pub async fn route_for_project(&self, project_id: &str) -> LlmRoute {
+        let Some(ref db) = self.inner.db else {
+            // Config-only mode has no projects to read a choice from.
+            return LlmRoute::ServerDefault;
+        };
+        match crate::db::get_project_llm_provider_id(db, project_id).await {
+            Ok(provider_id) => LlmRoute::from_provider_id(provider_id),
+            Err(error) => {
+                warn!(%error, project_id, "Failed to read the project's LLM provider");
+                LlmRoute::Unresolved
+            }
+        }
     }
 
-    /// Monotonic count of real completion successes (excludes 1-token probes).
-    pub fn real_success_seq(&self) -> u64 {
-        self.inner.real_success_seq.load(Ordering::Relaxed)
+    /// The enabled providers that may serve `route`, in priority order.
+    async fn providers_on(&self, route: &LlmRoute) -> Vec<RuntimeLlmProvider> {
+        self.inner
+            .providers
+            .read()
+            .await
+            .iter()
+            .filter(|provider| route.serves(provider))
+            .cloned()
+            .collect()
     }
 
-    /// True while recent calls have all failed (breaker open), regardless
-    /// of the optimism window. Mirrors the embedding service so the index
-    /// guard can treat both dependencies the same way (issue #54).
-    pub async fn is_in_error_state(&self) -> bool {
-        self.has_providers().await
-            && self.inner.error_count.load(Ordering::Relaxed) >= ERROR_THRESHOLD
+    fn health_on(&self, route: &LlmRoute) -> Arc<RouteHealth> {
+        self.inner
+            .health
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(route.clone())
+            .or_default()
+            .clone()
     }
 
-    /// True when every credentialed provider is deferred by an upstream
-    /// Retry-After, so no call can succeed (issue #38). False when no
+    /// True when at least one enabled provider serves `route`.
+    pub async fn has_providers_on(&self, route: &LlmRoute) -> bool {
+        !self.providers_on(route).await.is_empty()
+    }
+
+    /// True when every provider serving `route` is local (see
+    /// [`crate::config::is_local_llm_provider`]).
+    pub async fn is_local_on(&self, route: &LlmRoute) -> bool {
+        Self::compute_all_local(&self.providers_on(route).await)
+    }
+
+    /// Monotonic count of real completion successes on `route` (excludes
+    /// 1-token probes).
+    pub fn real_success_seq_on(&self, route: &LlmRoute) -> u64 {
+        self.health_on(route)
+            .real_success_seq
+            .load(Ordering::Relaxed)
+    }
+
+    /// True while recent calls on `route` have all failed (breaker open),
+    /// regardless of the optimism window. Mirrors the embedding service so the
+    /// index guard can treat both dependencies the same way (issue #54).
+    pub async fn is_in_error_state_on(&self, route: &LlmRoute) -> bool {
+        self.has_providers_on(route).await
+            && self.health_on(route).error_count.load(Ordering::Relaxed) >= ERROR_THRESHOLD
+    }
+
+    /// True when every credentialed provider on `route` is deferred by an
+    /// upstream Retry-After, so no call can succeed (issue #38). False when no
     /// provider carries credentials at all: that is a configuration
     /// problem, not a deferral.
-    pub async fn all_credentialed_providers_deferred(&self) -> bool {
-        self.active_deferral().await.is_some()
+    pub async fn is_deferred_on(&self, route: &LlmRoute) -> bool {
+        self.active_deferral_on(route).await.is_some()
     }
 
-    /// When every credentialed provider is deferred by an upstream 429
-    /// Retry-After, return the provider whose deferral expires soonest and its
-    /// UTC resume time. Returns `None` if any credentialed provider is usable
-    /// or if no credentialed provider is configured.
+    /// When every credentialed provider on `route` is deferred by an upstream
+    /// 429 Retry-After, return the provider whose deferral expires soonest and
+    /// its UTC resume time. Returns `None` if any credentialed provider is
+    /// usable or if no credentialed provider is configured.
     ///
-    /// Deferrals are in memory only and clear on server restart or on any LLM
-    /// provider update via the admin API.
-    pub async fn active_deferral(&self) -> Option<LlmDeferralInfo> {
-        let guard = self.inner.providers.read().await;
+    /// Deferrals belong to the provider, not the route: a rate limit counts
+    /// for everyone paying with that account. They are in memory only and
+    /// clear on server restart or on any LLM provider update via the admin API.
+    pub async fn active_deferral_on(&self, route: &LlmRoute) -> Option<LlmDeferralInfo> {
+        let providers = self.providers_on(route).await;
         let deferrals = self.inner.rate_limit_deferrals.read().await;
         let now = Instant::now();
         let mut earliest: Option<(Instant, LlmDeferralInfo)> = None;
         let mut has_credentialed = false;
-        for provider in guard.iter() {
+        for provider in &providers {
             if !provider.has_credentials() {
                 continue;
             }
@@ -808,7 +913,7 @@ impl LlmService {
         }
     }
 
-    /// Issue one tiny completion to test provider health.
+    /// Issue one tiny completion to test the health of `route`'s providers.
     ///
     /// Asymmetric by design, exactly like the embedding probe (issue #54):
     /// a SUCCESS clears the breaker through the normal success path, a
@@ -817,11 +922,8 @@ impl LlmService {
     /// make the health it reports on any worse. One request per
     /// credentialed, non-deferred provider, first success wins, no
     /// retries. Never call it on a hot path.
-    pub async fn probe(&self) -> bool {
-        let providers = {
-            let guard = self.inner.providers.read().await;
-            guard.clone()
-        };
+    pub async fn probe_on(&self, route: &LlmRoute) -> bool {
+        let providers = self.providers_on(route).await;
         for provider in providers.iter().filter(|p| p.has_credentials()) {
             if let Some(remaining) = self.deferral_remaining(provider).await {
                 if remaining.as_secs() > RETRY_AFTER_INLINE_MAX_SECS {
@@ -833,18 +935,30 @@ impl LlmService {
                 .await
                 .is_ok()
             {
-                self.clear_error().await;
+                self.clear_error(route).await;
                 return true;
             }
         }
         false
     }
 
-    /// Check if LLM service is available.
-    /// Returns false if no providers configured OR if in error state.
-    /// Rate-limits health checks to avoid costs (max once per 60s).
+    /// Check if the server's default providers are available. For work on a
+    /// project ask [`Self::is_available_for_project`] instead: the project may
+    /// use a provider of its own.
     pub async fn is_available(&self) -> bool {
-        if !self.has_providers().await {
+        self.is_available_on(&LlmRoute::ServerDefault).await
+    }
+
+    /// Check if the provider this project uses is available.
+    pub async fn is_available_for_project(&self, project_id: &str) -> bool {
+        let route = self.route_for_project(project_id).await;
+        self.is_available_on(&route).await
+    }
+
+    /// Returns false if no provider serves `route` OR it is in error state.
+    /// Rate-limits health checks to avoid costs (max once per 60s).
+    pub async fn is_available_on(&self, route: &LlmRoute) -> bool {
+        if !self.has_providers_on(route).await {
             return false;
         }
 
@@ -852,15 +966,16 @@ impl LlmService {
         // Retry-After, no call can succeed: report unavailable so the
         // indexer and job worker defer LLM work instead of queueing
         // requests that are doomed to 429 (issue #38).
-        if self.all_credentialed_providers_deferred().await {
+        if self.is_deferred_on(route).await {
             return false;
         }
 
         // Check if we're in error state
-        let error_count = self.inner.error_count.load(Ordering::Relaxed);
+        let health = self.health_on(route);
+        let error_count = health.error_count.load(Ordering::Relaxed);
         if error_count >= ERROR_THRESHOLD {
             // Check if enough time has passed for a health check
-            let last_check = self.inner.last_health_check.read().await;
+            let last_check = health.last_health_check.read().await;
             if let Some(last) = *last_check {
                 if last.elapsed().as_secs() < HEALTH_CHECK_INTERVAL_SECS {
                     // Too soon to re-check, still unavailable
@@ -873,40 +988,31 @@ impl LlmService {
         true
     }
 
-    /// Get error info for status endpoint
+    /// Get the server default's error info for the status endpoint
     pub async fn get_error_info(&self) -> Option<(String, u32)> {
-        let error = self.inner.last_error.read().await;
+        let health = self.health_on(&LlmRoute::ServerDefault);
+        let error = health.last_error.read().await;
         if let Some(ref msg) = *error {
-            let count = self.inner.error_count.load(Ordering::Relaxed);
+            let count = health.error_count.load(Ordering::Relaxed);
             Some((msg.clone(), count))
         } else {
             None
         }
     }
 
-    /// Record an error from LLM call
-    async fn record_error(&self, error: &str) {
-        let mut last_error = self.inner.last_error.write().await;
-        *last_error = Some(error.to_string());
-        drop(last_error);
-
-        let mut last_error_at = self.inner.last_error_at.write().await;
-        *last_error_at = Some(Instant::now());
-        drop(last_error_at);
-
-        self.inner.error_count.fetch_add(1, Ordering::Relaxed);
-
-        let mut last_check = self.inner.last_health_check.write().await;
-        *last_check = Some(Instant::now());
+    /// Record an error from an LLM call on `route`
+    async fn record_error(&self, route: &LlmRoute, error: &str) {
+        let health = self.health_on(route);
+        *health.last_error.write().await = Some(error.to_string());
+        health.error_count.fetch_add(1, Ordering::Relaxed);
+        *health.last_health_check.write().await = Some(Instant::now());
     }
 
-    /// Clear error state after successful call
-    async fn clear_error(&self) {
-        let mut last_error = self.inner.last_error.write().await;
-        *last_error = None;
-        drop(last_error);
-
-        self.inner.error_count.store(0, Ordering::Relaxed);
+    /// Clear `route`'s error state after a successful call
+    async fn clear_error(&self, route: &LlmRoute) {
+        let health = self.health_on(route);
+        *health.last_error.write().await = None;
+        health.error_count.store(0, Ordering::Relaxed);
     }
 
     /// How long the provider's Retry-After deferral still has to run.
@@ -956,7 +1062,9 @@ impl LlmService {
         guard.iter().map(|p| p.name.clone()).collect()
     }
 
-    /// Complete a prompt with automatic provider fallback.
+    /// Complete a prompt that belongs to no project, on the server's default
+    /// providers. Anything done for a project must name it, or the wrong
+    /// account may pay: use [`Self::complete_for_project`].
     pub async fn complete(&self, prompt: &str, max_tokens: u32) -> Result<String> {
         self.complete_with_project(
             None,
@@ -969,7 +1077,8 @@ impl LlmService {
         .map(|o| o.content)
     }
 
-    /// Complete a prompt and attribute the successful provider call to one canonical project ID.
+    /// Complete a prompt on the provider this project uses, and attribute the
+    /// successful call to its canonical project ID.
     pub async fn complete_for_project(
         &self,
         project_id: &str,
@@ -1040,6 +1149,9 @@ impl LlmService {
         .await
     }
 
+    /// The one place a completion picks its providers. A project's calls go to
+    /// the provider it names and to no other; without one, and for calls that
+    /// belong to no project, the server's default providers are tried in order.
     async fn complete_with_project(
         &self,
         project_id: Option<&str>,
@@ -1048,14 +1160,15 @@ impl LlmService {
         prompt: &str,
         max_tokens: TokenLimit,
     ) -> Result<CompletionOutcome> {
-        let providers = {
-            let guard = self.inner.providers.read().await;
-            guard.clone()
+        let route = match project_id {
+            Some(project_id) => self.route_for_project(project_id).await,
+            None => LlmRoute::ServerDefault,
         };
+        let providers = self.providers_on(&route).await;
 
         if providers.is_empty() {
             return Err(Error::LlmUnavailable(
-                "No LLM providers configured".to_string(),
+                route.no_provider_message().to_string(),
             ));
         }
 
@@ -1087,18 +1200,22 @@ impl LlmService {
                         truncated = response.truncated,
                         "LLM completion succeeded"
                     );
-                    // Update last used timestamp
-                    if !provider.id.is_empty() {
-                        if let Some(ref db) = self.inner.db {
-                            let _ = update_llm_provider_last_used(db, &provider.id).await;
+                    let usage = normalize_token_usage(
+                        estimate_tokens(prompt),
+                        estimate_tokens(&response.content),
+                        response.usage,
+                    );
+                    let provider_id = (!provider.id.is_empty()).then_some(provider.id.as_str());
+                    // The provider's running totals count every call it paid
+                    // for, including the ones that belong to no project.
+                    if let (Some(provider_id), Some(db)) = (provider_id, self.inner.db.as_ref()) {
+                        if let Err(error) =
+                            record_llm_provider_usage(db, provider_id, usage.total_tokens).await
+                        {
+                            warn!(%error, provider = %provider.name, "Failed to record LLM provider usage");
                         }
                     }
                     if let (Some(project_id), Some(db)) = (project_id, self.inner.db.as_ref()) {
-                        let usage = normalize_token_usage(
-                            estimate_tokens(prompt),
-                            estimate_tokens(&response.content),
-                            response.usage,
-                        );
                         if let Err(error) = crate::db::record_project_token_usage(
                             db,
                             NewProjectTokenUsage {
@@ -1106,6 +1223,7 @@ impl LlmService {
                                 kind: ProjectTokenUsageKind::Llm,
                                 operation,
                                 job_id,
+                                llm_provider_id: provider_id,
                                 input_tokens: usage.input_tokens,
                                 output_tokens: usage.output_tokens,
                                 total_tokens: usage.total_tokens,
@@ -1119,12 +1237,14 @@ impl LlmService {
                         }
                     }
                     // Clear error state on success and record a real completion.
-                    self.inner.real_success_seq.fetch_add(1, Ordering::Relaxed);
+                    self.health_on(&route)
+                        .real_success_seq
+                        .fetch_add(1, Ordering::Relaxed);
                     let outcome = CompletionOutcome {
                         content: response.content,
                         truncated: response.truncated,
                     };
-                    self.clear_error().await;
+                    self.clear_error(&route).await;
                     return Ok(outcome);
                 }
                 Err(e) => {
@@ -1148,7 +1268,7 @@ impl LlmService {
             None if !tried_any => "No credentialed LLM providers available".to_string(),
             None => "All providers failed".to_string(),
         };
-        self.record_error(&error_msg).await;
+        self.record_error(&route, &error_msg).await;
 
         if !tried_any || !saw_deterministic_error {
             return Err(Error::LlmUnavailable(error_msg));
@@ -2928,17 +3048,14 @@ mod tests {
                     timeout_secs: None,
                     disable_prompt_caching: false,
                     summary_max_tokens: None,
+                    projects_only: false,
                 }]),
                 all_providers_local: AtomicBool::new(true),
                 client: Client::new(),
                 default_timeout: Duration::from_secs(
                     crate::config::DEFAULT_LLM_REQUEST_TIMEOUT_SECS,
                 ),
-                last_error: RwLock::new(None),
-                last_error_at: RwLock::new(None),
-                error_count: AtomicU32::new(0),
-                real_success_seq: AtomicU64::new(0),
-                last_health_check: RwLock::new(None),
+                health: StdMutex::default(),
                 rate_limit_deferrals: RwLock::new(HashMap::new()),
                 _token_usage_retention_shutdown: None,
             }),
@@ -3087,6 +3204,7 @@ mod tests {
             oauth_token_expires_at: None,
             oauth_scopes: None,
             config: config.to_string(),
+            projects_only: 0,
             request_count: 0,
             token_count: 0,
             error_count: 0,
@@ -3124,6 +3242,7 @@ mod tests {
             oauth_token_expires_at: None,
             oauth_scopes: None,
             config: config.to_string(),
+            projects_only: 0,
             request_count: 0,
             token_count: 0,
             error_count: 0,
@@ -3175,15 +3294,12 @@ mod tests {
                     timeout_secs: None,
                     disable_prompt_caching: false,
                     summary_max_tokens: None,
+                    projects_only: false,
                 }]),
                 all_providers_local: AtomicBool::new(true),
                 client: Client::new(),
                 default_timeout: Duration::from_millis(300),
-                last_error: RwLock::new(None),
-                last_error_at: RwLock::new(None),
-                error_count: AtomicU32::new(0),
-                real_success_seq: AtomicU64::new(0),
-                last_health_check: RwLock::new(None),
+                health: StdMutex::default(),
                 rate_limit_deferrals: RwLock::new(HashMap::new()),
                 _token_usage_retention_shutdown: None,
             }),
@@ -3240,6 +3356,7 @@ mod tests {
             oauth_token_expires_at: None,
             oauth_scopes: None,
             config: cfg.to_string(),
+            projects_only: 0,
             request_count: 0,
             token_count: 0,
             error_count: 0,
@@ -3357,6 +3474,7 @@ mod tests {
             timeout_secs: None,
             disable_prompt_caching: false,
             summary_max_tokens: Some(1000),
+            projects_only: false,
         };
 
         let single = TokenLimit::single(1).for_provider(&provider);
@@ -3578,17 +3696,14 @@ mod tests {
                     timeout_secs: None,
                     disable_prompt_caching: false,
                     summary_max_tokens: None,
+                    projects_only: false,
                 }]),
                 all_providers_local: AtomicBool::new(true),
                 client: Client::new(),
                 default_timeout: Duration::from_secs(
                     crate::config::DEFAULT_LLM_REQUEST_TIMEOUT_SECS,
                 ),
-                last_error: RwLock::new(None),
-                last_error_at: RwLock::new(None),
-                error_count: AtomicU32::new(0),
-                real_success_seq: AtomicU64::new(0),
-                last_health_check: RwLock::new(None),
+                health: StdMutex::default(),
                 rate_limit_deferrals: RwLock::new(HashMap::new()),
                 _token_usage_retention_shutdown: None,
             }),
@@ -3789,7 +3904,10 @@ mod tests {
             guard[0].clone()
         };
 
-        assert!(service.active_deferral().await.is_none());
+        assert!(service
+            .active_deferral_on(&LlmRoute::ServerDefault)
+            .await
+            .is_none());
 
         // A day-scale Retry-After (86400s) is capped at 30 minutes (1800s).
         service
@@ -3801,7 +3919,7 @@ mod tests {
         assert!(remaining > Duration::from_secs(RETRY_AFTER_CAP_SECS - 60));
 
         let active = service
-            .active_deferral()
+            .active_deferral_on(&LlmRoute::ServerDefault)
             .await
             .expect("all credentialed providers are deferred");
         assert_eq!(active.provider, "test");
@@ -3974,5 +4092,318 @@ mod tests {
             );
             server.abort();
         }
+    }
+
+    // ── A project's own provider ────────────────────────────────────
+
+    /// One account behind a stub endpoint: how often it was called, and the
+    /// status it answers with.
+    struct Account {
+        id: String,
+        calls: Arc<AtomicU32>,
+        status: Arc<std::sync::Mutex<axum::http::StatusCode>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Account {
+        async fn open(db: &DbPool, name: &str, priority: i32, projects_only: bool) -> Self {
+            let calls = Arc::new(AtomicU32::new(0));
+            let status = Arc::new(std::sync::Mutex::new(axum::http::StatusCode::OK));
+            let (seen, answer) = (calls.clone(), status.clone());
+            let app = Router::new().route(
+                "/chat/completions",
+                post(move || {
+                    let (seen, answer) = (seen.clone(), answer.clone());
+                    async move {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        let status = *answer.lock().unwrap();
+                        (
+                            status,
+                            Json(json!({
+                                "choices": [{"message": {"content": "done"}}],
+                                "usage": {
+                                    "prompt_tokens": 10,
+                                    "completion_tokens": 5,
+                                    "total_tokens": 15
+                                }
+                            })),
+                        )
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let row = crate::db::create_llm_provider(
+                db,
+                crate::db::CreateLlmProvider {
+                    name: name.to_string(),
+                    enabled: true,
+                    priority,
+                    auth_type: "api_key".to_string(),
+                    api_key: Some(format!("{name}-key")),
+                    config: json!({
+                        "provider_type": "openai_compat",
+                        "endpoint": format!("http://{address}"),
+                    }),
+                    projects_only,
+                },
+            )
+            .await
+            .unwrap();
+            Self {
+                id: row.id,
+                calls,
+                status,
+                server,
+            }
+        }
+
+        /// Calls since the last look.
+        fn calls(&self) -> u32 {
+            self.calls.swap(0, Ordering::SeqCst)
+        }
+
+        fn answer(&self, status: axum::http::StatusCode) {
+            *self.status.lock().unwrap() = status;
+        }
+    }
+
+    impl Drop for Account {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    /// Two projects: `named` uses the `own` account, `plain` the server
+    /// default, which is the `house` account. `own` has the better priority,
+    /// so it would win any list it slipped into.
+    async fn two_accounts() -> (DbPool, LlmService, Account, Account) {
+        let db = crate::db::init_pool(":memory:").await.unwrap();
+        crate::db::migrate(&db).await.unwrap();
+        for id in ["named", "plain"] {
+            sqlx::query(
+                "INSERT INTO projects (id, slug, name, provider, root_path) VALUES (?, ?, ?, 'local', '/tmp/x')",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        let house = Account::open(&db, "house", 5, false).await;
+        let own = Account::open(&db, "own", 1, true).await;
+        crate::db::set_project_llm_provider_id(&db, "named", Some(&own.id))
+            .await
+            .unwrap();
+        let service = LlmService::new_with_timeout(
+            db.clone(),
+            &LlmConfig { providers: vec![] },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        (db, service, house, own)
+    }
+
+    #[tokio::test]
+    async fn a_project_pays_the_provider_it_names_and_the_rest_pay_the_default() {
+        let (db, service, house, own) = two_accounts().await;
+
+        service
+            .complete_for_project("named", "hi", 10)
+            .await
+            .unwrap();
+        assert_eq!((own.calls(), house.calls()), (1, 0));
+
+        sqlx::query(
+            "INSERT INTO jobs (id, type, status, project_id) VALUES ('job', 'reindex_repo', 'running', 'named')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        service
+            .complete_for_indexing_job("named", "job", "hi", 10)
+            .await
+            .unwrap();
+        assert_eq!((own.calls(), house.calls()), (1, 0));
+
+        service
+            .complete_for_project("plain", "hi", 10)
+            .await
+            .unwrap();
+        service.complete("no project", 10).await.unwrap();
+        assert_eq!((own.calls(), house.calls()), (0, 2));
+    }
+
+    #[tokio::test]
+    async fn a_failing_project_provider_never_falls_back_and_stays_its_own_outage() {
+        let (_db, service, house, own) = two_accounts().await;
+        own.answer(axum::http::StatusCode::UNAUTHORIZED);
+
+        for _ in 0..ERROR_THRESHOLD {
+            let error = service
+                .complete_for_project("named", "hi", 10)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::LlmUnavailable(_)), "{error:?}");
+        }
+        assert_eq!((own.calls(), house.calls()), (ERROR_THRESHOLD, 0));
+        assert!(!service.is_available_for_project("named").await);
+        assert!(service.is_available_for_project("plain").await);
+        assert!(service.is_available().await);
+        assert!(service.get_error_info().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failing_default_never_reaches_a_projects_only_provider() {
+        let (_db, service, house, own) = two_accounts().await;
+        house.answer(axum::http::StatusCode::UNAUTHORIZED);
+
+        for _ in 0..ERROR_THRESHOLD {
+            assert!(service
+                .complete_for_project("plain", "hi", 10)
+                .await
+                .is_err());
+        }
+        assert_eq!((own.calls(), house.calls()), (0, ERROR_THRESHOLD));
+        assert!(!service.probe_on(&LlmRoute::ServerDefault).await);
+        assert_eq!(own.calls(), 0, "a health check pays too");
+
+        service
+            .complete_for_project("named", "hi", 10)
+            .await
+            .unwrap();
+        assert!(service.is_available_for_project("named").await);
+        assert!(!service.is_available_for_project("plain").await);
+    }
+
+    #[tokio::test]
+    async fn a_disabled_provider_or_unreadable_project_calls_nobody() {
+        let (db, service, house, own) = two_accounts().await;
+        crate::db::update_llm_provider(
+            &db,
+            &own.id,
+            crate::db::UpdateLlmProvider {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        service.refresh_providers().await.unwrap();
+
+        for project in ["named", "no-such-project"] {
+            let error = service
+                .complete_for_project(project, "hi", 10)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::LlmUnavailable(_)), "{error:?}");
+            assert!(
+                !error.to_string().contains("own"),
+                "the message reaches project members: {error}"
+            );
+            assert!(!service.is_available_for_project(project).await);
+        }
+        assert_eq!((own.calls(), house.calls()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_changed_choice_applies_to_the_next_call() {
+        let (db, service, house, own) = two_accounts().await;
+        crate::db::set_project_llm_provider_id(&db, "named", None)
+            .await
+            .unwrap();
+        service
+            .complete_for_project("named", "hi", 10)
+            .await
+            .unwrap();
+        assert_eq!((own.calls(), house.calls()), (0, 1));
+
+        crate::db::set_project_llm_provider_id(&db, "plain", Some(&own.id))
+            .await
+            .unwrap();
+        service
+            .complete_for_project("plain", "hi", 10)
+            .await
+            .unwrap();
+        assert_eq!((own.calls(), house.calls()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn usage_says_which_provider_paid_for_which_project() {
+        let (db, service, house, own) = two_accounts().await;
+        for project in ["named", "named", "plain"] {
+            service
+                .complete_for_project(project, "hi", 10)
+                .await
+                .unwrap();
+        }
+        service.complete("no project", 10).await.unwrap();
+
+        let usage = crate::db::list_llm_provider_token_usage(
+            &db,
+            Utc::now() - chrono::Duration::minutes(1),
+        )
+        .await
+        .unwrap();
+        let paid: Vec<(Option<&str>, &str, i64, i64)> = usage
+            .iter()
+            .map(|row| {
+                (
+                    row.provider_name.as_deref(),
+                    row.project_id.as_str(),
+                    row.requests,
+                    row.total_tokens,
+                )
+            })
+            .collect();
+        assert_eq!(
+            paid,
+            vec![
+                (Some("house"), "plain", 1, 15),
+                (Some("own"), "named", 2, 30),
+            ]
+        );
+
+        // The provider's own totals also count the call without a project.
+        for (account, requests) in [(&house, 2), (&own, 2)] {
+            let row = crate::db::get_llm_provider(&db, &account.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (row.request_count, row.token_count),
+                (requests, requests * 15)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reserving_a_provider_takes_it_out_of_the_default_or_says_so() {
+        let (db, service, house, own) = two_accounts().await;
+        crate::db::update_llm_provider(
+            &db,
+            &house.id,
+            crate::db::UpdateLlmProvider {
+                projects_only: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        service.refresh_providers().await.unwrap();
+        assert!(service
+            .complete_for_project("plain", "hi", 10)
+            .await
+            .is_err());
+        assert_eq!((own.calls(), house.calls()), (0, 0));
+
+        db.close().await;
+        assert!(
+            service.refresh_providers().await.is_err(),
+            "the admin must hear that a saved change isn't in effect"
+        );
     }
 }

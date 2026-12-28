@@ -48,7 +48,7 @@ Access failures are deliberately asymmetric:
 - A viewer who can read the project but attempts to pause or resume it receives `403 Forbidden`.
 - A missing, invalid, expired, or revoked credential receives `401 Unauthorized`.
 
-Malformed stored token scopes fail closed. Self-service token creation currently creates a token that is unrestricted relative to the owning user's live authority. If a token is provisioned with explicit project IDs, those IDs impose the additional hard restriction described above.
+Malformed stored token scopes fail closed. A token created without `project_ids` is unrestricted relative to the owning user's live authority. A token created with them has the additional hard restriction described above. A read-only token cannot pause or resume a project, whatever its owner's role.
 
 ## What a project pause controls
 
@@ -239,7 +239,7 @@ curl -H "Authorization: Bearer <token>" \
 
 The default response omits token usage. This is the preferred form for frequent polling.
 
-When every credentialed LLM provider is deferred by an upstream `429` `Retry-After` response, Fold caps the deferral at **30 minutes** (1800 s) and reports `status: "llm_not_available"` with `description` (and the `errors.issues` entry) set to `"deferred until <RFC3339 UTC>, reason 429 from <provider>"`. Rate-limit deferrals are held **in memory only** — restarting Fold or updating an LLM provider through the admin API clears them immediately.
+When every credentialed LLM provider is deferred by an upstream `429` `Retry-After` response, Fold caps the deferral at **30 minutes** (1800 s) and reports `status: "llm_not_available"` with `description` (and the `errors.issues` entry) set to `"deferred until <RFC3339 UTC>, reason 429 (rate limited)"` for non-admin project members and restricted API tokens (project-scoped or read-only), without naming any provider. Unrestricted server admins receive `"deferred until <RFC3339 UTC>, reason 429 from <provider>"`. Rate-limit deferrals are held **in memory only** — restarting Fold or updating an LLM provider through the admin API clears them immediately.
 
 ### Response
 
@@ -378,7 +378,7 @@ The health response is safe for ordinary project consumers:
 - It reports recent failure counts, the last failure time, stable keys, consumer-facing descriptions, and sanitised per-file error classes on `index.unindexed_files.files[].error`.
 - Provider availability is read from current in-memory service state. The health request does not make an outbound provider call.
 
-Use the authorised job log endpoints when an operator needs full diagnostic details. Do not attempt to extract a provider identity from a health description.
+Use the authorised job log endpoints when an operator needs full diagnostic details: unrestricted server admins see the full error and log text, while non-admin project members and restricted API tokens receive only the HTTP status code and a general reason without provider names, credentials, or raw upstream response bodies. Do not attempt to extract a provider identity from a health description.
 
 ### Index health (`index`)
 
@@ -507,7 +507,7 @@ The `daily` array is sparse. UTC dates with no usage are omitted rather than ret
 | `requests` | Successful, project-attributed provider calls |
 | `estimated_requests` | Calls where at least one token component was estimated |
 
-Provider and model identities are neither stored nor returned in project token usage.
+Provider and model identities are never returned in project token usage. Fold stores which LLM provider served each call for server admins, who read it from `GET /providers/llm/token-usage`.
 
 ### Measured and estimated usage
 

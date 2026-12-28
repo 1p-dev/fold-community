@@ -90,6 +90,31 @@ OPENAI_LLM_MODEL=meta-llama/Llama-3.3-70B-Instruct-Turbo
 OPENAI_EXTRA_HEADERS='{"X-Custom": "value"}'
 ```
 
+### Give a project its own provider (and payer)
+
+Every project uses the server's LLM providers unless an admin gives it one of its own. Then only that provider serves the project's calls, with no fallback: if it fails, the project's LLM work pauses until it answers.
+
+```bash
+# A second account of the same type: a label plus provider_type.
+# projects_only keeps it out of the server's own list.
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "team-a", "provider_type": "anthropic", "api_key": "...", "projects_only": true}' \
+  http://localhost:8765/providers/llm
+
+# Give it to a project; null returns the project to the server's providers.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"provider_id": "<provider id>"}' \
+  http://localhost:8765/projects/$PROJECT/llm-provider
+
+# Who paid for what, last seven days
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/providers/llm/token-usage
+```
+
+Embeddings always use the server's embedding providers.
+
+- **New project:** creating a remote project queues its first index at once, on the server's providers. Create it with `"paused": true`, choose the provider, then resume it with `DELETE /projects/$PROJECT/pause`.
+- **Key:** change a `projects_only` provider's key through the API. Startup never writes environment keys to it, even when the names match.
+
 ### Name the project on each call (gateways)
 
 A gateway in front of several payers can bill each Fold project to its own account if Fold names the project. Set `"send_project_header": true` in an LLM provider's stored config, and every call Fold makes for a project carries `X-Fold-Project: <project id>`. Calls for no project and health probes carry none. It is off by default, and it is read from the stored config only (not from env). To turn it on, send the provider's full config with the key added:

@@ -100,6 +100,7 @@ pub struct Config {
     pub session: SessionConfig,
     pub storage: StorageConfig,
     pub indexing: IndexingConfig,
+    pub job_history: JobHistoryConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -273,12 +274,31 @@ pub struct IndexingConfig {
     /// export is thousands of chunks and thousands of summariser calls.
     /// (default: 25 MiB, env: INDEXING_MAX_FILE_BYTES)
     pub max_file_bytes: usize,
-    /// Hard byte ceiling on one chunk. Matches the per-section window the
-    /// chunk summariser prompts with, so no chunk is silently truncated
-    /// out of its own summary or shipped whole to the embedder.
+    /// Hard byte ceiling on one chunk. Sections have lower limits of their
+    /// own, so this only makes them smaller; files indexed in the older
+    /// format are cut with it when their vectors are rebuilt.
     /// (default: 16000, env: INDEXING_MAX_CHUNK_BYTES)
     pub max_chunk_bytes: usize,
 }
+
+/// How long finished jobs and their logs are kept. `None` keeps them for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobHistoryConfig {
+    /// Days a completed or cancelled job is kept. (default: 14, 0 = for good,
+    /// env: JOB_HISTORY_RETENTION_DAYS)
+    pub retention_days: Option<u32>,
+    /// Days a failed job is kept. When unset it is 30, or `retention_days`
+    /// where that is longer or off, so that asking for more history never
+    /// leaves failures with less. (0 = for good,
+    /// env: JOB_HISTORY_FAILED_RETENTION_DAYS)
+    pub failed_retention_days: Option<u32>,
+}
+
+/// Default age at which completed and cancelled jobs are deleted.
+pub const DEFAULT_JOB_HISTORY_RETENTION_DAYS: u32 = 14;
+
+/// Default age at which failed jobs are deleted.
+pub const DEFAULT_JOB_HISTORY_FAILED_RETENTION_DAYS: u32 = 30;
 
 /// Default HTTP request timeout for LLM calls (seconds).
 pub const DEFAULT_LLM_REQUEST_TIMEOUT_SECS: u64 = 120;
@@ -465,6 +485,56 @@ impl IndexingConfig {
     }
 }
 
+impl JobHistoryConfig {
+    fn from_lookup<F>(mut lookup: F) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let retention_days = parse_retention_days(
+            &mut lookup,
+            "JOB_HISTORY_RETENTION_DAYS",
+            Some(DEFAULT_JOB_HISTORY_RETENTION_DAYS),
+        );
+        let failed_retention_days = parse_retention_days(
+            &mut lookup,
+            "JOB_HISTORY_FAILED_RETENTION_DAYS",
+            retention_days.map(|days| days.max(DEFAULT_JOB_HISTORY_FAILED_RETENTION_DAYS)),
+        );
+        Self {
+            retention_days,
+            failed_retention_days,
+        }
+    }
+
+    /// True when nothing is ever deleted.
+    pub fn is_off(&self) -> bool {
+        self.retention_days.is_none() && self.failed_retention_days.is_none()
+    }
+}
+
+/// Read a retention age in whole days. Blank counts as unset and 0 as off.
+///
+/// Deleting cannot be undone, so a value that is not a number of days (`14d`,
+/// `-1`, `never`) keeps the history rather than falling back to the default.
+fn parse_retention_days<F>(lookup: &mut F, key: &str, default: Option<u32>) -> Option<u32>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let Some(value) = non_blank_value(lookup(key)) else {
+        return default;
+    };
+    match trim_setting_wrappers(&value).parse::<u32>() {
+        Ok(0) => None,
+        Ok(days) => Some(days),
+        Err(_) => {
+            tracing::warn!(
+                "{key} is not a whole number of days; keeping this job history. Set 0 to keep it on purpose"
+            );
+            None
+        }
+    }
+}
+
 impl Config {
     pub fn from_env() -> Self {
         match dotenvy::dotenv() {
@@ -532,6 +602,7 @@ impl Config {
                 repos_path: env_or("REPOS_PATH", "/data/repos"),
             },
             indexing: IndexingConfig::from_env_with_local_llm(all_llm_local),
+            job_history: JobHistoryConfig::from_lookup(|key| env::var(key).ok()),
         }
     }
 
@@ -1202,6 +1273,69 @@ mod tests {
         assert_eq!(config.max_concurrent_indexing, 2);
         assert_eq!(config.concurrency_limit, 4);
         assert_eq!(config.chunk_summary_concurrency, 6);
+    }
+
+    fn job_history(values: &[(&str, &str)]) -> (Option<u32>, Option<u32>) {
+        let values: HashMap<&str, &str> = values.iter().copied().collect();
+        let config = JobHistoryConfig::from_lookup(|key| values.get(key).map(ToString::to_string));
+        (config.retention_days, config.failed_retention_days)
+    }
+
+    #[test]
+    fn job_history_defaults_to_14_days_and_30_for_failures() {
+        assert_eq!(job_history(&[]), (Some(14), Some(30)));
+        // Compose passes an unset variable on as an empty one.
+        assert_eq!(
+            job_history(&[
+                ("JOB_HISTORY_RETENTION_DAYS", ""),
+                ("JOB_HISTORY_FAILED_RETENTION_DAYS", "\"\""),
+            ]),
+            (Some(14), Some(30))
+        );
+    }
+
+    #[test]
+    fn job_history_failures_are_never_kept_shorter_unless_asked() {
+        let days = "JOB_HISTORY_RETENTION_DAYS";
+        let failed = "JOB_HISTORY_FAILED_RETENTION_DAYS";
+        assert_eq!(job_history(&[(days, "3")]), (Some(3), Some(30)));
+        assert_eq!(job_history(&[(days, "90")]), (Some(90), Some(90)));
+        assert_eq!(
+            job_history(&[(days, "90"), (failed, "7")]),
+            (Some(90), Some(7))
+        );
+    }
+
+    #[test]
+    fn job_history_zero_turns_deletion_off() {
+        let days = "JOB_HISTORY_RETENTION_DAYS";
+        let failed = "JOB_HISTORY_FAILED_RETENTION_DAYS";
+        assert_eq!(job_history(&[(days, "0")]), (None, None));
+        assert_eq!(job_history(&[(failed, "0")]), (Some(14), None));
+        assert_eq!(
+            job_history(&[(days, "0"), (failed, "30")]),
+            (None, Some(30))
+        );
+        assert!(JobHistoryConfig {
+            retention_days: None,
+            failed_retention_days: None,
+        }
+        .is_off());
+    }
+
+    #[test]
+    fn job_history_keeps_everything_when_the_age_is_not_a_number() {
+        for value in ["14d", "-1", "never", "1.5", "99999999999"] {
+            assert_eq!(
+                job_history(&[("JOB_HISTORY_RETENTION_DAYS", value)]),
+                (None, None),
+                "{value} must not delete anything"
+            );
+        }
+        assert_eq!(
+            job_history(&[("JOB_HISTORY_RETENTION_DAYS", " '7' ")]),
+            (Some(7), Some(30))
+        );
     }
 
     #[test]

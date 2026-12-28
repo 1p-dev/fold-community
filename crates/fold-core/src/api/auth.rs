@@ -14,8 +14,9 @@
 //! - DELETE /auth/tokens/:id - Revoke an API token
 
 use axum::{
-    extract::{ConnectInfo, Extension, OriginalUri, Path, Query, State},
-    middleware,
+    body::Body,
+    extract::{ConnectInfo, Extension, OriginalUri, Path, Query, Request, State},
+    middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{delete, get, post},
     Json, Router,
@@ -33,7 +34,8 @@ use std::sync::OnceLock;
 use tokio::sync::RwLock;
 
 use crate::db;
-use crate::middleware::{require_auth, require_session, AuthContext, AuthUser};
+use crate::middleware::{parse_project_ids, require_auth, require_session, AuthContext, AuthUser};
+use crate::services::PermissionService;
 use crate::{AppState, Error, Result};
 
 // ============================================================================
@@ -104,6 +106,18 @@ async fn get_oidc_discovery(issuer: &str) -> Result<OidcDiscovery> {
 
 /// Build authentication routes.
 pub fn routes(state: AppState) -> Router<AppState> {
+    let token_list_route = Router::new()
+        .route("/tokens", get(list_tokens))
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    // Non-admin users may create API tokens only from a signed-in browser
+    // session. Enforcing this gate here rejects disallowed token callers with
+    // 403 Forbidden before JSON body extraction.
+    let token_create_route = Router::new()
+        .route("/tokens", post(create_token))
+        .layer(middleware::from_fn(require_token_create_middleware))
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
     Router::new()
         // Public routes
         .route("/providers", get(list_providers))
@@ -145,15 +159,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
             get(list_connection_repo_branches)
                 .layer(middleware::from_fn_with_state(state.clone(), require_auth)),
         )
-        // Connect flow handles its own auth (supports ?token= query param for browser redirects)
+        // Connect flow handles its own auth (requires a signed-in browser session cookie)
         .route("/connect/:provider", get(connect_redirect))
-        // API token management (require auth - supports both session and token)
-        .route(
-            "/tokens",
-            get(list_tokens)
-                .post(create_token)
-                .layer(middleware::from_fn_with_state(state.clone(), require_auth)),
-        )
+        // API token management (GET/POST /tokens are mounted via token_list_route
+        // and token_create_route below)
         .route(
             "/tokens/:token_id",
             delete(revoke_token).layer(middleware::from_fn_with_state(state.clone(), require_auth)),
@@ -169,6 +178,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
             delete(admin_revoke_user_token)
                 .layer(middleware::from_fn_with_state(state, require_auth)),
         )
+        .merge(token_list_route)
+        .merge(token_create_route)
 }
 
 // ============================================================================
@@ -247,6 +258,12 @@ pub struct CreateTokenRequest {
     pub expires_in_days: Option<i64>,
     /// Optional user_id for admin to create tokens for other users
     pub user_id: Option<String>,
+    /// Project IDs or slugs to limit the token to. Left out, the token reaches
+    /// every project its user can.
+    pub project_ids: Option<Vec<String>>,
+    /// Whether the token can only read.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// Response containing a newly created API token.
@@ -259,6 +276,9 @@ pub struct CreateTokenResponse {
     pub token_prefix: String,
     pub created_at: String,
     pub expires_at: Option<String>,
+    /// IDs of the projects the token is limited to; `null` means no limit.
+    pub project_ids: Option<Vec<String>>,
+    pub read_only: bool,
 }
 
 /// API token info (without the secret).
@@ -271,6 +291,39 @@ pub struct ApiTokenInfo {
     pub last_used: Option<String>,
     pub expires_at: Option<String>,
     pub revoked_at: Option<String>,
+    /// IDs of the projects the token is limited to; `null` means no limit.
+    pub project_ids: Option<Vec<String>>,
+    pub read_only: bool,
+}
+
+/// Database row behind `ApiTokenInfo`.
+#[derive(Debug, sqlx::FromRow)]
+struct ApiTokenRow {
+    id: String,
+    name: String,
+    token_prefix: String,
+    created_at: String,
+    last_used: Option<String>,
+    expires_at: Option<String>,
+    revoked_at: Option<String>,
+    project_ids: Option<String>,
+    read_only: bool,
+}
+
+impl From<ApiTokenRow> for ApiTokenInfo {
+    fn from(row: ApiTokenRow) -> Self {
+        ApiTokenInfo {
+            id: row.id,
+            name: row.name,
+            token_prefix: row.token_prefix,
+            created_at: row.created_at,
+            last_used: row.last_used,
+            expires_at: row.expires_at,
+            revoked_at: row.revoked_at,
+            project_ids: parse_project_ids(row.project_ids.as_deref()),
+            read_only: row.read_only,
+        }
+    }
 }
 
 /// Response containing list of API tokens.
@@ -392,6 +445,13 @@ async fn login_redirect(
     login_redirect_with_config(state, jar, provider, crate::config()).await
 }
 
+fn oauth_public_url<'a>(p: &crate::config::AuthProvider, url: &'a str) -> &'a str {
+    match (&p.provider_type, &p.app_slug) {
+        (crate::config::AuthProviderType::GitHub, Some(_)) => url.trim_end_matches('/'),
+        _ => url,
+    }
+}
+
 /// Core login redirect handler parameterized by config for offline testing.
 pub async fn login_redirect_with_config(
     app_state: AppState,
@@ -415,12 +475,23 @@ pub async fn login_redirect_with_config(
     // Build authorization URL based on provider type
     let auth_url = match provider_config.provider_type {
         crate::config::AuthProviderType::GitHub => {
-            if let Some(ref app_slug) = provider_config.app_slug {
-                // GitHub App: redirect to installation page (combined install + auth)
-                format!(
-                    "https://github.com/apps/{}/installations/new?state={}",
-                    app_slug, csrf_state
+            if let Some(ref slug) = provider_config.app_slug {
+                // Once installed, use OAuth authorise so returning sign-ins skip the install page.
+                let (installed_count,): (i64,) = sqlx::query_as(
+                    "SELECT COUNT(*) FROM connected_accounts WHERE provider = ? AND installation_id IS NOT NULL",
                 )
+                .bind(&provider)
+                .fetch_one(&app_state.db)
+                .await?;
+                if installed_count > 0 {
+                    let public_url = config.server.public_url.trim_end_matches('/');
+                    format!(
+                        "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={public_url}/auth/callback/{provider}&state={csrf_state}",
+                        provider_config.client_id,
+                    )
+                } else {
+                    format!("https://github.com/apps/{slug}/installations/new?state={csrf_state}")
+                }
             } else {
                 // Legacy OAuth App fallback
                 format!(
@@ -615,10 +686,11 @@ pub async fn oauth_callback_with_config(
     }
 
     // Exchange code for tokens
+    let public_url = oauth_public_url(provider_config, &config.server.public_url);
     let token_result = exchange_code_for_tokens(
         provider_config,
         &code,
-        &format!("{}/auth/callback/{}", config.server.public_url, provider),
+        &format!("{public_url}/auth/callback/{provider}"),
         endpoints,
     )
     .await?;
@@ -951,15 +1023,90 @@ pub(crate) async fn bootstrap_with_token(
 // API Token Management Handlers
 // ============================================================================
 
-/// Scoped project credentials cannot inspect, create, or revoke credentials.
-/// Otherwise they could escape their own scope by minting an unrestricted
-/// token, or interfere with a more privileged sibling token.
+/// Project-scoped and read-only tokens cannot inspect, create, or revoke
+/// credentials. Otherwise they could escape their own limits by minting an
+/// unrestricted token, or interfere with a more privileged sibling token.
 fn require_unscoped_token_or_session(token: Option<&AuthContext>) -> Result<()> {
-    if token.is_some_and(AuthContext::is_project_scoped) {
+    if token.is_some_and(AuthContext::is_restricted) {
         Err(Error::Forbidden)
     } else {
         Ok(())
     }
+}
+
+/// Non-admin users may create API tokens only from a signed-in browser session,
+/// never by presenting an API token. Admins may use either a browser session or
+/// an unrestricted API token; project-scoped and read-only tokens stay refused
+/// for everyone.
+fn require_token_create_auth(user: &AuthUser, token: Option<&AuthContext>) -> Result<()> {
+    require_unscoped_token_or_session(token)?;
+    if token.is_some() && !user.is_admin() {
+        return Err(Error::PermissionDenied(
+            "Non-admin users can only create API tokens from a signed-in browser session".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Route-level gate for `POST /auth/tokens` so disallowed token callers receive
+/// `403 Forbidden` before JSON body extraction.
+async fn require_token_create_middleware(req: Request<Body>, next: Next) -> Result<Response> {
+    {
+        let user = req
+            .extensions()
+            .get::<AuthUser>()
+            .ok_or(Error::Unauthenticated)?;
+        let token = req.extensions().get::<AuthContext>();
+        require_token_create_auth(user, token)?;
+    }
+    Ok(next.run(req).await)
+}
+
+/// Turn requested project IDs or slugs into the canonical IDs a token stores.
+///
+/// Each one must be a project the token's user can read now. A project that
+/// does not exist gets the same answer as one the user cannot read, so the
+/// error never confirms that a project exists.
+async fn resolve_token_projects(
+    state: &AppState,
+    user_id: &str,
+    requested: &[String],
+) -> Result<Vec<String>> {
+    // An empty list is stored as "no limit", so a caller whose list came out
+    // empty must not end up with a token that reaches every project.
+    if requested.is_empty() {
+        return Err(Error::InvalidInput(
+            "project_ids is empty: name at least one project, or leave it out to reach all of the user's projects"
+                .into(),
+        ));
+    }
+
+    let user = db::get_user(&state.db, user_id).await?;
+    let permissions = PermissionService::new(state.db.clone());
+    let mut project_ids: Vec<String> = Vec::new();
+    for reference in requested {
+        let unavailable = || {
+            Error::NotFound(format!(
+                "Project not found, or the token's user cannot read it: {}",
+                reference
+            ))
+        };
+        let project = match db::get_project_by_id_or_slug(&state.db, reference).await {
+            Ok(project) => project,
+            Err(Error::NotFound(_)) => return Err(unavailable()),
+            Err(error) => return Err(error),
+        };
+        if !permissions
+            .can_read_project(&user.id, &project.id, &user.role)
+            .await?
+        {
+            return Err(unavailable());
+        }
+        if !project_ids.contains(&project.id) {
+            project_ids.push(project.id);
+        }
+    }
+    Ok(project_ids)
 }
 
 /// List all API tokens for the authenticated user.
@@ -976,17 +1123,10 @@ async fn list_tokens(
 ) -> Result<Json<ListTokensResponse>> {
     require_unscoped_token_or_session(token_auth.as_ref().map(|extension| &extension.0))?;
 
-    let tokens: Vec<(
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    )> = sqlx::query_as(
+    let rows: Vec<ApiTokenRow> = sqlx::query_as(
         r#"
-        SELECT id, name, token_prefix, created_at, last_used, expires_at, revoked_at
+        SELECT id, name, token_prefix, created_at, last_used, expires_at, revoked_at,
+               project_ids, read_only
         FROM api_tokens
         WHERE user_id = ?
         ORDER BY created_at DESC
@@ -996,22 +1136,7 @@ async fn list_tokens(
     .fetch_all(&state.db)
     .await?;
 
-    let tokens = tokens
-        .into_iter()
-        .map(
-            |(id, name, token_prefix, created_at, last_used, expires_at, revoked_at)| {
-                ApiTokenInfo {
-                    id,
-                    name,
-                    token_prefix,
-                    created_at,
-                    last_used,
-                    expires_at,
-                    revoked_at,
-                }
-            },
-        )
-        .collect();
+    let tokens = rows.into_iter().map(ApiTokenInfo::from).collect();
 
     Ok(Json(ListTokensResponse { tokens }))
 }
@@ -1023,7 +1148,14 @@ async fn list_tokens(
 /// Creates a new API token with the specified name and optional expiry.
 /// The full token value is returned only once in the response.
 ///
-/// If user_id is provided, only admins can create tokens for other users.
+/// `project_ids` limits the token to those projects and `read_only` stops it
+/// changing anything. Both only narrow what the token's user can do.
+///
+/// Non-admin users may create API tokens only from a signed-in browser session,
+/// never by presenting an API token. Admins may create tokens from either a
+/// browser session or an unrestricted API token (and may pass `user_id` to
+/// create tokens for other users). Project-scoped and read-only tokens are
+/// always refused.
 #[axum::debug_handler]
 async fn create_token(
     State(state): State<AppState>,
@@ -1031,7 +1163,7 @@ async fn create_token(
     token_auth: Option<Extension<AuthContext>>,
     Json(request): Json<CreateTokenRequest>,
 ) -> Result<Json<CreateTokenResponse>> {
-    require_unscoped_token_or_session(token_auth.as_ref().map(|extension| &extension.0))?;
+    require_token_create_auth(&user, token_auth.as_ref().map(|extension| &extension.0))?;
 
     // Validate name
     let name = request.name.trim();
@@ -1067,6 +1199,13 @@ async fn create_token(
     };
     eprintln!("DEBUG: Final target_user_id = {}", target_user_id);
 
+    let project_ids = match request.project_ids.as_deref() {
+        Some(requested) => Some(resolve_token_projects(&state, &target_user_id, requested).await?),
+        None => None,
+    };
+    // Stored as a JSON array, where the empty array means no project limit.
+    let stored_project_ids = serde_json::to_string(project_ids.as_deref().unwrap_or_default())?;
+
     // Generate API token in format: fold_{prefix}_{secret}
     let prefix = nanoid::nanoid!(8);
     let secret = nanoid::nanoid!(32);
@@ -1090,8 +1229,8 @@ async fn create_token(
     // Store token in database
     sqlx::query(
         r#"
-        INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, project_ids, created_at, expires_at)
-        VALUES (?, ?, ?, ?, ?, '[]', ?, ?)
+        INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, project_ids, read_only, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(&token_id)
@@ -1099,6 +1238,8 @@ async fn create_token(
     .bind(name)
     .bind(&token_hash)
     .bind(&prefix)
+    .bind(&stored_project_ids)
+    .bind(request.read_only)
     .bind(&created_at)
     .bind(&expires_at)
     .execute(&state.db)
@@ -1111,6 +1252,8 @@ async fn create_token(
         token_prefix: prefix,
         created_at,
         expires_at,
+        project_ids,
+        read_only: request.read_only,
     }))
 }
 
@@ -1169,17 +1312,10 @@ async fn admin_list_user_tokens(
         return Err(Error::Forbidden);
     }
 
-    let result: Vec<(
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    )> = sqlx::query_as(
+    let rows: Vec<ApiTokenRow> = sqlx::query_as(
         r#"
-        SELECT id, name, token_prefix, created_at, last_used, expires_at, revoked_at
+        SELECT id, name, token_prefix, created_at, last_used, expires_at, revoked_at,
+               project_ids, read_only
         FROM api_tokens
         WHERE user_id = ? AND revoked_at IS NULL
         ORDER BY created_at DESC
@@ -1189,22 +1325,7 @@ async fn admin_list_user_tokens(
     .fetch_all(&state.db)
     .await?;
 
-    let tokens = result
-        .into_iter()
-        .map(
-            |(id, name, token_prefix, created_at, last_used, expires_at, revoked_at)| {
-                ApiTokenInfo {
-                    id,
-                    name,
-                    token_prefix,
-                    created_at,
-                    last_used,
-                    expires_at,
-                    revoked_at,
-                }
-            },
-        )
-        .collect();
+    let tokens = rows.into_iter().map(ApiTokenInfo::from).collect();
 
     Ok(Json(ListTokensResponse { tokens }))
 }
@@ -1473,30 +1594,91 @@ async fn list_connection_repo_branches(
 }
 
 /// Query parameters for the connect endpoint.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct ConnectQuery {
-    /// API token for authentication (used when navigating from the browser).
+    /// Legacy API token query parameter (always refused; account linking requires
+    /// a signed-in browser session cookie).
     pub token: Option<String>,
+    /// Redirect to the GitHub App installation page instead of OAuth authorise.
+    #[serde(default)]
+    pub install: bool,
 }
 
 /// Resolve the authenticated user for the connect endpoint.
 ///
-/// Tries (in order): `?token=` query parameter, then session cookie.
-/// This is needed because the connect endpoint is accessed via a browser redirect
-/// where we cannot set an Authorization header.
+/// Account linking requires a signed-in browser session cookie (`fold_session`).
+/// API tokens (`?token=` query parameter or `Authorization` header) are refused
+/// and never fall back to a session cookie.
 async fn resolve_connect_user(
     state: &AppState,
+    headers: &axum::http::HeaderMap,
     jar: &CookieJar,
     query_token: Option<&str>,
     route: &str,
     client_ip: Option<IpAddr>,
 ) -> Result<AuthUser> {
-    // 1. Try query param token
+    // 1. Refuse explicit API token credentials (never fall back to a cookie).
+    // Check known-public keys first so they continue to log reason="public_key"
+    // and return the 401 recovery message.
+    if let Some(auth_header) = headers.get(axum::http::header::AUTHORIZATION) {
+        if let Ok(auth_str) = auth_header.to_str() {
+            if let Some(token) = auth_str.strip_prefix("Bearer ") {
+                if crate::middleware::is_known_public_token(token) {
+                    crate::middleware::log_rejected_token(
+                        crate::middleware::RejectionReason::PublicKey,
+                        None,
+                        "public_key",
+                        route,
+                        client_ip,
+                    );
+                    return Err(Error::PublicTokenRefused(
+                        crate::middleware::KNOWN_PUBLIC_TOKEN_REFUSAL_MESSAGE.to_string(),
+                    ));
+                }
+            }
+        }
+        return Err(Error::PermissionDenied(
+            "Linking an external account requires a signed-in browser session; API tokens cannot be used to connect accounts"
+                .into(),
+        ));
+    }
+
     if let Some(token) = query_token {
-        match crate::middleware::validate_token_with_logging(state, token, route, client_ip).await {
-            Ok(ctx) => {
-                require_unscoped_token_or_session(Some(&ctx))?;
-                if let Ok(user) = crate::db::get_user(&state.db, &ctx.user_id).await {
+        if crate::middleware::is_known_public_token(token) {
+            crate::middleware::log_rejected_token(
+                crate::middleware::RejectionReason::PublicKey,
+                None,
+                "public_key",
+                route,
+                client_ip,
+            );
+            return Err(Error::PublicTokenRefused(
+                crate::middleware::KNOWN_PUBLIC_TOKEN_REFUSAL_MESSAGE.to_string(),
+            ));
+        }
+        return Err(Error::PermissionDenied(
+            "Linking an external account requires a signed-in browser session; API tokens cannot be used to connect accounts"
+                .into(),
+        ));
+    }
+
+    // 2. Require a valid signed-in browser session cookie.
+    if let Some(session_cookie) = jar.get(crate::middleware::SESSION_COOKIE_NAME) {
+        #[derive(sqlx::FromRow)]
+        struct SessionRow {
+            user_id: String,
+            expires_at: chrono::DateTime<Utc>,
+        }
+
+        let session: Option<SessionRow> =
+            sqlx::query_as("SELECT user_id, expires_at FROM sessions WHERE id = ?")
+                .bind(session_cookie.value())
+                .fetch_optional(&state.db)
+                .await?;
+
+        if let Some(session) = session {
+            if session.expires_at > Utc::now() {
+                if let Ok(user) = crate::db::get_user(&state.db, &session.user_id).await {
                     return Ok(AuthUser {
                         user_id: user.id,
                         email: user.email,
@@ -1504,31 +1686,6 @@ async fn resolve_connect_user(
                         role: user.role,
                     });
                 }
-            }
-            // Never swallow a known-public key refusal or silently fall back to a session cookie.
-            Err(err @ Error::PublicTokenRefused(_)) => return Err(err),
-            Err(_) => {}
-        }
-    }
-
-    // 2. Try session cookie
-    if let Some(session_cookie) = jar.get(crate::middleware::SESSION_COOKIE_NAME) {
-        let session_id = session_cookie.value();
-        let session: Option<(String, String)> = sqlx::query_as(
-            "SELECT id, user_id FROM sessions WHERE id = ? AND expires_at > datetime('now')",
-        )
-        .bind(session_id)
-        .fetch_optional(&state.db)
-        .await?;
-
-        if let Some((_sid, user_id)) = session {
-            if let Ok(user) = crate::db::get_user(&state.db, &user_id).await {
-                return Ok(AuthUser {
-                    user_id: user.id,
-                    email: user.email,
-                    name: user.display_name,
-                    role: user.role,
-                });
             }
         }
     }
@@ -1538,17 +1695,18 @@ async fn resolve_connect_user(
 
 /// Redirect to OAuth provider for connecting an account (not logging in).
 ///
-/// GET /auth/connect/:provider?token=fold_xxx
+/// GET /auth/connect/:provider
 ///
-/// Handles its own authentication: accepts a `?token=` query parameter (for
-/// browser navigation from the frontend), a session cookie, or an Authorization
-/// header.  On completion the OAuth callback stores the provider token on the
-/// current user without creating a new session.
+/// Requires a signed-in browser session cookie (`fold_session`); API tokens
+/// (`?token=` or `Authorization` header) are refused. On completion the OAuth
+/// callback stores the provider token on the current user without creating a
+/// new session.
 #[axum::debug_handler]
 async fn connect_redirect(
     State(app_state): State<AppState>,
     original_uri: OriginalUri,
     connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: axum::http::HeaderMap,
     jar: CookieJar,
     Path(provider): Path<String>,
     Query(query): Query<ConnectQuery>,
@@ -1556,6 +1714,7 @@ async fn connect_redirect(
     let client_ip = connect_info.map(|ci| ci.0.ip());
     connect_redirect_inner(
         app_state,
+        &headers,
         jar,
         provider,
         query,
@@ -1575,11 +1734,16 @@ pub async fn connect_redirect_with_config(
     config: &crate::config::Config,
 ) -> Result<Response> {
     let route = format!("/auth/connect/{}", provider);
-    connect_redirect_inner(app_state, jar, provider, query, config, &route, None).await
+    let headers = axum::http::HeaderMap::new();
+    connect_redirect_inner(
+        app_state, &headers, jar, provider, query, config, &route, None,
+    )
+    .await
 }
 
 async fn connect_redirect_inner(
     app_state: AppState,
+    headers: &axum::http::HeaderMap,
     jar: CookieJar,
     provider: String,
     query: ConnectQuery,
@@ -1587,9 +1751,16 @@ async fn connect_redirect_inner(
     route: &str,
     client_ip: Option<IpAddr>,
 ) -> Result<Response> {
-    // Authenticate: try query ?token=, then session cookie
-    let user =
-        resolve_connect_user(&app_state, &jar, query.token.as_deref(), route, client_ip).await?;
+    // Authenticate: require a signed-in browser session cookie (refuse API tokens)
+    let user = resolve_connect_user(
+        &app_state,
+        headers,
+        &jar,
+        query.token.as_deref(),
+        route,
+        client_ip,
+    )
+    .await?;
 
     let provider_config = config
         .auth
@@ -1605,14 +1776,19 @@ async fn connect_redirect_inner(
     let csrf_state = nanoid::nanoid!(32);
 
     // Build authorization URL -- force account picker so user can connect a different account.
-    // For the connect flow we always use the OAuth authorize URL (not /installations/new)
-    // because the App is already installed and we just need a fresh user token.
+    // Use /installations/new when install=true on a GitHub App; otherwise use OAuth authorise.
     let auth_url = match provider_config.provider_type {
+        crate::config::AuthProviderType::GitHub
+            if query.install && provider_config.app_slug.is_some() =>
+        {
+            let slug = provider_config.app_slug.as_deref().unwrap_or_default();
+            format!("https://github.com/apps/{slug}/installations/new?state={csrf_state}")
+        }
         crate::config::AuthProviderType::GitHub => {
             format!(
                 "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}/auth/callback/{}&state={}",
                 provider_config.client_id,
-                config.server.public_url,
+                oauth_public_url(provider_config, &config.server.public_url),
                 provider,
                 csrf_state
             )

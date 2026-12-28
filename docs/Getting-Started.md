@@ -131,7 +131,7 @@ Save `api_token` from the response — it is shown once and is a working admin A
 
 ### Step 6: Create Additional API Tokens (Optional)
 
-Use the `api_token` returned by bootstrap (or any unrestricted API token) to mint additional named tokens:
+Use the `api_token` returned by bootstrap (or any unrestricted admin API token; non-admin users create tokens from a signed-in browser session) to mint additional named tokens:
 
 ```bash
 # Create an API token for API/MCP access
@@ -240,7 +240,7 @@ Opens at `http://localhost:5173` (dev) or `http://localhost:80` (Docker)
 
 You can create projects from local directories or connect to GitHub repositories.
 
-> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 indexes them, apart from installed dependencies.
+> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 and later index them, apart from installed dependencies.
 
 ### Option A: Local Directory Project
 
@@ -320,11 +320,11 @@ Once Fold is running with your repos indexed, connect it to Claude Code for AI-a
 
 ### Step 1: Get Your API Token
 
-You already created one above. If not:
+You already created one above. If not (using an unrestricted admin API token, or create one from a signed-in browser session in the UI):
 
 ```bash
 curl -X POST http://localhost:8765/auth/tokens \
-  -H "Authorization: Bearer $SESSION_TOKEN" \
+  -H "Authorization: Bearer $ADMIN_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"name": "claude-code"}'
 ```

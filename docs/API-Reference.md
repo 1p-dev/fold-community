@@ -21,7 +21,7 @@ curl -H "Authorization: Bearer fold_xxxxxxxxxxxxxxxxxxxxxxxxxxxx" \
   https://fold.example.com/projects
 ```
 
-API tokens are created by authenticated users and always remain limited by the owner's current project permissions. A token can also carry an explicit project scope. Its effective authority is the intersection of that scope and the owner's live direct or group-based access, including for administrators. See [Project Pause, Health and Token Usage API](./Project-Runtime-API.md) for the project-authorisation rules used by the runtime endpoints.
+API tokens are created by authenticated users and always remain limited by the owner's current project permissions. A token can also be limited to named projects, made read-only, or both. Its effective authority is the intersection of those limits and the owner's live direct or group-based access, including for administrators. See [Limited and read-only tokens](./Users-and-API-Keys.md#limited-and-read-only-tokens) for what each one can reach, and [Project Pause, Health and Token Usage API](./Project-Runtime-API.md) for the project-authorisation rules used by the runtime endpoints.
 
 ### Session Cookies
 
@@ -72,7 +72,7 @@ All errors follow this format:
 
 **Description**: Create a new project. Every project is a repository with a provider type and root path. Restricted to global admin users with an unscoped token (non-admins receive `403 Forbidden`).
 
-> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 indexes them, apart from installed dependencies.
+> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 and later index them, apart from installed dependencies.
 
 **Request**:
 ```json
@@ -96,7 +96,7 @@ All errors follow this format:
 - `github` - GitHub repository (requires `remote_owner`, `remote_repo`, `access_token`)
 - `gitlab` - GitLab repository (requires `remote_owner`, `remote_repo`, `access_token`)
 
-> **GitLab is not fully supported yet.** Fold 0.6.4 refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
+> **GitLab is not fully supported yet.** From 0.6.4, Fold refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
 
 **Parameters**:
 - `slug` (required) - URL-friendly identifier
@@ -196,17 +196,20 @@ All errors follow this format:
 
 **Auth**: Bearer token
 
-**Description**: Manually trigger project indexing.
+**Description**: Bring the project up to date. Queues a `reindex_repo` job without `force`: new and changed files are indexed, files that are gone are removed, and unchanged files are skipped without LLM calls. For a GitHub or GitLab project the server pulls the tracked branch first, and a `sync_commits` job is queued as well.
 
 **Response**: 200 OK
 
 ```json
 {
-  "job_id": "job_abc123",
-  "status": "queued",
-  "message": "Project sync queued for processing"
+  "project_id": "550e8400-e29b-41d4-a716-446655440000",
+  "new_commits": 0,
+  "job_id": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+  "message": "Sync queued for my-app: file index and commit sync jobs running in background"
 }
 ```
+
+`job_id` is the file job. It is `null` while the project is paused: the sync runs when the project resumes. `new_commits` is always `0`, because commits are synced in the background.
 
 ### Pause, Health and Token Usage
 
@@ -768,13 +771,13 @@ Redirects to UI with session cookie set.
 
 **Endpoint**: `GET /auth/connect/:provider`
 
-**Auth**: Bearer token or session
+**Auth**: Session cookie only (API tokens are refused)
 
-**Description**: Initiate OAuth flow to connect a GitHub or GitLab account. Redirects the user to the provider.
+**Description**: Initiate OAuth flow to connect a GitHub or GitLab account. Requires a signed-in browser session cookie (`fold_session`); API tokens (`?token=` or `Authorization` header) are refused with `403 Forbidden`. Redirects the user to the provider.
 
-> **GitLab is not fully supported yet.** Fold 0.6.4 refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
+> **GitLab is not fully supported yet.** From 0.6.4, Fold refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
 
-**Response**: 302 Redirect
+**Response**: 307 Temporary Redirect
 
 ---
 
@@ -801,42 +804,58 @@ Redirects to UI with session cookie set.
       "id": "token_abc123",
       "name": "Claude Code Token",
       "created_at": "2026-01-15T10:00:00Z",
-      "last_used": "2026-02-03T14:22:00Z"
+      "last_used": "2026-02-03T14:22:00Z",
+      "project_ids": null,
+      "read_only": false
     }
   ],
   "total": 2
 }
 ```
 
+`project_ids` lists the projects the token is limited to. `null` means the token has no project limit.
+
 ### Create Token
 
 **Endpoint**: `POST /auth/tokens`
 
-**Auth**: Bearer token or session
+**Auth**: Session cookie (all users) or unrestricted Bearer token (admin only)
 
-**Description**: Create a new API token.
+**Description**: Create a new API token. Non-admin users can create API tokens only from a signed-in browser session, never by presenting an API token (`403 Forbidden`). Admins can also create tokens with an unrestricted API token; project-scoped and read-only tokens are always refused.
 
 **Request**:
 ```json
 {
-  "name": "Claude Code Token"
+  "name": "Claude Code Token",
+  "project_ids": ["my-app"],
+  "read_only": true
 }
 ```
 
-**Response**: 201 Created
+- `name` (required)
+- `project_ids` (optional) - Project IDs or slugs to limit the token to. Leave it out for every project the token's user can reach
+- `read_only` (optional, default `false`) - Whether the token can only read
+- `expires_in_days` (optional) - Days until the token expires
+- `user_id` (optional, admin only) - Create the token for another user
+
+**Response**: 200 OK
 
 ```json
 {
   "id": "token_abc123",
   "name": "Claude Code Token",
   "token": "fold_xxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-  "created_at": "2026-02-03T10:00:00Z"
+  "created_at": "2026-02-03T10:00:00Z",
+  "project_ids": ["550e8400-e29b-41d4-a716-446655440000"],
+  "read_only": true
 }
 ```
 
+**Errors**: `400` if `project_ids` is an empty list; `404` if a named project does not exist or the token's user cannot read it. No token is created in either case.
+
 **Note**: Token value is only shown once at creation. Store it securely.
 
-The token remains limited by the current authority of the user who created it. Self-service token creation currently creates a token without an additional project restriction. If a token is provisioned with explicit project IDs, Fold applies those IDs as a hard intersection with the owner's current project permissions.
+The token remains limited by the current authority of its user. `project_ids` and `read_only` only narrow that further. The response repeats the limits that were stored, so check them there: a Fold server from before these fields existed ignores them and creates an unrestricted token.
 
 ### Revoke Token
 
@@ -879,7 +898,7 @@ The token remains limited by the current authority of the user who created it. S
 
 **Description**: GitLab push webhook endpoint. Called automatically when code is pushed to a project with `provider: gitlab`.
 
-> **GitLab is not fully supported yet.** Fold 0.6.4 refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
+> **GitLab is not fully supported yet.** From 0.6.4, Fold refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
 
 **Request**: GitLab push event payload
 
@@ -919,13 +938,29 @@ The token remains limited by the current authority of the user who created it. S
 }
 ```
 
+### Readiness Check
+
+**Endpoint**: `GET /health/ready`
+
+**Auth**: None (public)
+
+**Description**: Readiness probe checking database, Qdrant, and cached embedding probe status. Returns `200 OK` (`ready: true`) whenever the database and Qdrant are healthy (`503 Service Unavailable` otherwise); degraded, unknown, or unconfigured embeddings keep readiness `200 OK` so a provider outage does not pull a pod out of rotation. Because this endpoint is unauthenticated, failing check `message` fields carry only the HTTP status code (when present) and a general reason (for example `"Embedding provider returned 403 (authentication failed)"`, `"Database unavailable"`, `"Qdrant unavailable"`), never raw upstream error bodies or internal endpoints. Unrestricted admins can read full raw embedding errors on authenticated `GET /status` and server logs.
+
+### System Status
+
+**Endpoint**: `GET /status`
+
+**Auth**: Bearer token or session (refused for project-scoped tokens)
+
+**Description**: Detailed system status covering database, Qdrant, embedding and LLM availability, job queue counts, maintenance flags, and recent guard refusals. Unrestricted server admins see configured provider/model names and the raw last provider error; non-admin users and restricted API tokens receive `null` for `llm.provider` and `llm.model`, an empty string for `embeddings.model`, and only the HTTP status code and a general reason for `llm.error` and `embeddings.error`.
+
 ### Job Queue Status
 
-**Endpoint**: `GET /status/jobs`
+**Endpoint**: `GET /status/jobs` (and project alias `GET /projects/:id/jobs`)
 
-**Auth**: Bearer token
+**Auth**: Bearer token or session
 
-**Description**: Get overview of background job queue.
+**Description**: Get overview of background job queue. Finished jobs are listed and counted until they pass their [retention age](./Configuration.md#job-history-retention). Unrestricted server admins see the full raw `error` text; non-admin project members and restricted API tokens receive only the HTTP status code (when present) and a general reason without provider names, credentials, or raw upstream response bodies.
 
 **Query Parameters**:
 - `status` (optional) - Filter by status (pending, processing, completed, failed)
@@ -957,9 +992,9 @@ The token remains limited by the current authority of the user who created it. S
 
 **Endpoint**: `GET /status/jobs/:id`
 
-**Auth**: Bearer token
+**Auth**: Bearer token or session
 
-**Description**: Get detailed information about a specific job.
+**Description**: Get detailed information about a specific job. Returns `404` once a finished job has passed its [retention age](./Configuration.md#job-history-retention). For non-admin project members and restricted API tokens, `error` is sanitised to the HTTP status code and a general reason; unrestricted server admins keep the full text.
 
 **Response**: 200 OK
 
@@ -983,6 +1018,36 @@ The token remains limited by the current authority of the user who created it. S
   "error": null,
   "created_at": "2026-02-03T10:00:00Z",
   "started_at": "2026-02-03T10:05:00Z"
+}
+```
+
+### Job Logs
+
+**Endpoint**: `GET /status/jobs/:id/logs`
+
+**Auth**: Bearer token or session
+
+**Description**: Return per-job log lines. Unrestricted server admins see the full raw log messages and structured metadata. For non-admin project members and restricted API tokens, provider and upstream error lines are sanitised to the HTTP status code (when present) and a general reason (preserving benign progress lines and relative file paths), and per-entry `metadata` is omitted (`null`).
+
+**Query Parameters**:
+- `level` (optional) - Minimum log level (`info`, `warn`, `error`)
+- `limit` (default: 100, max: 1000) - Max log entries to return
+
+**Response**: 200 OK
+
+```json
+{
+  "job_id": "550e8400-e29b-41d4-a716-446655440000",
+  "logs": [
+    {
+      "id": "1",
+      "level": "error",
+      "message": "Failed to index src/auth.ts: LLM provider returned 429 (rate limited)",
+      "metadata": null,
+      "created_at": "2026-02-03T10:05:12Z"
+    }
+  ],
+  "total": 1
 }
 ```
 
@@ -1142,6 +1207,40 @@ See [MCP Tools Reference](MCP-Tools-Reference.md) for complete tool documentatio
 
 **Auth**: Bearer token (admin)
 
+**Description**: `name` is a provider type (`gemini`, `openai`, `anthropic`, `openrouter`, `claudecode`, `ollama`, `openai_compat`), or a label of your own when `provider_type` is set to one of them. With `"projects_only": true` the provider serves only the projects that name it. `PUT /providers/llm/:id` also accepts `projects_only`.
+
+### Delete LLM Provider
+
+**Endpoint**: `DELETE /providers/llm/:id`
+
+**Auth**: Bearer token (admin)
+
+**Description**: Refused with `409` while a project names the provider.
+
+### LLM Usage by Provider
+
+**Endpoint**: `GET /providers/llm/token-usage`
+
+**Auth**: Bearer token (admin)
+
+**Description**: Successful LLM calls of the last seven days, by provider and project: `{"from", "until", "usage": [{"provider_id", "provider_name", "project_id", "project_name", "input_tokens", "output_tokens", "total_tokens", "requests", "estimated_requests"}]}`. `provider_name` is `null` for a provider deleted since. `provider_id` is also `null` for calls recorded before Fold kept the provider.
+
+### Get a Project's LLM Provider
+
+**Endpoint**: `GET /projects/:id/llm-provider`
+
+**Auth**: Bearer token (admin)
+
+**Description**: `{"project_id", "provider": {"id", "name", "enabled"}}`. `provider` is `null` when the project uses the server's providers.
+
+### Choose a Project's LLM Provider
+
+**Endpoint**: `PUT /projects/:id/llm-provider`
+
+**Auth**: Bearer token (admin)
+
+**Description**: Body `{"provider_id": "<id>"}`, or `{"provider_id": null}` for the server's providers. The field is required. An unknown or disabled provider is refused with `400`. See [One Project, One Provider](Configuration.md#one-project-one-provider).
+
 ### Test LLM Provider
 
 **Endpoint**: `POST /providers/llm/:id/test`
@@ -1222,7 +1321,7 @@ See [MCP Tools Reference](MCP-Tools-Reference.md) for complete tool documentatio
 
 **Auth**: Bearer token
 
-**Description**: Server-Sent Events stream for real-time updates. Emits job progress, indexing status, and system events.
+**Description**: Server-Sent Events stream for real-time updates. Emits job progress, indexing status, and system events filtered to the caller's project access. Unrestricted server admins receive `job:log` events, raw `job:failed` error text, `provider_name` on `provider:available` / `provider:unavailable` events, and raw `health:changed` messages unchanged. Non-admin users and restricted API tokens (project-scoped or read-only) do not receive `job:log`, get sanitised status code and general reason strings on `job:failed` and `health:changed`, and have `provider_name` omitted from provider availability events.
 
 **Response**: `text/event-stream`
 

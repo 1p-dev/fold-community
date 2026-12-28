@@ -30,6 +30,10 @@ pub struct LlmProviderRow {
     pub oauth_token_expires_at: Option<String>,
     pub oauth_scopes: Option<String>,
     pub config: String,
+    /// 1 when only projects that name this provider may use it. A column, not
+    /// a `config` key, because `config` is replaced whole by API edits and env
+    /// seeding, and losing this would put other projects on this account.
+    pub projects_only: i32,
     // Usage tracking
     pub request_count: i64,
     pub token_count: i64,
@@ -83,6 +87,9 @@ pub struct CreateLlmProvider {
     pub auth_type: String,
     pub api_key: Option<String>,
     pub config: JsonValue,
+    /// Serve only the projects that name this provider.
+    #[serde(default)]
+    pub projects_only: bool,
 }
 
 /// Input for updating an LLM provider.
@@ -95,6 +102,7 @@ pub struct UpdateLlmProvider {
     pub oauth_refresh_token: Option<String>,
     pub oauth_token_expires_at: Option<DateTime<Utc>>,
     pub config: Option<JsonValue>,
+    pub projects_only: Option<bool>,
 }
 
 // ============================================================================
@@ -264,8 +272,8 @@ pub async fn create_llm_provider(
 
     sqlx::query_as::<_, LlmProviderRow>(
         r#"
-        INSERT INTO llm_providers (id, name, enabled, priority, auth_type, api_key, config)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO llm_providers (id, name, enabled, priority, auth_type, api_key, config, projects_only)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         RETURNING *
         "#,
     )
@@ -276,6 +284,7 @@ pub async fn create_llm_provider(
     .bind(&input.auth_type)
     .bind(&input.api_key)
     .bind(&config_json)
+    .bind(input.projects_only)
     .fetch_one(pool)
     .await
     .map_err(|e| match e {
@@ -374,6 +383,11 @@ pub async fn update_llm_provider(
         bindings.push(serde_json::to_string(&config)?);
     }
 
+    if let Some(projects_only) = input.projects_only {
+        updates.push("projects_only = ?");
+        bindings.push(if projects_only { "1" } else { "0" }.to_string());
+    }
+
     if updates.is_empty() {
         return get_llm_provider(pool, id)
             .await?
@@ -408,11 +422,24 @@ pub async fn update_llm_provider_last_used(pool: &DbPool, id: &str) -> Result<()
 }
 
 /// Delete an LLM provider.
+///
+/// Refused with [`Error::Conflict`] while a project names it: those projects
+/// would otherwise move silently onto another account. The foreign key on
+/// `projects.llm_provider_id` enforces it; this only words the refusal.
 pub async fn delete_llm_provider(pool: &DbPool, id: &str) -> Result<()> {
     let result = sqlx::query("DELETE FROM llm_providers WHERE id = ?")
         .bind(id)
         .execute(pool)
-        .await?;
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref db_err) if db_err.is_foreign_key_violation() => {
+                Error::Conflict(
+                    "This LLM provider is chosen by one or more projects. Give them another provider first."
+                        .to_string(),
+                )
+            }
+            _ => Error::Database(e),
+        })?;
 
     if result.rows_affected() == 0 {
         return Err(Error::NotFound(format!("LLM provider not found: {}", id)));
@@ -421,7 +448,8 @@ pub async fn delete_llm_provider(pool: &DbPool, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Upsert an LLM provider (insert or update by name).
+/// Upsert an LLM provider (insert or update by name). An existing row keeps
+/// its `projects_only` setting.
 pub async fn upsert_llm_provider(
     pool: &DbPool,
     mut input: CreateLlmProvider,
@@ -804,6 +832,18 @@ pub async fn cleanup_expired_provider_oauth_states(pool: &DbPool) -> Result<u64>
 // Seed/Bootstrap Functions
 // ============================================================================
 
+/// True when `name` is a provider an admin reserved for chosen projects.
+///
+/// Startup matches the server's own credentials to rows by name. On such a row
+/// they would replace the account the admin chose, and the server's account
+/// would pay while every screen still showed the project's provider. So startup
+/// leaves these rows alone, whole.
+async fn is_projects_only_llm_provider(pool: &DbPool, name: &str) -> Result<bool> {
+    Ok(get_llm_provider_by_name(pool, name)
+        .await?
+        .is_some_and(|provider| provider.projects_only != 0))
+}
+
 /// Seed LLM providers from environment variables.
 /// This populates the database with providers from the current env config.
 pub async fn seed_llm_providers_from_env(
@@ -813,6 +853,9 @@ pub async fn seed_llm_providers_from_env(
     let mut results = Vec::new();
 
     for provider in providers {
+        if is_projects_only_llm_provider(pool, &provider.name).await? {
+            continue;
+        }
         let mut config = serde_json::json!({
             "model": provider.model,
             "endpoint": provider.base_url,
@@ -835,6 +878,7 @@ pub async fn seed_llm_providers_from_env(
                 auth_type: "api_key".to_string(),
                 api_key: Some(provider.api_key.clone()),
                 config,
+                projects_only: false,
             },
         )
         .await?;
@@ -1088,7 +1132,7 @@ pub async fn reconcile_llm_provider_keys_from_env(
             r#"
             UPDATE llm_providers
             SET api_key = ?, updated_at = datetime('now')
-            WHERE name = ? AND auth_type = 'api_key'
+            WHERE name = ? AND auth_type = 'api_key' AND projects_only = 0
               AND (api_key IS NULL OR api_key != ?)
             "#,
         )
@@ -1106,6 +1150,20 @@ pub async fn reconcile_llm_provider_keys_from_env(
         }
     }
     Ok(updated)
+}
+
+/// Refresh the Claude Code provider from this machine's credentials at startup,
+/// unless an admin reserved it for chosen projects. An admin's own token import
+/// calls [`seed_claudecode_provider_async`] and may still replace it.
+pub async fn seed_claudecode_provider_at_startup(
+    pool: &DbPool,
+    access_token: &str,
+    subscription_type: Option<&str>,
+) -> Result<()> {
+    if !is_projects_only_llm_provider(pool, "claudecode").await? {
+        seed_claudecode_provider_async(pool, access_token, subscription_type).await?;
+    }
+    Ok(())
 }
 
 /// Seed Claude Code provider from ~/.claude credentials.
@@ -1131,6 +1189,7 @@ pub async fn seed_claudecode_provider_async(
             auth_type: "oauth".to_string(),
             api_key: None,
             config,
+            projects_only: false,
         },
     )
     .await?;
@@ -1162,8 +1221,7 @@ pub async fn record_llm_provider_usage(pool: &DbPool, id: &str, tokens_used: i64
         UPDATE llm_providers
         SET request_count = request_count + 1,
             token_count = token_count + ?,
-            last_used_at = datetime('now'),
-            updated_at = datetime('now')
+            last_used_at = datetime('now')
         WHERE id = ?
         "#,
     )
@@ -1768,6 +1826,7 @@ mod tests {
                 "model": "gpt-4o-mini",
                 "endpoint": "https://api.openai.com/v1"
             }),
+            projects_only: false,
         };
 
         let provider = create_llm_provider(&pool, input).await.unwrap();
@@ -1796,6 +1855,7 @@ mod tests {
                 auth_type: "api_key".to_string(),
                 api_key: None,
                 config: serde_json::json!({}),
+                projects_only: false,
             },
         )
         .await
@@ -1811,6 +1871,7 @@ mod tests {
                 auth_type: "api_key".to_string(),
                 api_key: None,
                 config: serde_json::json!({}),
+                projects_only: false,
             },
         )
         .await
@@ -1832,6 +1893,7 @@ mod tests {
             auth_type: "api_key".to_string(),
             api_key: Some("key-1".to_string()),
             config: serde_json::json!({"model": "claude-3-5-haiku"}),
+            projects_only: false,
         };
 
         // First insert
@@ -1846,6 +1908,7 @@ mod tests {
             auth_type: "api_key".to_string(),
             api_key: Some("key-2".to_string()),
             config: serde_json::json!({"model": "claude-3-5-sonnet"}),
+            projects_only: false,
         };
 
         let p2 = upsert_llm_provider(&pool, input2).await.unwrap();
@@ -1886,5 +1949,167 @@ mod tests {
             .await
             .unwrap();
         assert!(deleted.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_provider_named_by_a_project_cannot_be_deleted() {
+        let pool = setup_test_db().await;
+        sqlx::query(
+            "INSERT INTO projects (id, slug, name, provider, root_path) VALUES ('p', 'p', 'P', 'local', '/tmp/p')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let provider = create_llm_provider(
+            &pool,
+            CreateLlmProvider {
+                name: "own".to_string(),
+                enabled: true,
+                priority: 1,
+                auth_type: "api_key".to_string(),
+                api_key: Some("key".to_string()),
+                config: serde_json::json!({"provider_type": "openai_compat"}),
+                projects_only: true,
+            },
+        )
+        .await
+        .unwrap();
+        crate::db::set_project_llm_provider_id(&pool, "p", Some(&provider.id))
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            delete_llm_provider(&pool, &provider.id).await.unwrap_err(),
+            Error::Conflict(_)
+        ));
+        assert_eq!(
+            crate::db::get_project_llm_provider_id(&pool, "p")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(provider.id.as_str()),
+            "a refused delete leaves the project's choice alone"
+        );
+
+        crate::db::set_project_llm_provider_id(&pool, "p", None)
+            .await
+            .unwrap();
+        delete_llm_provider(&pool, &provider.id).await.unwrap();
+    }
+
+    /// Startup matches the server's own credentials to rows by name. A row
+    /// reserved for chosen projects may carry the same name with another
+    /// account's key, and must come out of startup exactly as it went in.
+    #[tokio::test]
+    async fn startup_never_touches_a_projects_only_provider() {
+        let env = |name: &str| crate::config::LlmProvider {
+            name: name.to_string(),
+            provider_type: None,
+            base_url: "https://server.example/v1".to_string(),
+            model: "server-model".to_string(),
+            api_key: "server-key".to_string(),
+            priority: 1,
+            extra_headers: None,
+        };
+        for enabled in [true, false] {
+            let pool = setup_test_db().await;
+            let mut before = Vec::new();
+            for name in ["openai", "claudecode"] {
+                let row = create_llm_provider(
+                    &pool,
+                    CreateLlmProvider {
+                        name: name.to_string(),
+                        enabled,
+                        priority: 7,
+                        auth_type: "api_key".to_string(),
+                        api_key: Some("project-key".to_string()),
+                        config: serde_json::json!({"model": "project-model"}),
+                        projects_only: true,
+                    },
+                )
+                .await
+                .unwrap();
+                before.push(serde_json::to_value(row).unwrap());
+            }
+
+            let env_providers = [env("openai"), env("anthropic")];
+            assert_eq!(
+                reconcile_llm_provider_keys_from_env(&pool, &env_providers)
+                    .await
+                    .unwrap(),
+                0
+            );
+            let seeded = seed_llm_providers_from_env(&pool, &env_providers)
+                .await
+                .unwrap();
+            assert_eq!(seeded.len(), 1, "the server's other providers still seed");
+            assert_eq!(seeded[0].name, "anthropic");
+            seed_claudecode_provider_at_startup(&pool, "server-token", None)
+                .await
+                .unwrap();
+
+            for row in before {
+                let id = row["id"].as_str().unwrap();
+                let after = get_llm_provider(&pool, id).await.unwrap().unwrap();
+                assert_eq!(serde_json::to_value(after).unwrap(), row);
+            }
+        }
+    }
+
+    /// The other side: rows of the server's own still follow the environment,
+    /// and an admin's token import still reaches a reserved row.
+    #[tokio::test]
+    async fn startup_still_updates_the_servers_own_providers() {
+        let pool = setup_test_db().await;
+        let input = CreateLlmProvider {
+            name: "openai".to_string(),
+            enabled: true,
+            priority: 1,
+            auth_type: "api_key".to_string(),
+            api_key: Some("old-key".to_string()),
+            config: serde_json::json!({}),
+            projects_only: false,
+        };
+        let row = create_llm_provider(&pool, input).await.unwrap();
+        let env = crate::config::LlmProvider {
+            name: "openai".to_string(),
+            provider_type: None,
+            base_url: "https://server.example/v1".to_string(),
+            model: "m".to_string(),
+            api_key: "new-key".to_string(),
+            priority: 1,
+            extra_headers: None,
+        };
+        assert_eq!(
+            reconcile_llm_provider_keys_from_env(&pool, &[env])
+                .await
+                .unwrap(),
+            1
+        );
+        let after = get_llm_provider(&pool, &row.id).await.unwrap().unwrap();
+        assert_eq!(after.api_key.as_deref(), Some("new-key"));
+
+        seed_claudecode_provider_at_startup(&pool, "first", None)
+            .await
+            .unwrap();
+        let claudecode = get_llm_provider_by_name(&pool, "claudecode")
+            .await
+            .unwrap()
+            .unwrap();
+        update_llm_provider(
+            &pool,
+            &claudecode.id,
+            UpdateLlmProvider {
+                projects_only: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let imported = seed_claudecode_provider_async(&pool, "imported", None)
+            .await
+            .unwrap();
+        assert_eq!(imported.oauth_access_token.as_deref(), Some("imported"));
+        assert_eq!(imported.projects_only, 1);
     }
 }

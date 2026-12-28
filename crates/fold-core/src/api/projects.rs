@@ -12,6 +12,8 @@
 //! - DELETE /projects/:id/pause - Resume project work
 //! - GET /projects/:id/health - Get fast project health, including index health
 //! - POST /projects/:id/files/skipped - Record client-reported skipped files
+//! - GET /projects/:id/llm-provider - Get the LLM provider the project uses (admin)
+//! - PUT /projects/:id/llm-provider - Choose the LLM provider the project uses (admin)
 //! - GET /projects/:id/token-usage - Get daily project token usage
 //! - GET /projects/:id/jobs/:job_id/token-usage - Get durable usage for one job
 
@@ -345,6 +347,16 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .layer(middleware::from_fn(require_admin))
         .layer(auth_layer.clone());
 
+    // Which LLM provider a project uses decides whose account pays, and names
+    // the server's providers: admin-only, not for project members.
+    let admin_routes = Router::new()
+        .route(
+            "/:id/llm-provider",
+            get(get_project_llm_provider).put(set_project_llm_provider),
+        )
+        .layer(middleware::from_fn(require_admin))
+        .layer(auth_layer.clone());
+
     // Project-scoped read routes
     let read_routes = Router::new()
         .route("/:id", get(get_project))
@@ -390,6 +402,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
 
     collection_read
         .merge(collection_create)
+        .merge(admin_routes)
         .merge(read_routes)
         .merge(write_routes)
 }
@@ -683,7 +696,7 @@ pub(crate) async fn setup_project_post_creation_with_options(
             &state,
             crate::services::IndexPath::PatternChange,
             crate::services::ProviderNeeds::EmbeddingAndLlm,
-            &project.slug,
+            &project,
             "project creation",
         )
         .await;
@@ -1106,8 +1119,8 @@ pub struct UnindexedFilesPage {
 /// Deliberately carries no error or last_error text: raw job errors can
 /// embed provider detail, credentials included, and this endpoint is
 /// readable by every project member. Failure is signalled by the status
-/// string and the failed count only; the full error stays on the job
-/// endpoints with their own access rules.
+/// string and the failed count only; full error text stays admin-only on
+/// the job endpoints (sanitised for non-admin members).
 #[derive(Debug, Serialize)]
 pub struct IndexJobSummary {
     pub id: String,
@@ -1222,8 +1235,8 @@ pub struct ProjectStatusResponse {
 /// [`IndexJobSummary`]): raw job errors can embed provider detail,
 /// credentials included, and this endpoint is readable by every project
 /// member. Failure is signalled by the status string and the failed
-/// count; the full error stays on the job endpoints with their own
-/// access rules. `result` is safe: it is the structured
+/// count; full error text stays admin-only on the job endpoints
+/// (sanitised for non-admin members). `result` is safe: it is the structured
 /// `HealProjectReport` counts, never provider output.
 #[derive(Debug, Serialize)]
 pub struct ProjectHealStatus {
@@ -1361,8 +1374,9 @@ pub struct JobTypeCounts {
 /// Deliberately carries no error text (issue #47, same rule as
 /// [`IndexJobSummary`]): raw job errors can embed provider detail,
 /// credentials included, and the status endpoint is readable by every
-/// project member. Failure is signalled by the status string; the full
-/// error stays on the job endpoints with their own access rules.
+/// project member. Failure is signalled by the status string; full
+/// error text stays admin-only on the job endpoints (sanitised for
+/// non-admin members).
 #[derive(Debug, Serialize)]
 pub struct RecentJob {
     pub id: String,
@@ -1698,15 +1712,25 @@ fn project_health_description(status: ProjectHealthStatus) -> &'static str {
 }
 
 /// Format the LLM-unavailable health message. When every credentialed LLM
-/// provider is deferred by an upstream 429 Retry-After, show the deferral
-/// expiry time and provider name; otherwise return the generic description.
-fn llm_unavailable_description(deferral: Option<&crate::services::LlmDeferralInfo>) -> String {
+/// provider is deferred by an upstream 429 Retry-After, unrestricted admins
+/// see the deferral expiry time and provider name; non-admins and restricted
+/// tokens see the expiry time, status code, and general reason without naming
+/// any provider.
+fn llm_unavailable_description(
+    deferral: Option<&crate::services::LlmDeferralInfo>,
+    include_provider_name: bool,
+) -> String {
     match deferral {
-        Some(info) => format!(
+        Some(info) if include_provider_name => format!(
             "deferred until {}, reason 429 from {}",
             info.until
                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             info.provider
+        ),
+        Some(info) => format!(
+            "deferred until {}, reason 429 (rate limited)",
+            info.until
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
         ),
         None => project_health_description(ProjectHealthStatus::LlmNotAvailable).to_string(),
     }
@@ -1963,8 +1987,13 @@ async fn get_project_job_token_usage(
 async fn get_project_health(
     State(state): State<AppState>,
     Extension(access): Extension<ProjectAccessContext>,
+    token_auth: Option<Extension<crate::middleware::AuthContext>>,
     Query(query): Query<ProjectHealthQuery>,
 ) -> Result<Json<ProjectHealthResponse>> {
+    let include_provider_name = super::status::caller_sees_raw_provider_detail(
+        access.user_role == "admin",
+        token_auth.as_ref().map(|extension| &extension.0),
+    );
     let checked_at = Utc::now();
     let include_usage = query.include_usage
         || query.from.is_some()
@@ -1989,8 +2018,14 @@ async fn get_project_health(
             get_optional_project_token_usage(&state.db, &access.project_id, usage_range),
         )
     };
-    let provider_checks =
-        async { tokio::join!(state.llm.is_available(), state.embeddings.has_providers()) };
+    // The project's own route: another provider's outage says nothing here.
+    let llm_route = state.llm.route_for_project(&access.project_id).await;
+    let provider_checks = async {
+        tokio::join!(
+            state.llm.is_available_on(&llm_route),
+            state.embeddings.has_providers()
+        )
+    };
     let files_limit = query
         .files_limit
         .unwrap_or(UNINDEXED_FILES_DEFAULT_LIMIT)
@@ -2024,7 +2059,7 @@ async fn get_project_health(
         });
     }
     let llm_deferral = if !llm_available {
-        state.llm.active_deferral().await
+        state.llm.active_deferral_on(&llm_route).await
     } else {
         None
     };
@@ -2032,7 +2067,7 @@ async fn get_project_health(
     if !llm_available {
         issues.push(ProjectHealthIssue {
             status: ProjectHealthStatus::LlmNotAvailable,
-            description: llm_unavailable_description(llm_deferral.as_ref()),
+            description: llm_unavailable_description(llm_deferral.as_ref(), include_provider_name),
         });
     }
     if !semantic_available {
@@ -2124,7 +2159,7 @@ async fn get_project_health(
     };
 
     let description = if status == ProjectHealthStatus::LlmNotAvailable {
-        llm_unavailable_description(llm_deferral.as_ref())
+        llm_unavailable_description(llm_deferral.as_ref(), include_provider_name)
     } else {
         project_health_description(status).into()
     };
@@ -2734,7 +2769,7 @@ async fn update_project(
             &state,
             crate::services::IndexPath::PatternChange,
             crate::services::ProviderNeeds::EmbeddingAndLlm,
-            &project.slug,
+            &project,
             reason,
         )
         .await;
@@ -2809,6 +2844,105 @@ async fn update_project(
         max_file_bytes,
         created_at: parse_datetime(&project.created_at),
         updated_at: parse_datetime(&project.updated_at),
+    }))
+}
+
+/// Request to choose a project's LLM provider.
+#[derive(Debug, Deserialize)]
+pub struct SetProjectLlmProviderRequest {
+    /// Provider ID, or null to return to the server's default providers.
+    /// Required: a body without it is refused, so a mistyped field can't move
+    /// the project to another account.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub provider_id: Option<String>,
+}
+
+/// The LLM provider a project uses.
+#[derive(Debug, Serialize)]
+pub struct ProjectLlmProviderResponse {
+    pub project_id: String,
+    /// Null when the project uses the server's default providers.
+    pub provider: Option<ProjectLlmProvider>,
+}
+
+/// A provider as shown on a project: never its key or config.
+#[derive(Debug, Serialize)]
+pub struct ProjectLlmProvider {
+    pub id: String,
+    pub name: String,
+    /// False means the project's LLM work waits: it never falls back.
+    pub enabled: bool,
+}
+
+/// Get the LLM provider a project uses.
+///
+/// GET /projects/:id/llm-provider
+#[axum::debug_handler]
+async fn get_project_llm_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ProjectLlmProviderResponse>> {
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
+    let provider = match crate::db::get_project_llm_provider_id(&state.db, &project.id).await? {
+        Some(provider_id) => crate::db::get_llm_provider(&state.db, &provider_id).await?,
+        None => None,
+    };
+    Ok(Json(ProjectLlmProviderResponse {
+        project_id: project.id,
+        provider: provider.map(|provider| ProjectLlmProvider {
+            enabled: provider.is_enabled(),
+            id: provider.id,
+            name: provider.name,
+        }),
+    }))
+}
+
+/// Choose the LLM provider a project uses, or return it to the server default.
+///
+/// PUT /projects/:id/llm-provider
+///
+/// Applies to the project's next LLM call. A call already under way finishes
+/// on the provider it started with.
+#[axum::debug_handler]
+async fn set_project_llm_provider(
+    State(state): State<AppState>,
+    Extension(user): Extension<crate::middleware::AuthUser>,
+    Path(id): Path<String>,
+    Json(request): Json<SetProjectLlmProviderRequest>,
+) -> Result<Json<ProjectLlmProviderResponse>> {
+    let project = crate::db::get_project_by_id_or_slug(&state.db, &id).await?;
+    let provider = match request.provider_id.as_deref() {
+        Some(provider_id) => {
+            let provider = crate::db::get_llm_provider(&state.db, provider_id)
+                .await?
+                .ok_or_else(|| {
+                    Error::Validation(format!("LLM provider not found: {provider_id}"))
+                })?;
+            if !provider.is_enabled() {
+                return Err(Error::Validation(format!(
+                    "LLM provider '{}' is disabled. Enable it before giving it to a project.",
+                    provider.name
+                )));
+            }
+            Some(provider)
+        }
+        None => None,
+    };
+    let provider_id = provider.as_ref().map(|provider| provider.id.as_str());
+    crate::db::set_project_llm_provider_id(&state.db, &project.id, provider_id).await?;
+    info!(
+        project_id = %project.id,
+        provider_id = provider_id.unwrap_or("server default"),
+        user_id = %user.user_id,
+        "Changed the project's LLM provider"
+    );
+    Ok(Json(ProjectLlmProviderResponse {
+        project_id: project.id,
+        provider: provider.map(|provider| ProjectLlmProvider {
+            enabled: true,
+            id: provider.id,
+            name: provider.name,
+        }),
     }))
 }
 
@@ -4358,13 +4492,14 @@ async fn guard_advisory(
     state: &AppState,
     path: crate::services::IndexPath,
     needs: crate::services::ProviderNeeds,
-    project_slug: &str,
+    project: &crate::db::Project,
     trigger: &str,
 ) -> Option<String> {
-    let note = state.index_guard.advise(needs).await?;
+    let route = state.llm.route_for_project(&project.id).await;
+    let note = state.index_guard.advise(needs, &route).await?;
     warn!(
         path = path.as_str(),
-        project = project_slug,
+        project = %project.slug,
         trigger,
         code = note.code.as_str(),
         "Operator-requested indexing proceeds while a provider is failing: {}",
@@ -4398,7 +4533,7 @@ async fn heal_project(
         &state,
         crate::services::IndexPath::HealJob,
         crate::services::ProviderNeeds::Embedding,
-        &project.slug,
+        &project,
         "heal requested",
     )
     .await;
@@ -4544,7 +4679,7 @@ async fn reindex_project(
         &state,
         crate::services::IndexPath::PatternChange,
         crate::services::ProviderNeeds::EmbeddingAndLlm,
-        &project.slug,
+        &project,
         if force { "force reindex" } else { "reindex" },
     )
     .await
@@ -4563,7 +4698,7 @@ async fn reindex_project(
 ///
 /// POST /projects/:id/sync
 ///
-/// For remote providers: fetches new commits and queues indexing.
+/// For remote providers: queues a walk of the files and a commit sync.
 /// For local providers: triggers a file scan.
 #[axum::debug_handler]
 async fn sync_project(
@@ -4579,7 +4714,7 @@ async fn sync_project(
             let job_id = crate::models::new_id();
             let admission = crate::db::admit_project_work(
                 &state.db,
-                crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::IndexRepo)
+                crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::ReindexRepo)
                     .with_project(&project.id),
                 crate::db::DeferredWorkIntent::file_changes(),
             )
@@ -4638,13 +4773,16 @@ async fn sync_project(
             }))
         }
         "github" | "gitlab" => {
-            // Queue a file index job; the worker pulls the repo and indexes
-            // changed files. Commit memories are handled by the SyncCommits
-            // job, which tracks its own cursor (projects.sync_cursor).
+            // Queue a walk without force: the worker pulls the repo, indexes
+            // the files whose content changed and removes the deleted ones.
+            // An IndexRepo job only reads the files named in its payload, and
+            // a sync has none to name. Commit memories are handled by the
+            // SyncCommits job, which tracks its own cursor
+            // (projects.sync_cursor).
             let job_id = crate::models::new_id();
             let admission = crate::db::admit_project_work(
                 &state.db,
-                crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::IndexRepo)
+                crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::ReindexRepo)
                     .with_project(&project.id),
                 crate::db::DeferredWorkIntent::file_changes(),
             )
@@ -4795,20 +4933,24 @@ async fn notify_changes(
 
     let job_id = crate::models::new_id();
 
-    // If no specific files provided, queue a full scan (IndexRepo without file list)
-    let payload = if body.changed.is_empty() && body.removed.is_empty() {
-        None
+    // With no files named, queue a walk: an IndexRepo job only reads the files
+    // in its payload.
+    let (job_type, payload) = if body.changed.is_empty() && body.removed.is_empty() {
+        (crate::db::JobType::ReindexRepo, None)
     } else {
-        Some(serde_json::json!({
-            "files": body.changed,
-            "removed": body.removed,
-        }))
+        (
+            crate::db::JobType::IndexRepo,
+            Some(serde_json::json!({
+                "files": body.changed,
+                "removed": body.removed,
+            })),
+        )
     };
 
     let total_items = body.changed.len() + body.removed.len();
 
-    let mut create_job = crate::db::CreateJob::new(job_id.clone(), crate::db::JobType::IndexRepo)
-        .with_project(&project.id);
+    let mut create_job =
+        crate::db::CreateJob::new(job_id.clone(), job_type).with_project(&project.id);
 
     if let Some(payload) = payload {
         create_job = create_job.with_payload(payload);
@@ -6254,18 +6396,26 @@ mod tests {
     }
 
     #[test]
-    fn deferred_llm_health_description_shows_expiry_and_provider() {
+    fn deferred_llm_health_description_shows_expiry_and_provider_for_admins_only() {
         let until = Utc.with_ymd_and_hms(2026, 12, 20, 16, 30, 0).unwrap();
         let deferral = crate::services::LlmDeferralInfo {
             provider: "gateway".to_string(),
             until,
         };
         assert_eq!(
-            llm_unavailable_description(Some(&deferral)),
+            llm_unavailable_description(Some(&deferral), true),
             "deferred until 2026-12-20T16:30:00Z, reason 429 from gateway"
         );
         assert_eq!(
-            llm_unavailable_description(None),
+            llm_unavailable_description(Some(&deferral), false),
+            "deferred until 2026-12-20T16:30:00Z, reason 429 (rate limited)"
+        );
+        assert_eq!(
+            llm_unavailable_description(None, true),
+            "The language service is unavailable, so indexing cannot continue."
+        );
+        assert_eq!(
+            llm_unavailable_description(None, false),
             "The language service is unavailable, so indexing cannot continue."
         );
     }

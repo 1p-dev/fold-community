@@ -774,17 +774,43 @@ pub async fn resume_project(pool: &DbPool, project_id: &str) -> Result<ProjectRe
         .map(|(result, _)| result)
 }
 
-/// Resume expired timed pauses. This is idempotent across concurrent workers.
-pub async fn resume_due_projects(pool: &DbPool, limit: i64) -> Result<Vec<ProjectResumeResult>> {
+/// The LLM providers named by projects whose timed pause has expired. Projects
+/// on the server's default providers aren't listed.
+pub async fn list_due_project_llm_providers(pool: &DbPool) -> Result<Vec<String>> {
+    sqlx::query_scalar(
+        r#"
+        SELECT DISTINCT projects.llm_provider_id
+        FROM project_runtime_state AS runtime
+        JOIN projects ON projects.id = runtime.project_id
+        WHERE runtime.paused_at IS NOT NULL AND runtime.paused_until IS NOT NULL
+          AND julianday(runtime.paused_until) <= julianday('now')
+          AND projects.llm_provider_id IS NOT NULL
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(Error::Database)
+}
+
+/// Resume expired timed pauses of the projects on one LLM provider (`None` for
+/// the server's default). This is idempotent across concurrent workers.
+pub async fn resume_due_projects(
+    pool: &DbPool,
+    llm_provider_id: Option<&str>,
+    limit: i64,
+) -> Result<Vec<ProjectResumeResult>> {
     let project_ids: Vec<String> = sqlx::query_scalar(
         r#"
         SELECT project_id FROM project_runtime_state
         WHERE paused_at IS NOT NULL AND paused_until IS NOT NULL
           AND julianday(paused_until) <= julianday('now')
+          AND (SELECT llm_provider_id FROM projects
+               WHERE projects.id = project_runtime_state.project_id) IS ?
         ORDER BY paused_until ASC
         LIMIT ?
         "#,
     )
+    .bind(llm_provider_id)
     .bind(limit.max(1))
     .fetch_all(pool)
     .await?;
@@ -1152,7 +1178,7 @@ mod tests {
         .unwrap();
         tokio::time::sleep(Duration::from_millis(60)).await;
 
-        let resumed = resume_due_projects(&pool, 10).await.unwrap();
+        let resumed = resume_due_projects(&pool, None, 10).await.unwrap();
         assert_eq!(resumed.len(), 1);
         assert_eq!(resumed[0].queued_jobs.len(), 1);
         assert!(claim_job(&pool, "worker-1").await.unwrap().is_some());
@@ -1180,7 +1206,7 @@ mod tests {
             paused.blocked_reason.as_deref(),
             Some(PROJECT_PAUSED_REASON)
         );
-        assert_eq!(resume_paused_jobs(&pool).await.unwrap(), 0);
+        assert_eq!(resume_paused_jobs(&pool, None).await.unwrap(), 0);
         assert_eq!(
             super::super::jobs::get_job(&pool, &running.id)
                 .await
@@ -1212,12 +1238,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(resume_paused_jobs(&pool).await.unwrap(), 0);
+        assert_eq!(resume_paused_jobs(&pool, None).await.unwrap(), 0);
         let held = get_job(&pool, &running.id).await.unwrap();
         assert_eq!(held.status, "paused");
         assert_eq!(held.blocked_reason.as_deref(), Some(PROJECT_PAUSED_REASON));
         // A second recovery leaves it where it is.
-        assert_eq!(resume_paused_jobs(&pool).await.unwrap(), 0);
+        assert_eq!(resume_paused_jobs(&pool, None).await.unwrap(), 0);
         assert!(claim_job(&pool, "worker-1").await.unwrap().is_none());
 
         let resumed = resume_project(&pool, "project-1").await.unwrap();
@@ -1243,7 +1269,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert_eq!(resume_paused_jobs(&pool).await.unwrap(), 1);
+        assert_eq!(resume_paused_jobs(&pool, None).await.unwrap(), 1);
         let job = get_job(&pool, &running.id).await.unwrap();
         assert_eq!(job.status, "pending");
         assert_eq!(job.blocked_reason, None);
@@ -1444,5 +1470,86 @@ mod tests {
         resume_project(&pool, "project-1").await.unwrap();
         let job = get_job(&pool, "commit-10").await.unwrap();
         assert!(payload_from_job(&job).get("limit").is_none());
+    }
+
+    #[tokio::test]
+    async fn each_llm_provider_resumes_only_its_own_projects() {
+        let pool = setup().await;
+        sqlx::query(
+            "INSERT INTO projects (id, slug, name, provider, root_path) VALUES ('project-own', 'project-own', 'Own', 'local', '/tmp/own')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO llm_providers (id, name) VALUES ('own-id', 'own')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        super::super::set_project_llm_provider_id(&pool, "project-own", Some("own-id"))
+            .await
+            .unwrap();
+        for (job, project) in [("job-default", "project-1"), ("job-own", "project-own")] {
+            sqlx::query(
+                "INSERT INTO jobs (id, type, status, project_id, blocked_reason) VALUES (?, 'index_repo', 'paused', ?, 'provider_unavailable')",
+            )
+            .bind(job)
+            .bind(project)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let status = |id: &'static str| {
+            let pool = pool.clone();
+            async move { get_job(&pool, id).await.unwrap().status }
+        };
+
+        assert_eq!(
+            super::super::list_paused_job_llm_providers(&pool)
+                .await
+                .unwrap(),
+            vec!["own-id".to_string()]
+        );
+        assert_eq!(resume_paused_jobs(&pool, None).await.unwrap(), 1);
+        assert_eq!(status("job-default").await, "pending");
+        assert_eq!(status("job-own").await, "paused");
+        assert_eq!(
+            super::super::resume_one_paused_job(&pool, None)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            super::super::resume_one_paused_job(&pool, Some("own-id"))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(status("job-own").await, "pending");
+
+        // Expired timed pauses follow the same rule.
+        for project in ["project-1", "project-own"] {
+            set_project_pause(&pool, project, None, None).await.unwrap();
+        }
+        sqlx::query("UPDATE project_runtime_state SET paused_until = datetime('now', '-1 minute')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            list_due_project_llm_providers(&pool).await.unwrap(),
+            vec!["own-id".to_string()]
+        );
+        assert_eq!(resume_due_projects(&pool, None, 10).await.unwrap().len(), 1);
+        assert_eq!(
+            list_due_project_llm_providers(&pool).await.unwrap(),
+            vec!["own-id".to_string()],
+            "the default's sweep leaves the other provider's project paused"
+        );
+        assert_eq!(
+            resume_due_projects(&pool, Some("own-id"), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

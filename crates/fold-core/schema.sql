@@ -59,6 +59,11 @@ CREATE TABLE IF NOT EXISTS projects (
     decay_strength_floor REAL,        -- recency curve floor (0=unbounded decay, 1=no decay)
     max_file_bytes INTEGER,           -- per-project index size cap (NULL = server default)
 
+    -- LLM provider that pays for this project's calls (NULL = server default).
+    -- No ON DELETE action: deleting a provider a project names must fail, never
+    -- move the project onto another account.
+    llm_provider_id TEXT REFERENCES llm_providers(id),
+
     -- Grouping
     project_group TEXT,               -- optional label for grouping projects
 
@@ -183,6 +188,7 @@ CREATE TABLE IF NOT EXISTS project_token_usage_events (
     operation_kind TEXT NOT NULL DEFAULT 'other'
         CHECK (operation_kind IN ('indexing', 'search', 'other')),
     job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+    llm_provider_id TEXT,             -- which LLM provider was paid (kept after the provider is deleted)
     input_tokens INTEGER NOT NULL CHECK (input_tokens >= 0),
     output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
     total_tokens INTEGER NOT NULL CHECK (total_tokens >= 0),
@@ -265,6 +271,8 @@ CREATE INDEX IF NOT EXISTS idx_jobs_project ON jobs(project_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_project_status ON jobs(project_id, status);
 CREATE INDEX IF NOT EXISTS idx_jobs_project_status_completed_at
     ON jobs(project_id, status, completed_at);
+-- Finds finished jobs past their retention age without reading the table.
+CREATE INDEX IF NOT EXISTS idx_jobs_status_completed_at ON jobs(status, completed_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_priority ON jobs(priority, created_at);
 
 -- Safe-boundary checkpoints let force jobs resume without repeating provider work.
@@ -375,6 +383,7 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     token_hash TEXT NOT NULL UNIQUE,
     token_prefix TEXT NOT NULL,
     project_ids TEXT NOT NULL,        -- JSON array
+    read_only INTEGER NOT NULL DEFAULT 0, -- 1 = the token can read but not change anything
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     last_used TEXT,
     expires_at TEXT,
@@ -479,6 +488,7 @@ CREATE TABLE IF NOT EXISTS llm_providers (
     oauth_token_expires_at TEXT,
     oauth_scopes TEXT,
     config TEXT,                      -- JSON config
+    projects_only INTEGER NOT NULL DEFAULT 0,   -- 1 = serves only projects that name it
     request_count INTEGER NOT NULL DEFAULT 0,
     token_count INTEGER NOT NULL DEFAULT 0,
     error_count INTEGER NOT NULL DEFAULT 0,

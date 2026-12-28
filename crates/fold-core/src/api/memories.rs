@@ -17,7 +17,7 @@ use axum::{
     http::{header, StatusCode},
     middleware,
     response::Response,
-    routing::{get, post},
+    routing::{get, post, put},
     Extension, Json, Router,
 };
 use chrono::{DateTime, Utc};
@@ -35,23 +35,25 @@ use crate::{AppState, Error, Result};
 
 /// Build memory routes (project-scoped).
 pub fn routes(state: AppState) -> Router<AppState> {
-    Router::new()
-        // Read operations (list, search, context, source file download)
+    // Two routers, not one chain: a layer covers every route added before it,
+    // so layering write access on the same router would close the reads to
+    // viewers as well.
+    let read = Router::new()
+        .route("/", get(list_memories))
         .route("/search", post(search_memories))
         .route("/context/:memory_id", get(get_context))
+        .route("/:memory_id", get(get_memory))
         .route("/:memory_id/source", get(download_source_file))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_project_read,
-        ))
-        // Write operations (create, update, delete, flush)
-        .route("/", get(list_memories).post(create_memory))
-        .route(
-            "/:memory_id",
-            get(get_memory).put(update_memory).delete(delete_memory),
-        )
+        ));
+    let write = Router::new()
+        .route("/", post(create_memory))
+        .route("/:memory_id", put(update_memory).delete(delete_memory))
         .route("/flush", post(flush_memories))
-        .layer(middleware::from_fn_with_state(state, require_project_write))
+        .layer(middleware::from_fn_with_state(state, require_project_write));
+    read.merge(write)
 }
 
 /// Build global memory routes (cross-project).
@@ -449,6 +451,85 @@ fn memory_to_response_from_model(memory: crate::models::Memory) -> MemoryRespons
     }
 }
 
+/// Sanitise stored marker `metadata.error` text for non-admin callers and
+/// restricted tokens so legacy or fallback failure markers returned on memory
+/// endpoints cannot leak provider names, upstream bodies, credentials, or host
+/// paths. Unrestricted global admins keep the stored metadata verbatim.
+fn sanitise_marker_metadata(metadata: &mut serde_json::Value, root_path: Option<&str>) {
+    let Some(obj) = metadata.as_object_mut() else {
+        return;
+    };
+    let is_unreadable = obj.get("unreadable").and_then(|v| v.as_bool()) == Some(true);
+    let is_index_failed = obj.get("index_failed").and_then(|v| v.as_bool()) == Some(true)
+        || obj.get("summary_failed").and_then(|v| v.as_bool()) == Some(true)
+        || obj.get("embedding_failed").and_then(|v| v.as_bool()) == Some(true);
+    if !is_unreadable && !is_index_failed {
+        return;
+    }
+    let failure_stage = obj
+        .get("failure_stage")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let inferred_stage = failure_stage.as_deref().or_else(|| {
+        if obj.get("summary_failed").and_then(|v| v.as_bool()) == Some(true) {
+            Some("summary")
+        } else if obj.get("embedding_failed").and_then(|v| v.as_bool()) == Some(true) {
+            Some("embedding")
+        } else {
+            None
+        }
+    });
+    let Some(raw_error) = obj
+        .get("error")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let clean = if is_unreadable && !is_index_failed {
+        db::sanitise_health_row_error(&raw_error, "unreadable", None, root_path)
+    } else {
+        match inferred_stage {
+            Some("summary") => db::sanitise_llm_status_error(&raw_error),
+            Some("embedding") => db::sanitise_embedding_status_error(&raw_error),
+            Some("vector_store") => "Vector store error".to_string(),
+            Some("storage") => "Storage error".to_string(),
+            _ => db::sanitise_job_error(&raw_error, root_path),
+        }
+    };
+    obj.insert("error".to_string(), serde_json::Value::String(clean));
+}
+
+fn memory_to_response_for_caller(
+    memory: db::Memory,
+    show_raw_provider: bool,
+    root_path: Option<&str>,
+) -> MemoryResponse {
+    let mut response = memory_to_response(memory);
+    if !show_raw_provider {
+        sanitise_marker_metadata(&mut response.metadata, root_path);
+    }
+    response
+}
+
+fn memory_to_response_from_model_for_caller(
+    memory: crate::models::Memory,
+    show_raw_provider: bool,
+    root_path: Option<&str>,
+) -> MemoryResponse {
+    let mut response = memory_to_response_from_model(memory);
+    if !show_raw_provider {
+        sanitise_marker_metadata(&mut response.metadata, root_path);
+    }
+    response
+}
+
+fn caller_sees_raw_memory_errors(token_auth: Option<&Extension<AuthContext>>) -> bool {
+    token_auth.is_some_and(|ext| {
+        super::status::caller_sees_raw_provider_detail(ext.0.is_admin, Some(&ext.0))
+    })
+}
+
 // ============================================================================
 // Handlers
 // ============================================================================
@@ -460,8 +541,10 @@ fn memory_to_response_from_model(memory: crate::models::Memory) -> MemoryRespons
 async fn list_memories(
     State(state): State<AppState>,
     Path(path): Path<ProjectPath>,
+    token_auth: Option<Extension<AuthContext>>,
     Query(query): Query<ListMemoriesQuery>,
 ) -> Result<Json<ListMemoriesResponse>> {
+    let show_raw_provider = caller_sees_raw_memory_errors(token_auth.as_ref());
     // Resolve project by ID or slug
     let project = db::get_project_by_id_or_slug(&state.db, &path.project_id).await?;
 
@@ -543,8 +626,10 @@ async fn list_memories(
     let total = db::count_project_memories(&state.db, &project.id).await? as u32;
 
     // Convert to response
-    let memory_responses: Vec<MemoryResponse> =
-        memories.into_iter().map(memory_to_response).collect();
+    let memory_responses: Vec<MemoryResponse> = memories
+        .into_iter()
+        .map(|m| memory_to_response_for_caller(m, show_raw_provider, Some(&project.root_path)))
+        .collect();
 
     Ok(Json(ListMemoriesResponse {
         memories: memory_responses,
@@ -612,7 +697,9 @@ async fn create_memory(
 async fn get_memory(
     State(state): State<AppState>,
     Path(path): Path<MemoryPath>,
+    token_auth: Option<Extension<AuthContext>>,
 ) -> Result<Json<MemoryResponse>> {
+    let show_raw_provider = caller_sees_raw_memory_errors(token_auth.as_ref());
     // Resolve project (to validate it exists and user has access)
     let project = db::get_project_by_id_or_slug(&state.db, &path.project_id).await?;
 
@@ -635,7 +722,11 @@ async fn get_memory(
         })
         .collect();
 
-    let mut response = memory_to_response_from_model(memory);
+    let mut response = memory_to_response_from_model_for_caller(
+        memory,
+        show_raw_provider,
+        Some(&project.root_path),
+    );
     response.links = Some(links);
 
     Ok(Json(response))
@@ -746,8 +837,10 @@ async fn delete_memory(
 async fn search_memories(
     State(state): State<AppState>,
     Path(path): Path<ProjectPath>,
+    token_auth: Option<Extension<AuthContext>>,
     Json(request): Json<SearchMemoriesRequest>,
 ) -> Result<Json<SearchMemoriesResponse>> {
+    let show_raw_provider = caller_sees_raw_memory_errors(token_auth.as_ref());
     // Resolve project by ID or slug
     let project = db::get_project_by_id_or_slug(&state.db, &path.project_id).await?;
 
@@ -838,7 +931,11 @@ async fn search_memories(
     let mut by_file: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for r in filtered_results {
         let item = SearchResult {
-            memory: memory_to_response_from_model(r.memory),
+            memory: memory_to_response_from_model_for_caller(
+                r.memory,
+                show_raw_provider,
+                Some(&project.root_path),
+            ),
             score: r.score,
             related_sections: Vec::new(),
         };
@@ -876,8 +973,10 @@ async fn search_memories(
 async fn get_context(
     State(state): State<AppState>,
     Path(path): Path<ContextPath>,
+    token_auth: Option<Extension<AuthContext>>,
     Query(_query): Query<ContextQuery>,
 ) -> Result<Json<ContextResponse>> {
+    let show_raw_provider = caller_sees_raw_memory_errors(token_auth.as_ref());
     // Resolve project
     let project = db::get_project_by_id_or_slug(&state.db, &path.project_id).await?;
     let memory_id = path.memory_id.to_string();
@@ -946,7 +1045,11 @@ async fn get_context(
         .collect();
 
     Ok(Json(ContextResponse {
-        memory: memory_to_response_from_model(memory),
+        memory: memory_to_response_from_model_for_caller(
+            memory,
+            show_raw_provider,
+            Some(&project.root_path),
+        ),
         related,
         similar,
     }))
@@ -1119,6 +1222,8 @@ async fn list_all_memories(
     memories.retain(|_| keep.next().unwrap_or(false));
 
     // Convert to response with project info
+    let show_raw_provider =
+        super::status::caller_sees_raw_provider_detail(auth.is_admin, Some(&auth));
     let memory_responses: Vec<MemoryWithProject> = memories
         .into_iter()
         .filter_map(|memory| {
@@ -1127,7 +1232,11 @@ async fn list_all_memories(
                 project_id: project.id.clone(),
                 project_slug: project.slug.clone(),
                 project_name: project.name.clone(),
-                memory: memory_to_response(memory),
+                memory: memory_to_response_for_caller(
+                    memory,
+                    show_raw_provider,
+                    Some(&project.root_path),
+                ),
             })
         })
         .collect();
@@ -1326,5 +1435,91 @@ mod tests {
         assert_eq!(db_response.keywords, vec!["cap", "heal"]);
         let db_json = serde_json::to_value(&db_response).unwrap();
         assert_eq!(db_json["keywords"], serde_json::json!(["cap", "heal"]));
+    }
+
+    #[test]
+    fn marker_metadata_sanitises_provider_errors_for_members_and_keeps_raw_for_admins() {
+        let now = Utc::now();
+        let make_db_marker = |metadata: &str| db::Memory {
+            id: Uuid::new_v4().to_string(),
+            project_id: Uuid::new_v4().to_string(),
+            slug: None,
+            memory_type: "codebase".into(),
+            source: Some("file".into()),
+            title: Some("t".into()),
+            content: Some(crate::models::SKIP_MARKER_CONTENT.into()),
+            content_hash: None,
+            content_storage: None,
+            file_path: Some("docs/guide.md".into()),
+            language: None,
+            git_branch: None,
+            git_commit_sha: None,
+            line_start: None,
+            line_end: None,
+            summary_file_path: None,
+            metadata_repo_synced_at: None,
+            metadata_repo_commit_sha: None,
+            metadata_repo_file_path: None,
+            synced_from: None,
+            author: None,
+            keywords: None,
+            tags: None,
+            context: None,
+            status: None,
+            assignee: None,
+            metadata: Some(metadata.into()),
+            retrieval_count: Some(0),
+            last_accessed: None,
+            created_at: now.to_rfc3339(),
+            updated_at: now.to_rfc3339(),
+        };
+
+        let summary_meta = r#"{"index_failed":true,"failure_stage":"summary","error":"LLM error: Provider returned 429 Too Many Requests: Gemini dunning decision is deny for acme-org (key=abc-secret)"}"#;
+        let member_summary = memory_to_response_for_caller(
+            make_db_marker(summary_meta),
+            false,
+            Some("/host/secret/proj"),
+        );
+        assert_eq!(
+            member_summary.metadata["error"],
+            "LLM provider returned 429 (rate limited)"
+        );
+        let admin_summary = memory_to_response_for_caller(
+            make_db_marker(summary_meta),
+            true,
+            Some("/host/secret/proj"),
+        );
+        assert!(admin_summary.metadata["error"]
+            .as_str()
+            .unwrap()
+            .contains("Gemini dunning decision is deny"));
+
+        let custom_meta = r#"{"index_failed":true,"error":"Provider team-billing deferred by upstream Retry-After for 600s more"}"#;
+        let member_custom =
+            memory_to_response_for_caller(make_db_marker(custom_meta), false, None);
+        assert_eq!(
+            member_custom.metadata["error"],
+            "Provider returned 429 (rate limited)"
+        );
+
+        let unreadable_meta = r#"{"unreadable":true,"error":"Failed to open /host/secret/proj/docs/locked.md: Permission denied (os error 13)"}"#;
+        let member_unreadable = memory_to_response_for_caller(
+            make_db_marker(unreadable_meta),
+            false,
+            Some("/host/secret/proj"),
+        );
+        assert_eq!(
+            member_unreadable.metadata["error"],
+            "Failed to open docs/locked.md: Permission denied (os error 13)"
+        );
+
+        // Non-marker memory metadata is untouched for members.
+        let regular_meta = r#"{"error":"user-authored note about custom value"}"#;
+        let member_regular =
+            memory_to_response_for_caller(make_db_marker(regular_meta), false, None);
+        assert_eq!(
+            member_regular.metadata["error"],
+            "user-authored note about custom value"
+        );
     }
 }

@@ -10,6 +10,7 @@
 //! - PUT /providers/llm/:id - Update LLM provider
 //! - DELETE /providers/llm/:id - Delete LLM provider
 //! - POST /providers/llm/:id/test - Test LLM provider connection
+//! - GET /providers/llm/token-usage - LLM usage by provider and project, last 7 days
 //!
 //! - GET /providers/embedding - List all embedding providers
 //! - POST /providers/embedding - Create embedding provider
@@ -41,10 +42,11 @@ use tracing::{info, warn};
 use crate::db::{
     create_embedding_provider, create_llm_provider, create_provider_oauth_state,
     delete_embedding_provider, delete_llm_provider, get_embedding_provider, get_llm_provider,
-    get_llm_provider_by_name, list_embedding_providers, list_llm_providers,
-    seed_claudecode_provider_async, update_embedding_provider, update_llm_provider,
-    CreateEmbeddingProvider, CreateLlmProvider, CreateProviderOAuthState, LlmProviderRow,
-    UpdateEmbeddingProvider, UpdateLlmProvider,
+    get_llm_provider_by_name, list_embedding_providers, list_llm_provider_token_usage,
+    list_llm_providers, seed_claudecode_provider_async, update_embedding_provider,
+    update_llm_provider, CreateEmbeddingProvider, CreateLlmProvider, CreateProviderOAuthState,
+    LlmProviderRow, LlmProviderTokenUsage, UpdateEmbeddingProvider, UpdateLlmProvider,
+    TOKEN_USAGE_RETENTION_DAYS,
 };
 use crate::middleware::AuthUser;
 use crate::services::{ClaudeCodeInfo, ClaudeCodeService};
@@ -80,6 +82,7 @@ pub fn routes() -> Router<AppState> {
         .route("/llm", get(list_llm).post(create_llm))
         .route("/llm/:id", get(get_llm).put(update_llm).delete(delete_llm))
         .route("/llm/:id/test", post(test_llm))
+        .route("/llm/token-usage", get(llm_token_usage))
         // Claude Code token management
         .route("/llm/claudecode/status", get(claudecode_status))
         .route("/llm/claudecode/import", post(import_claudecode_token))
@@ -102,9 +105,8 @@ pub fn routes() -> Router<AppState> {
 ///
 /// The authorize handler enforces global admin authentication directly so it can
 /// accept the query-parameter API key for browser-navigation redirects in addition
-/// to `Authorization: Bearer` headers and the `fold_session` cookie (matching
-/// `/auth/connect/:provider`). The unused public `/providers/oauth/callback`
-/// route has been removed.
+/// to `Authorization: Bearer` headers and the `fold_session` cookie. The unused
+/// public `/providers/oauth/callback` route has been removed.
 pub fn oauth_authorize_routes() -> Router<AppState> {
     Router::new().route(
         "/:provider_type/:provider_name/oauth/authorize",
@@ -119,8 +121,16 @@ pub fn oauth_authorize_routes() -> Router<AppState> {
 /// Request to create a new LLM provider.
 #[derive(Debug, Deserialize)]
 pub struct CreateLlmProviderRequest {
-    /// Provider name: gemini, openai, anthropic, openrouter, claudecode, ollama, openai_compat
+    /// Provider name. Either a provider type (gemini, openai, anthropic, openrouter,
+    /// claudecode, ollama, openai_compat) or, with `provider_type` set, a label of your
+    /// own, so one server can hold several accounts of the same type.
     pub name: String,
+    /// Provider type when `name` is a label. May also be passed as `config.provider_type`.
+    pub provider_type: Option<String>,
+    /// Serve only the projects that name this provider. It then never joins the server's
+    /// default list, so no other project's calls reach this account.
+    #[serde(default)]
+    pub projects_only: bool,
     /// Whether the provider is enabled
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -144,6 +154,8 @@ pub struct CreateLlmProviderRequest {
 #[derive(Debug, Deserialize)]
 pub struct UpdateLlmProviderRequest {
     pub enabled: Option<bool>,
+    /// Serve only the projects that name this provider.
+    pub projects_only: Option<bool>,
     pub priority: Option<i32>,
     pub api_key: Option<String>,
     /// Optional per-provider HTTP request timeout in seconds (overrides `LLM_REQUEST_TIMEOUT_SECS`).
@@ -214,6 +226,8 @@ pub struct LlmProviderResponse {
     pub id: String,
     pub name: String,
     pub enabled: bool,
+    /// True when only the projects that name this provider use it.
+    pub projects_only: bool,
     pub priority: i32,
     pub auth_type: String,
     pub has_api_key: bool,
@@ -289,7 +303,7 @@ pub struct OAuthAuthorizeQuery {
     pub mode: String,
     /// Optional redirect URI; only the fixed Anthropic console callback URI is permitted.
     pub redirect_uri: Option<String>,
-    /// API token for browser-navigation authentication (matching /auth/connect/:provider).
+    /// API token for browser-navigation authentication.
     pub token: Option<String>,
 }
 
@@ -319,6 +333,7 @@ async fn list_llm(State(state): State<AppState>) -> Result<Json<Vec<LlmProviderR
                 id: p.id,
                 name: p.name,
                 enabled,
+                projects_only: p.projects_only != 0,
                 priority: p.priority,
                 auth_type: p.auth_type,
                 has_api_key,
@@ -388,29 +403,109 @@ fn validate_llm_config(config: &mut JsonValue, top_level_timeout_secs: Option<u6
     Ok(())
 }
 
+/// LLM provider types Fold can call.
+const LLM_PROVIDER_TYPES: &[&str] = &[
+    "gemini",
+    "openai",
+    "anthropic",
+    "openrouter",
+    "claudecode",
+    "ollama",
+    "openai_compat",
+];
+
+/// Longest label a provider may have.
+const MAX_LLM_PROVIDER_LABEL_LEN: usize = 64;
+
+/// Check a new provider's name and type, and store the type in `config`, where
+/// the LLM service reads it, when the name is a label.
+///
+/// A name that is itself a type can't label another one through
+/// `provider_type`: startup matches environment keys to providers by name, and
+/// would write one vendor's key onto another's. Without that field such a name
+/// keeps its config untouched, as before labels existed.
+fn resolve_llm_provider_type(
+    name: &str,
+    provider_type: Option<&str>,
+    config: &mut JsonValue,
+) -> Result<()> {
+    if provider_type.is_none() && LLM_PROVIDER_TYPES.contains(&name) {
+        return Ok(());
+    }
+    let provider_type = match (provider_type, config.get("provider_type")) {
+        (Some(provider_type), _) => Some(provider_type.to_string()),
+        (None, None | Some(JsonValue::Null)) => None,
+        (None, Some(value)) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| {
+                    Error::Validation("Invalid config.provider_type: must be a string".into())
+                })?
+                .to_string(),
+        ),
+    };
+    let Some(provider_type) = provider_type else {
+        return Err(Error::Validation(format!(
+            "Invalid provider name '{}'. Use one of {:?}, or set provider_type to one of them to use a label of your own",
+            name, LLM_PROVIDER_TYPES
+        )));
+    };
+    if !LLM_PROVIDER_TYPES.contains(&provider_type.as_str()) {
+        return Err(Error::Validation(format!(
+            "Invalid provider type '{}'. Must be one of: {:?}",
+            provider_type, LLM_PROVIDER_TYPES
+        )));
+    }
+    if name != provider_type && LLM_PROVIDER_TYPES.contains(&name) {
+        return Err(Error::Validation(format!(
+            "Provider name '{}' is a provider type and can't label a '{}' provider",
+            name, provider_type
+        )));
+    }
+    if name.is_empty()
+        || name.len() > MAX_LLM_PROVIDER_LABEL_LEN
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(Error::Validation(format!(
+            "Invalid provider name: use 1 to {MAX_LLM_PROVIDER_LABEL_LEN} letters, digits, hyphens or underscores"
+        )));
+    }
+    let Some(config) = config.as_object_mut() else {
+        return Err(Error::Validation(
+            "Invalid config: must be a JSON object".into(),
+        ));
+    };
+    config.insert("provider_type".to_string(), json!(provider_type));
+    Ok(())
+}
+
+/// Carry a labelled provider's type into a replacement config that leaves it
+/// out. Without it the label would be read as the type, and the key sent to
+/// the fallback endpoint of an unknown type.
+fn keep_llm_provider_type(current: &LlmProviderRow, config: &mut JsonValue) {
+    let Some(provider_type) = current
+        .config_json()
+        .ok()
+        .and_then(|config| config.get("provider_type").cloned())
+    else {
+        return;
+    };
+    if let Some(config) = config.as_object_mut() {
+        if config.get("provider_type").is_none_or(JsonValue::is_null) {
+            config.insert("provider_type".to_string(), provider_type);
+        }
+    }
+}
+
 /// Create a new LLM provider.
 #[axum::debug_handler]
 async fn create_llm(
     State(state): State<AppState>,
     Json(mut req): Json<CreateLlmProviderRequest>,
 ) -> Result<Json<LlmProviderResponse>> {
-    // Validate provider name
-    let valid_names = [
-        "gemini",
-        "openai",
-        "anthropic",
-        "openrouter",
-        "claudecode",
-        "ollama",
-        "openai_compat",
-    ];
-    if !valid_names.contains(&req.name.as_str()) {
-        return Err(Error::Validation(format!(
-            "Invalid provider name '{}'. Must be one of: {:?}",
-            req.name, valid_names
-        )));
-    }
-
+    resolve_llm_provider_type(&req.name, req.provider_type.as_deref(), &mut req.config)?;
     validate_llm_config(&mut req.config, req.timeout_secs)?;
 
     let provider = create_llm_provider(
@@ -422,6 +517,7 @@ async fn create_llm(
             auth_type: req.auth_type,
             api_key: req.api_key,
             config: req.config,
+            projects_only: req.projects_only,
         },
     )
     .await?;
@@ -444,6 +540,7 @@ async fn create_llm(
         id: provider.id,
         name: provider.name,
         enabled,
+        projects_only: provider.projects_only != 0,
         priority: provider.priority,
         auth_type: provider.auth_type,
         has_api_key,
@@ -482,6 +579,7 @@ async fn get_llm(
         id: provider.id,
         name: provider.name,
         enabled,
+        projects_only: provider.projects_only != 0,
         priority: provider.priority,
         auth_type: provider.auth_type,
         has_api_key,
@@ -497,6 +595,19 @@ async fn get_llm(
         updated_at: provider.updated_at,
         last_used_at: provider.last_used_at,
     }))
+}
+
+/// Make a saved provider change take effect, and tell the admin when it
+/// couldn't. Until then calls still use the previous list, so a provider just
+/// disabled or reserved for chosen projects would go on paying for others.
+async fn apply_saved_llm_providers(state: &AppState) -> Result<()> {
+    state.llm.refresh_providers().await.map_err(|error| {
+        warn!(%error, "Failed to refresh LLM provider cache");
+        Error::Internal(
+            "The change was saved but isn't in effect yet: calls still use the previous providers. Save the provider again or restart Fold."
+                .to_string(),
+        )
+    })
 }
 
 /// Update an LLM provider.
@@ -525,6 +636,12 @@ async fn update_llm(
     } else if let Some(ref mut cfg) = req.config {
         validate_llm_config(cfg, None)?;
     }
+    if let Some(ref mut cfg) = req.config {
+        let current = get_llm_provider(&state.db, &id)
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("LLM provider not found: {}", id)))?;
+        keep_llm_provider_type(&current, cfg);
+    }
 
     let provider = update_llm_provider(
         &state.db,
@@ -534,6 +651,7 @@ async fn update_llm(
             priority: req.priority,
             api_key: req.api_key,
             config: req.config,
+            projects_only: req.projects_only,
             ..Default::default()
         },
     )
@@ -542,9 +660,7 @@ async fn update_llm(
     info!(provider_id = %provider.id, "Updated LLM provider");
 
     // Refresh in-memory provider cache so next operation uses updated config
-    if let Err(e) = state.llm.refresh_providers().await {
-        warn!(error = %e, "Failed to refresh LLM provider cache");
-    }
+    apply_saved_llm_providers(&state).await?;
 
     // Capture borrowed values before moving
     let enabled = provider.is_enabled();
@@ -557,6 +673,7 @@ async fn update_llm(
         id: provider.id,
         name: provider.name,
         enabled,
+        projects_only: provider.projects_only != 0,
         priority: provider.priority,
         auth_type: provider.auth_type,
         has_api_key,
@@ -584,11 +701,27 @@ async fn delete_llm(
     info!(provider_id = %id, "Deleted LLM provider");
 
     // Refresh in-memory provider cache so deleted provider is no longer used
-    if let Err(e) = state.llm.refresh_providers().await {
-        warn!(error = %e, "Failed to refresh LLM provider cache");
-    }
+    apply_saved_llm_providers(&state).await?;
 
     Ok(Json(json!({ "deleted": true })))
+}
+
+/// LLM usage by provider and project.
+#[derive(Debug, Serialize)]
+pub struct LlmTokenUsageResponse {
+    pub from: chrono::DateTime<Utc>,
+    pub until: chrono::DateTime<Utc>,
+    pub usage: Vec<LlmProviderTokenUsage>,
+}
+
+/// Who paid for what: successful LLM calls by provider and project, over the
+/// days Fold keeps usage rows.
+#[axum::debug_handler]
+async fn llm_token_usage(State(state): State<AppState>) -> Result<Json<LlmTokenUsageResponse>> {
+    let until = Utc::now();
+    let from = until - chrono::Duration::days(TOKEN_USAGE_RETENTION_DAYS);
+    let usage = list_llm_provider_token_usage(&state.db, from).await?;
+    Ok(Json(LlmTokenUsageResponse { from, until, usage }))
 }
 
 /// Test an LLM provider connection by making a real API call.
@@ -1677,13 +1810,14 @@ fn base64_url_encode(data: &[u8]) -> String {
 
 /// Resolve an authenticated global admin for the provider OAuth authorize route.
 ///
-/// Mirrors `require_auth` + `require_admin`, with the same query-parameter API
-/// key fallback used by `/auth/connect/:provider` for browser redirects:
+/// Mirrors `require_auth` + `require_admin`, with a query-parameter API key
+/// fallback for browser redirects:
 /// 1. Explicit `Authorization` header (authoritative -- never silently falls back)
 /// 2. Explicit `?token=` query parameter (authoritative -- never silently falls back)
 /// 3. `fold_session` cookie
 ///
-/// Project-scoped API tokens and non-admin users are rejected with 403 Forbidden.
+/// Project-scoped and read-only API tokens and non-admin users are rejected with
+/// 403 Forbidden.
 async fn resolve_admin_user(
     state: &AppState,
     headers: &HeaderMap,
@@ -1699,7 +1833,7 @@ async fn resolve_admin_user(
             .ok_or(Error::Unauthenticated)?;
         let ctx =
             crate::middleware::validate_token_with_logging(state, token, route, client_ip).await?;
-        if ctx.is_project_scoped() {
+        if ctx.is_restricted() {
             return Err(Error::Forbidden);
         }
         let user = crate::db::get_user(&state.db, &ctx.user_id)
@@ -1720,7 +1854,7 @@ async fn resolve_admin_user(
     if let Some(token) = query_token {
         let ctx =
             crate::middleware::validate_token_with_logging(state, token, route, client_ip).await?;
-        if ctx.is_project_scoped() {
+        if ctx.is_restricted() {
             return Err(Error::Forbidden);
         }
         let user = crate::db::get_user(&state.db, &ctx.user_id)
@@ -2007,6 +2141,7 @@ fn build_llm_provider_response(provider: LlmProviderRow) -> LlmProviderResponse 
         id: provider.id,
         name: provider.name,
         enabled,
+        projects_only: provider.projects_only != 0,
         priority: provider.priority,
         auth_type: provider.auth_type,
         has_api_key,
@@ -2137,5 +2272,42 @@ mod tests {
                 "expected invalid config {bad} to fail"
             );
         }
+    }
+
+    #[test]
+    fn a_new_provider_is_named_by_type_or_labelled_with_one() {
+        let resolve = |name: &str, provider_type: Option<&str>, mut config: JsonValue| {
+            resolve_llm_provider_type(name, provider_type, &mut config).map(|()| config)
+        };
+
+        for config in [json!({}), json!({"provider_type": "openai_compat"})] {
+            assert_eq!(resolve("openai", None, config.clone()).unwrap(), config);
+        }
+        assert_eq!(
+            resolve("team-a", Some("openai_compat"), json!({"model": "m"})).unwrap(),
+            json!({"model": "m", "provider_type": "openai_compat"})
+        );
+        assert_eq!(
+            resolve("team_a", None, json!({"provider_type": "gemini"})).unwrap(),
+            json!({"provider_type": "gemini"})
+        );
+
+        for (name, provider_type, config) in [
+            ("team-a", None, json!({})),
+            ("team-a", Some("unknown"), json!({})),
+            ("team-a", None, json!({"provider_type": 7})),
+            // Environment keys are matched by name, so a type's name can't
+            // stand for another vendor.
+            ("gemini", Some("anthropic"), json!({})),
+            ("", Some("openai"), json!({})),
+            ("team a", Some("openai"), json!({})),
+            ("team-a", Some("openai"), json!("not an object")),
+        ] {
+            assert!(
+                resolve(name, provider_type, config).is_err(),
+                "accepted {name:?} as {provider_type:?}"
+            );
+        }
+        assert!(resolve(&"a".repeat(65), Some("openai"), json!({})).is_err());
     }
 }

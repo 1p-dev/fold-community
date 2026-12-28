@@ -351,3 +351,288 @@ async fn bearer_writes_allowed_from_any_origin() {
         .await;
     assert_eq!(resp.status_code(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn non_admin_viewer_token_cannot_create_api_tokens() {
+    let (server, pool) = common::build_test_app().await;
+    let project_id =
+        common::create_test_project(&pool, "viewer-mint-proj", "Viewer Mint Project").await;
+
+    sqlx::query(
+        r#"
+        INSERT INTO users (id, provider, subject, email, display_name, role, created_at)
+        VALUES ('u-viewer-token', 'local', 'u-viewer-token', 'viewer@example.com', 'Viewer User', 'member', datetime('now'))
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    fold_core::db::add_project_member(&pool, &project_id, "u-viewer-token", "viewer", None)
+        .await
+        .unwrap();
+
+    let viewer_token = common::create_test_token(&pool, "u-viewer-token", None).await;
+    let viewer_auth = common::bearer_auth(&viewer_token);
+
+    // Confirm the viewer token is live, can read its assigned project, and can
+    // still list its own tokens after splitting GET/POST /auth/tokens.
+    let read_resp = server
+        .get(&format!("/projects/{project_id}"))
+        .add_header(AUTHORIZATION, viewer_auth.clone())
+        .await;
+    assert_eq!(read_resp.status_code(), StatusCode::OK);
+
+    let list_resp = server
+        .get("/auth/tokens")
+        .add_header(AUTHORIZATION, viewer_auth.clone())
+        .await;
+    assert_eq!(list_resp.status_code(), StatusCode::OK);
+
+    // Query-parameter token is not accepted on POST /auth/tokens.
+    let query_mint_resp = server
+        .post(&format!("/auth/tokens?token={viewer_token}"))
+        .json(&json!({ "name": "viewer-query-minted" }))
+        .await;
+    assert_eq!(query_mint_resp.status_code(), StatusCode::UNAUTHORIZED);
+
+    // Presenting an unscoped non-admin API token must not mint another token.
+    let mint_resp = server
+        .post("/auth/tokens")
+        .add_header(AUTHORIZATION, viewer_auth.clone())
+        .json(&json!({ "name": "viewer-minted" }))
+        .await;
+    assert_eq!(mint_resp.status_code(), StatusCode::FORBIDDEN);
+
+    // Disallowed token callers are rejected before JSON body extraction.
+    let empty_body_resp = server
+        .post("/auth/tokens")
+        .add_header(AUTHORIZATION, viewer_auth.clone())
+        .json(&json!({}))
+        .await;
+    assert_eq!(empty_body_resp.status_code(), StatusCode::FORBIDDEN);
+
+    // Combining a non-admin Bearer token with a valid same-origin session cookie
+    // still takes the authoritative Bearer path and is refused.
+    insert_session(
+        &pool,
+        "sess-viewer-spliced",
+        "u-viewer-token",
+        Duration::days(1),
+    )
+    .await;
+    let same_origin = HeaderValue::from_str(&expected_public_origin()).unwrap();
+    let spliced_resp = server
+        .post("/auth/tokens")
+        .add_header(AUTHORIZATION, viewer_auth.clone())
+        .add_header(
+            COOKIE,
+            HeaderValue::from_static("fold_session=sess-viewer-spliced"),
+        )
+        .add_header(ORIGIN, same_origin.clone())
+        .json(&json!({ "name": "viewer-spliced" }))
+        .await;
+    assert_eq!(spliced_resp.status_code(), StatusCode::FORBIDDEN);
+
+    // Combining a non-admin Bearer token with an admin browser session cookie
+    // still follows the authoritative Bearer identity and is refused.
+    insert_session(&pool, "sess-admin-spliced", "test-user", Duration::days(1)).await;
+    let admin_cookie_spliced_resp = server
+        .post("/auth/tokens")
+        .add_header(AUTHORIZATION, viewer_auth)
+        .add_header(
+            COOKIE,
+            HeaderValue::from_static("fold_session=sess-admin-spliced"),
+        )
+        .add_header(ORIGIN, same_origin)
+        .json(&json!({ "name": "viewer-admin-cookie-spliced" }))
+        .await;
+    assert_eq!(
+        admin_cookie_spliced_resp.status_code(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Project-scoped non-admin tokens also stay refused.
+    let scoped_json = serde_json::to_string(&vec![project_id]).unwrap();
+    let scoped_token = common::create_test_token(&pool, "u-viewer-token", Some(&scoped_json)).await;
+    let scoped_resp = server
+        .post("/auth/tokens")
+        .add_header(AUTHORIZATION, common::bearer_auth(&scoped_token))
+        .json(&json!({ "name": "viewer-scoped-mint" }))
+        .await;
+    assert_eq!(scoped_resp.status_code(), StatusCode::FORBIDDEN);
+
+    // Only the two tokens inserted directly by the test exist; none were minted.
+    let (token_count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM api_tokens WHERE user_id = 'u-viewer-token'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(token_count, 2);
+}
+
+#[tokio::test]
+async fn non_admin_browser_session_can_create_own_api_token_only() {
+    let (server, pool) = common::build_test_app().await;
+    let project_id =
+        common::create_test_project(&pool, "browser-viewer-proj", "Browser Viewer Project").await;
+
+    sqlx::query(
+        r#"
+        INSERT INTO users (id, provider, subject, email, display_name, role, created_at)
+        VALUES
+            ('u-browser-viewer', 'local', 'u-browser-viewer', 'bviewer@example.com', 'Browser Viewer', 'member', datetime('now')),
+            ('u-browser-other', 'local', 'u-browser-other', 'other@example.com', 'Other User', 'member', datetime('now'))
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    fold_core::db::add_project_member(&pool, &project_id, "u-browser-viewer", "viewer", None)
+        .await
+        .unwrap();
+    insert_session(
+        &pool,
+        "sess-browser-viewer",
+        "u-browser-viewer",
+        Duration::days(1),
+    )
+    .await;
+
+    let cookie = HeaderValue::from_static("fold_session=sess-browser-viewer");
+    let same_origin = HeaderValue::from_str(&expected_public_origin()).unwrap();
+
+    // Same-origin signed-in browser session can mint a token for itself.
+    let create_resp = server
+        .post("/auth/tokens")
+        .add_header(COOKIE, cookie.clone())
+        .add_header(ORIGIN, same_origin.clone())
+        .json(&json!({ "name": "browser-session-token" }))
+        .await;
+    assert_eq!(create_resp.status_code(), StatusCode::OK);
+    let created: Value = create_resp.json();
+    assert_eq!(created["name"], "browser-session-token");
+    let minted_token = created["token"].as_str().expect("minted token string");
+    assert!(minted_token.starts_with("fold_"));
+
+    // The non-admin browser session can still list its own tokens.
+    let list_resp = server
+        .get("/auth/tokens")
+        .add_header(COOKIE, cookie.clone())
+        .await;
+    assert_eq!(list_resp.status_code(), StatusCode::OK);
+    let list_body: Value = list_resp.json();
+    assert_eq!(list_body["tokens"].as_array().map(Vec::len), Some(1));
+
+    // The newly minted token authenticates as the viewer user.
+    let me_resp = server
+        .get("/auth/me")
+        .add_header(AUTHORIZATION, common::bearer_auth(minted_token))
+        .await;
+    assert_eq!(me_resp.status_code(), StatusCode::OK);
+    let me_body: Value = me_resp.json();
+    assert_eq!(me_body["id"], "u-browser-viewer");
+
+    // Cross-origin cookie write stays refused.
+    let csrf_resp = server
+        .post("/auth/tokens")
+        .add_header(COOKIE, cookie.clone())
+        .add_header(ORIGIN, HeaderValue::from_static("https://evil.example.com"))
+        .json(&json!({ "name": "csrf-viewer-token" }))
+        .await;
+    assert_eq!(csrf_resp.status_code(), StatusCode::FORBIDDEN);
+
+    // Non-admin browser session still cannot mint tokens for another user.
+    let other_resp = server
+        .post("/auth/tokens")
+        .add_header(COOKIE, cookie)
+        .add_header(ORIGIN, same_origin)
+        .json(&json!({ "name": "for-other", "user_id": "u-browser-other" }))
+        .await;
+    assert_eq!(other_resp.status_code(), StatusCode::FORBIDDEN);
+
+    let (other_count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM api_tokens WHERE user_id = 'u-browser-other'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(other_count, 0);
+}
+
+#[tokio::test]
+async fn admin_api_token_minting_unchanged_and_scoped_admin_token_refused() {
+    let (server, pool) = common::build_test_app().await;
+    let project_id =
+        common::create_test_project(&pool, "admin-mint-proj", "Admin Mint Project").await;
+
+    sqlx::query(
+        r#"
+        INSERT INTO users (id, provider, subject, email, display_name, role, created_at)
+        VALUES ('u-admin-target', 'local', 'u-admin-target', 'target@example.com', 'Target User', 'member', datetime('now'))
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let admin_token = common::create_test_token(&pool, "test-user", None).await;
+    let admin_auth = common::bearer_auth(&admin_token);
+
+    // Unrestricted admin token can still mint a token for itself.
+    let self_resp = server
+        .post("/auth/tokens")
+        .add_header(AUTHORIZATION, admin_auth.clone())
+        .json(&json!({ "name": "admin-self-minted" }))
+        .await;
+    assert_eq!(self_resp.status_code(), StatusCode::OK);
+    let self_body: Value = self_resp.json();
+    assert!(self_body["token"]
+        .as_str()
+        .expect("admin self token")
+        .starts_with("fold_"));
+
+    // Unrestricted admin token can still mint a token for another user.
+    let for_user_resp = server
+        .post("/auth/tokens")
+        .add_header(AUTHORIZATION, admin_auth)
+        .json(&json!({ "name": "admin-for-target", "user_id": "u-admin-target" }))
+        .await;
+    assert_eq!(for_user_resp.status_code(), StatusCode::OK);
+    let for_user_body: Value = for_user_resp.json();
+    let target_token = for_user_body["token"].as_str().expect("target user token");
+    assert!(target_token.starts_with("fold_"));
+
+    let target_me = server
+        .get("/auth/me")
+        .add_header(AUTHORIZATION, common::bearer_auth(target_token))
+        .await;
+    assert_eq!(target_me.status_code(), StatusCode::OK);
+    let target_me_body: Value = target_me.json();
+    assert_eq!(target_me_body["id"], "u-admin-target");
+
+    // Project-scoped admin tokens stay refused for both self and other users.
+    let scoped_json = serde_json::to_string(&vec![project_id]).unwrap();
+    let scoped_admin_token =
+        common::create_test_token(&pool, "test-user", Some(&scoped_json)).await;
+    let scoped_admin_auth = common::bearer_auth(&scoped_admin_token);
+
+    let scoped_self_resp = server
+        .post("/auth/tokens")
+        .add_header(AUTHORIZATION, scoped_admin_auth.clone())
+        .json(&json!({ "name": "scoped-admin-self" }))
+        .await;
+    assert_eq!(scoped_self_resp.status_code(), StatusCode::FORBIDDEN);
+
+    let scoped_other_resp = server
+        .post("/auth/tokens")
+        .add_header(AUTHORIZATION, scoped_admin_auth)
+        .json(&json!({ "name": "scoped-admin-other", "user_id": "u-admin-target" }))
+        .await;
+    assert_eq!(scoped_other_resp.status_code(), StatusCode::FORBIDDEN);
+
+    let (target_count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM api_tokens WHERE user_id = 'u-admin-target'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(target_count, 1);
+}

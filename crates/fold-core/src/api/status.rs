@@ -34,6 +34,14 @@ use crate::services::PermissionService;
 use crate::util::parse_datetime;
 use crate::{AppState, Error, Result};
 
+/// Whether this caller may see raw provider names, models, and upstream error
+/// text. Only global admins acting without a restricted (project-scoped or
+/// read-only) API token keep full provider text; project members and
+/// restricted tokens see only the HTTP status code and a general reason.
+pub(crate) fn caller_sees_raw_provider_detail(is_admin: bool, token: Option<&AuthContext>) -> bool {
+    is_admin && !token.is_some_and(AuthContext::is_restricted)
+}
+
 /// Check that the caller is allowed to view (or, with `write=true`, modify)
 /// a job. Admins see and act on every job. Non-admins must have project
 /// access for the job's `project_id`. Jobs with no `project_id` (global
@@ -433,14 +441,14 @@ async fn liveness_check() -> StatusCode {
 #[axum::debug_handler]
 async fn system_status(
     State(state): State<AppState>,
+    axum::extract::Extension(auth): axum::extract::Extension<AuthUser>,
     token_auth: Option<axum::extract::Extension<AuthContext>>,
 ) -> Result<Json<SystemStatusResponse>> {
-    if token_auth
-        .as_ref()
-        .is_some_and(|extension| extension.0.is_project_scoped())
-    {
+    let token = token_auth.as_ref().map(|extension| &extension.0);
+    if token.is_some_and(AuthContext::is_project_scoped) {
         return Err(Error::Forbidden);
     }
+    let show_raw_provider = caller_sees_raw_provider_detail(auth.is_admin(), token);
 
     // Calculate actual uptime from startup time
     let uptime_seconds = get_uptime_seconds();
@@ -452,10 +460,10 @@ async fn system_status(
     let qdrant = get_qdrant_status(&state).await?;
 
     // Get embedding status
-    let embeddings = get_embedding_status(&state).await?;
+    let embeddings = get_embedding_status(&state, show_raw_provider).await?;
 
     // Get LLM status
-    let llm = get_llm_status(&state).await?;
+    let llm = get_llm_status(&state, show_raw_provider).await?;
 
     // Get jobs status
     let jobs = get_jobs_status(&state.db).await?;
@@ -605,6 +613,63 @@ pub(crate) async fn list_project_jobs(
     .await
 }
 
+fn job_to_info(
+    job: crate::db::Job,
+    project_name: Option<String>,
+    root_path: Option<&str>,
+    show_raw_error: bool,
+    id_override: Option<Uuid>,
+    status_override: Option<JobStatus>,
+) -> JobInfo {
+    let id =
+        id_override.unwrap_or_else(|| Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4()));
+    let status = status_override.unwrap_or_else(|| match job.status.as_str() {
+        "pending" => JobStatus::Pending,
+        "running" => JobStatus::Running,
+        "completed" => JobStatus::Completed,
+        "failed" => JobStatus::Failed,
+        "retry" => JobStatus::Retry,
+        "cancelled" => JobStatus::Cancelled,
+        "paused" => JobStatus::Paused,
+        _ => JobStatus::Pending,
+    });
+    let error = if show_raw_error {
+        job.error
+    } else {
+        job.error
+            .map(|err| crate::db::sanitise_job_error(&err, root_path))
+    };
+
+    JobInfo {
+        id,
+        job_type: job.job_type,
+        status,
+        project_id: job.project_id,
+        project_name,
+        processed_items: Some(job.processed_items),
+        total_items: job.total_items,
+        failed_items: Some(job.failed_items),
+        priority: job.priority,
+        retry_count: job.retry_count,
+        max_retries: job.max_retries,
+        progress: job.total_items.map(|total| {
+            if total == 0 {
+                100
+            } else {
+                (((job.processed_items as f64 / total as f64) * 100.0) as u32).min(100)
+            }
+        }),
+        created_at: parse_datetime(&job.created_at),
+        started_at: job.started_at.map(|s| parse_datetime(&s)),
+        completed_at: job.completed_at.map(|s| parse_datetime(&s)),
+        error,
+        metadata: job
+            .payload
+            .and_then(|p| serde_json::from_str(&p).ok())
+            .unwrap_or(serde_json::json!({})),
+    }
+}
+
 async fn list_jobs_impl(
     state: AppState,
     auth: AuthUser,
@@ -614,6 +679,7 @@ async fn list_jobs_impl(
 ) -> Result<Json<ListJobsResponse>> {
     let limit = query.limit.min(100) as i64;
     let offset = query.offset as i64;
+    let show_raw_error = caller_sees_raw_provider_detail(auth.is_admin(), token.as_ref());
 
     // Parse status filter (supports "active" virtual status)
     let db_statuses = parse_status_filter(&query.status);
@@ -648,7 +714,7 @@ async fn list_jobs_impl(
 
     let (jobs, total, counts) = tokio::try_join!(jobs_fut, total_fut, counts_fut)?;
 
-    // Collect unique project_ids and look up project names
+    // Collect unique project_ids and look up project names and root paths
     let project_ids: Vec<&str> = jobs
         .iter()
         .filter_map(|j| j.project_id.as_deref())
@@ -656,11 +722,11 @@ async fn list_jobs_impl(
         .into_iter()
         .collect();
 
-    let mut project_names: std::collections::HashMap<String, String> =
+    let mut project_info: std::collections::HashMap<String, (String, String)> =
         std::collections::HashMap::new();
     for pid in &project_ids {
         if let Ok(project) = crate::db::get_project(&state.db, pid).await {
-            project_names.insert(pid.to_string(), project.name);
+            project_info.insert(pid.to_string(), (project.name, project.root_path));
         }
     }
 
@@ -668,47 +734,12 @@ async fn list_jobs_impl(
     let job_infos: Vec<JobInfo> = jobs
         .into_iter()
         .map(|j| {
-            let project_name = j
-                .project_id
-                .as_ref()
-                .and_then(|pid| project_names.get(pid).cloned());
-            JobInfo {
-                id: Uuid::parse_str(&j.id).unwrap_or_else(|_| Uuid::new_v4()),
-                job_type: j.job_type,
-                status: match j.status.as_str() {
-                    "pending" => JobStatus::Pending,
-                    "running" => JobStatus::Running,
-                    "completed" => JobStatus::Completed,
-                    "failed" => JobStatus::Failed,
-                    "retry" => JobStatus::Retry,
-                    "cancelled" => JobStatus::Cancelled,
-                    "paused" => JobStatus::Paused,
-                    _ => JobStatus::Pending,
-                },
-                project_id: j.project_id,
-                project_name,
-                processed_items: Some(j.processed_items),
-                total_items: j.total_items,
-                failed_items: Some(j.failed_items),
-                priority: j.priority,
-                retry_count: j.retry_count,
-                max_retries: j.max_retries,
-                progress: j.total_items.map(|total| {
-                    if total == 0 {
-                        100
-                    } else {
-                        (((j.processed_items as f64 / total as f64) * 100.0) as u32).min(100)
-                    }
-                }),
-                created_at: parse_datetime(&j.created_at),
-                started_at: j.started_at.map(|s| parse_datetime(&s)),
-                completed_at: j.completed_at.map(|s| parse_datetime(&s)),
-                error: j.error,
-                metadata: j
-                    .payload
-                    .and_then(|p| serde_json::from_str(&p).ok())
-                    .unwrap_or(serde_json::json!({})),
-            }
+            let (project_name, root_path) =
+                match j.project_id.as_ref().and_then(|pid| project_info.get(pid)) {
+                    Some((name, root)) => (Some(name.clone()), Some(root.as_str())),
+                    None => (None, None),
+                };
+            job_to_info(j, project_name, root_path, show_raw_error, None, None)
         })
         .collect();
 
@@ -733,61 +764,28 @@ async fn get_job(
 ) -> Result<Json<JobInfo>> {
     let job_id = path.job_id.to_string();
     let job = crate::db::get_job(&state.db, &job_id).await?;
-    check_job_access(
-        &state,
-        &auth,
-        token_auth.as_ref().map(|extension| &extension.0),
-        job.project_id.as_deref(),
-        false,
-    )
-    .await?;
+    let token = token_auth.as_ref().map(|extension| &extension.0);
+    check_job_access(&state, &auth, token, job.project_id.as_deref(), false).await?;
+    let show_raw_error = caller_sees_raw_provider_detail(auth.is_admin(), token);
 
-    let project_name = if let Some(ref pid) = job.project_id {
-        crate::db::get_project(&state.db, pid)
-            .await
-            .ok()
-            .map(|p| p.name)
+    let project = if let Some(ref pid) = job.project_id {
+        crate::db::get_project(&state.db, pid).await.ok()
     } else {
         None
     };
+    let (project_name, root_path) = match project {
+        Some(p) => (Some(p.name), Some(p.root_path)),
+        None => (None, None),
+    };
 
-    Ok(Json(JobInfo {
-        id: path.job_id,
-        job_type: job.job_type,
-        status: match job.status.as_str() {
-            "pending" => JobStatus::Pending,
-            "running" => JobStatus::Running,
-            "completed" => JobStatus::Completed,
-            "failed" => JobStatus::Failed,
-            "retry" => JobStatus::Retry,
-            "cancelled" => JobStatus::Cancelled,
-            "paused" => JobStatus::Paused,
-            _ => JobStatus::Pending,
-        },
-        project_id: job.project_id,
+    Ok(Json(job_to_info(
+        job,
         project_name,
-        processed_items: Some(job.processed_items),
-        total_items: job.total_items,
-        failed_items: Some(job.failed_items),
-        priority: job.priority,
-        retry_count: job.retry_count,
-        max_retries: job.max_retries,
-        progress: job.total_items.map(|total| {
-            if total == 0 {
-                100
-            } else {
-                (((job.processed_items as f64 / total as f64) * 100.0) as u32).min(100)
-            }
-        }),
-        created_at: parse_datetime(&job.created_at),
-        started_at: job.started_at.map(|s| parse_datetime(&s)),
-        completed_at: job.completed_at.map(|s| parse_datetime(&s)),
-        error: job.error,
-        metadata: job
-            .payload
-            .and_then(|p| serde_json::from_str(&p).ok())
-            .unwrap_or(serde_json::json!({})),
-    }))
+        root_path.as_deref(),
+        show_raw_error,
+        Some(path.job_id),
+        None,
+    )))
 }
 
 /// Job log entry.
@@ -837,14 +835,20 @@ async fn get_job_logs(
 
     // Verify job exists AND caller has read access on the job's project.
     let job = crate::db::get_job(&state.db, &job_id).await?;
-    check_job_access(
-        &state,
-        &auth,
-        token_auth.as_ref().map(|extension| &extension.0),
-        job.project_id.as_deref(),
-        false,
-    )
-    .await?;
+    let token = token_auth.as_ref().map(|extension| &extension.0);
+    check_job_access(&state, &auth, token, job.project_id.as_deref(), false).await?;
+    let show_raw_error = caller_sees_raw_provider_detail(auth.is_admin(), token);
+    let root_path = if !show_raw_error {
+        match job.project_id.as_deref() {
+            Some(pid) => crate::db::get_project(&state.db, pid)
+                .await
+                .ok()
+                .map(|p| p.root_path),
+            None => None,
+        }
+    } else {
+        None
+    };
 
     // Get logs with optional level filter
     let logs = if let Some(level_str) = query.level {
@@ -865,12 +869,29 @@ async fn get_job_logs(
     let logs: Vec<JobLogEntry> = logs
         .into_iter()
         .take(limit)
-        .map(|log| JobLogEntry {
-            id: log.id.to_string(),
-            level: log.level,
-            message: log.message,
-            metadata: log.metadata.and_then(|m| serde_json::from_str(&m).ok()),
-            created_at: parse_datetime(&log.created_at),
+        .map(|log| {
+            let (message, metadata) = if show_raw_error {
+                (
+                    log.message,
+                    log.metadata.and_then(|m| serde_json::from_str(&m).ok()),
+                )
+            } else {
+                (
+                    crate::db::sanitise_job_log_message(
+                        &log.level,
+                        &log.message,
+                        root_path.as_deref(),
+                    ),
+                    None,
+                )
+            };
+            JobLogEntry {
+                id: log.id.to_string(),
+                level: log.level,
+                message,
+                metadata,
+                created_at: parse_datetime(&log.created_at),
+            }
         })
         .collect();
 
@@ -899,53 +920,29 @@ async fn cancel_job(
     // Look up the job first so we can check access BEFORE cancelling.
     // Without this, any authenticated user could cancel any job by id.
     let existing = crate::db::get_job(&state.db, &job_id).await?;
-    check_job_access(
-        &state,
-        &auth,
-        token_auth.as_ref().map(|extension| &extension.0),
-        existing.project_id.as_deref(),
-        true,
-    )
-    .await?;
+    let token = token_auth.as_ref().map(|extension| &extension.0);
+    check_job_access(&state, &auth, token, existing.project_id.as_deref(), true).await?;
+    let show_raw_error = caller_sees_raw_provider_detail(auth.is_admin(), token);
     let job = crate::db::cancel_job(&state.db, &job_id).await?;
 
-    let project_name = if let Some(ref pid) = job.project_id {
-        crate::db::get_project(&state.db, pid)
-            .await
-            .ok()
-            .map(|p| p.name)
+    let project = if let Some(ref pid) = job.project_id {
+        crate::db::get_project(&state.db, pid).await.ok()
     } else {
         None
     };
+    let (project_name, root_path) = match project {
+        Some(p) => (Some(p.name), Some(p.root_path)),
+        None => (None, None),
+    };
 
-    Ok(Json(JobInfo {
-        id: path.job_id,
-        job_type: job.job_type,
-        status: JobStatus::Cancelled,
-        project_id: job.project_id,
+    Ok(Json(job_to_info(
+        job,
         project_name,
-        processed_items: Some(job.processed_items),
-        total_items: job.total_items,
-        failed_items: Some(job.failed_items),
-        priority: job.priority,
-        retry_count: job.retry_count,
-        max_retries: job.max_retries,
-        progress: job.total_items.map(|total| {
-            if total == 0 {
-                100
-            } else {
-                (((job.processed_items as f64 / total as f64) * 100.0) as u32).min(100)
-            }
-        }),
-        created_at: parse_datetime(&job.created_at),
-        started_at: job.started_at.map(|s| parse_datetime(&s)),
-        completed_at: job.completed_at.map(|s| parse_datetime(&s)),
-        error: job.error,
-        metadata: job
-            .payload
-            .and_then(|p| serde_json::from_str(&p).ok())
-            .unwrap_or(serde_json::json!({})),
-    }))
+        root_path.as_deref(),
+        show_raw_error,
+        Some(path.job_id),
+        Some(JobStatus::Cancelled),
+    )))
 }
 
 /// Prometheus metrics endpoint.
@@ -1004,7 +1001,10 @@ async fn check_database(state: &AppState) -> DependencyCheck {
     let latency_ms = start.elapsed().as_millis() as u64;
     let (connected, message) = match result {
         Ok(_) => (true, None),
-        Err(e) => (false, Some(format!("Database error: {}", e))),
+        Err(e) => {
+            warn!(error = %e, "Readiness check: database error");
+            (false, Some("Database unavailable".to_string()))
+        }
     };
 
     DependencyCheck {
@@ -1037,9 +1037,10 @@ async fn check_qdrant(state: &AppState) -> DependencyCheck {
             if err_str.contains("Not found") || err_str.contains("doesn't exist") {
                 (HealthStatus::Healthy, None)
             } else {
+                warn!(error = %e, "Readiness check: Qdrant error");
                 (
                     HealthStatus::Unhealthy,
-                    Some(format!("Qdrant error: {}", e)),
+                    Some("Qdrant unavailable".to_string()),
                 )
             }
         }
@@ -1054,12 +1055,10 @@ async fn check_qdrant(state: &AppState) -> DependencyCheck {
     }
 }
 
-/// Check embeddings model via the cached one-input probe shared with the index guard.
-async fn check_embeddings(state: &AppState) -> DependencyCheck {
-    let start = Instant::now();
-    let readiness = state.index_guard.embedding_readiness().await;
-    let latency_ms = start.elapsed().as_millis() as u64;
-
+fn embedding_check_from_readiness(
+    readiness: crate::services::EmbeddingReadiness,
+    latency_ms: u64,
+) -> DependencyCheck {
     let (status, message, last_probe_at) = match readiness {
         crate::services::EmbeddingReadiness::Healthy { last_probe_at } => {
             (HealthStatus::Healthy, None, Some(last_probe_at))
@@ -1067,7 +1066,11 @@ async fn check_embeddings(state: &AppState) -> DependencyCheck {
         crate::services::EmbeddingReadiness::Degraded {
             last_probe_at,
             error,
-        } => (HealthStatus::Degraded, Some(error), Some(last_probe_at)),
+        } => (
+            HealthStatus::Degraded,
+            Some(crate::db::sanitise_embedding_status_error(&error)),
+            Some(last_probe_at),
+        ),
         crate::services::EmbeddingReadiness::Unknown => (
             HealthStatus::Unknown,
             Some("Embedding provider probe in progress".to_string()),
@@ -1087,6 +1090,14 @@ async fn check_embeddings(state: &AppState) -> DependencyCheck {
         message,
         last_probe_at,
     }
+}
+
+/// Check embeddings model via the cached one-input probe shared with the index guard.
+async fn check_embeddings(state: &AppState) -> DependencyCheck {
+    let start = Instant::now();
+    let readiness = state.index_guard.embedding_readiness().await;
+    let latency_ms = start.elapsed().as_millis() as u64;
+    embedding_check_from_readiness(readiness, latency_ms)
 }
 
 /// Get database status.
@@ -1132,66 +1143,133 @@ async fn get_qdrant_status(state: &AppState) -> Result<QdrantStatus> {
     }
 }
 
-/// Get embedding model status.
-async fn get_embedding_status(state: &AppState) -> Result<EmbeddingStatus> {
-    let config = crate::config();
+fn format_embedding_status(
+    configured_model: Option<String>,
+    dimension: u32,
+    available: bool,
+    error_info: Option<(String, u32)>,
+    show_raw_provider: bool,
+) -> EmbeddingStatus {
+    // Keep `model` as a String (empty for non-admins) so clients such as the
+    // web dashboard (`status.embeddings.model.split('/').pop() || 'Loaded'`)
+    // stay compatible without learning the configured provider or model name.
+    let model = if show_raw_provider {
+        configured_model.unwrap_or_else(|| "hash-placeholder".to_string())
+    } else {
+        String::new()
+    };
 
-    // Get model name from first provider, or indicate placeholder mode
-    let model = config
-        .embedding
-        .providers
-        .first()
-        .map(|p| format!("{}/{}", p.name, p.model))
-        .unwrap_or_else(|| "hash-placeholder".to_string());
-
-    let in_error_state = state.embeddings.is_in_error_state().await;
-    let (error, error_count) = match state.embeddings.get_error_info().await {
-        Some((msg, count)) => (Some(msg), count),
+    let (error, error_count) = match error_info {
+        Some((msg, count)) => {
+            let text = if show_raw_provider {
+                msg
+            } else {
+                crate::db::sanitise_embedding_status_error(&msg)
+            };
+            (Some(text), count)
+        }
         None => (None, 0),
     };
 
-    Ok(EmbeddingStatus {
+    EmbeddingStatus {
         model,
         loaded: true,
-        dimension: state.embeddings.dimension().await as u32,
-        available: !in_error_state,
+        dimension,
+        available,
         error,
         error_count,
-    })
+    }
 }
 
-/// Get LLM provider status.
-async fn get_llm_status(state: &AppState) -> Result<LlmStatus> {
-    // Check if LLM service is available
-    let available = state.llm.is_available().await;
-
-    let (provider, model) = if available {
+/// Get embedding model status.
+async fn get_embedding_status(
+    state: &AppState,
+    show_raw_provider: bool,
+) -> Result<EmbeddingStatus> {
+    let configured_model = if show_raw_provider {
         let config = crate::config();
         config
-            .llm
+            .embedding
             .providers
             .first()
-            .map(|p| (Some(p.name.clone()), Some(p.model.clone())))
-            .unwrap_or((None, None))
+            .map(|p| format!("{}/{}", p.name, p.model))
+    } else {
+        None
+    };
+
+    let in_error_state = state.embeddings.is_in_error_state().await;
+    let error_info = state.embeddings.get_error_info().await;
+
+    Ok(format_embedding_status(
+        configured_model,
+        state.embeddings.dimension().await as u32,
+        !in_error_state,
+        error_info,
+        show_raw_provider,
+    ))
+}
+
+fn format_llm_status(
+    available: bool,
+    configured_provider: Option<(String, String)>,
+    error_info: Option<(String, u32)>,
+    show_raw_provider: bool,
+) -> LlmStatus {
+    let (provider, model) = if available && show_raw_provider {
+        match configured_provider {
+            Some((provider, model)) => (Some(provider), Some(model)),
+            None => (None, None),
+        }
     } else {
         (None, None)
     };
 
-    // Get error info if any
-    let (error, error_count) = state
-        .llm
-        .get_error_info()
-        .await
-        .map(|(e, c)| (Some(e), c))
-        .unwrap_or((None, 0));
+    let (error, error_count) = match error_info {
+        Some((msg, count)) => {
+            let text = if show_raw_provider {
+                msg
+            } else {
+                crate::db::sanitise_llm_status_error(&msg)
+            };
+            (Some(text), count)
+        }
+        None => (None, 0),
+    };
 
-    Ok(LlmStatus {
+    LlmStatus {
         available,
         provider,
         model,
         error,
         error_count,
-    })
+    }
+}
+
+/// Get LLM provider status.
+async fn get_llm_status(state: &AppState, show_raw_provider: bool) -> Result<LlmStatus> {
+    // Check if LLM service is available
+    let available = state.llm.is_available().await;
+
+    let configured_provider = if available && show_raw_provider {
+        let config = crate::config();
+        config
+            .llm
+            .providers
+            .first()
+            .map(|p| (p.name.clone(), p.model.clone()))
+    } else {
+        None
+    };
+
+    // Get error info if any
+    let error_info = state.llm.get_error_info().await;
+
+    Ok(format_llm_status(
+        available,
+        configured_provider,
+        error_info,
+        show_raw_provider,
+    ))
 }
 
 /// Get jobs status.
@@ -1261,5 +1339,146 @@ mod tests {
         assert_eq!(unknown_value["status"], "unknown");
         assert!(unknown_value.get("last_probe_at").is_some());
         assert!(unknown_value["last_probe_at"].is_null());
+    }
+
+    #[test]
+    fn caller_sees_raw_provider_detail_requires_unrestricted_admin() {
+        let unrestricted = AuthContext {
+            token_id: "tok-1".into(),
+            user_id: "admin-1".into(),
+            is_admin: true,
+            project_ids: None,
+            read_only: false,
+            raw_token: String::new(),
+        };
+        let scoped = AuthContext {
+            project_ids: Some(vec!["proj-1".into()]),
+            ..unrestricted.clone()
+        };
+        let read_only = AuthContext {
+            read_only: true,
+            ..unrestricted.clone()
+        };
+
+        assert!(caller_sees_raw_provider_detail(true, None));
+        assert!(caller_sees_raw_provider_detail(true, Some(&unrestricted)));
+        assert!(!caller_sees_raw_provider_detail(true, Some(&scoped)));
+        assert!(!caller_sees_raw_provider_detail(true, Some(&read_only)));
+        assert!(!caller_sees_raw_provider_detail(false, None));
+        assert!(!caller_sees_raw_provider_detail(false, Some(&unrestricted)));
+    }
+
+    #[test]
+    fn status_formatters_hide_provider_identity_and_sanitise_errors_for_members() {
+        let raw_llm_err =
+            "Provider returned 429 Too Many Requests: Gemini dunning decision is deny for projects/123";
+        let admin_llm = format_llm_status(
+            true,
+            Some(("gemini".into(), "gemini-2.5-flash".into())),
+            Some((raw_llm_err.into(), 2)),
+            true,
+        );
+        assert_eq!(admin_llm.provider.as_deref(), Some("gemini"));
+        assert_eq!(admin_llm.model.as_deref(), Some("gemini-2.5-flash"));
+        assert_eq!(admin_llm.error.as_deref(), Some(raw_llm_err));
+        assert_eq!(admin_llm.error_count, 2);
+
+        let member_llm = format_llm_status(
+            true,
+            Some(("gemini".into(), "gemini-2.5-flash".into())),
+            Some((raw_llm_err.into(), 2)),
+            false,
+        );
+        assert!(member_llm.available);
+        assert_eq!(member_llm.provider, None);
+        assert_eq!(member_llm.model, None);
+        assert_eq!(
+            member_llm.error.as_deref(),
+            Some("LLM provider returned 429 (rate limited)")
+        );
+        assert_eq!(member_llm.error_count, 2);
+
+        let raw_emb_err = "Provider error: Gemini error (403): key revoked for projects/999";
+        let admin_emb = format_embedding_status(
+            Some("gemini/text-embedding-004".into()),
+            768,
+            false,
+            Some((raw_emb_err.into(), 3)),
+            true,
+        );
+        assert_eq!(admin_emb.model, "gemini/text-embedding-004");
+        assert_eq!(admin_emb.error.as_deref(), Some(raw_emb_err));
+
+        let member_emb = format_embedding_status(
+            Some("gemini/text-embedding-004".into()),
+            768,
+            false,
+            Some((raw_emb_err.into(), 3)),
+            false,
+        );
+        assert_eq!(member_emb.model, "");
+        assert_eq!(
+            member_emb.error.as_deref(),
+            Some("Embedding provider returned 403 (authentication failed)")
+        );
+        assert_eq!(member_emb.error_count, 3);
+    }
+
+    #[test]
+    fn embedding_readiness_check_sanitises_degraded_error_and_preserves_states() {
+        let ts = Utc::now();
+
+        let healthy = embedding_check_from_readiness(
+            crate::services::EmbeddingReadiness::Healthy { last_probe_at: ts },
+            5,
+        );
+        assert_eq!(healthy.status, HealthStatus::Healthy);
+        assert_eq!(healthy.message, None);
+        assert_eq!(healthy.last_probe_at, Some(ts));
+
+        let degraded = embedding_check_from_readiness(
+            crate::services::EmbeddingReadiness::Degraded {
+                last_probe_at: ts,
+                error: "Provider error: Gemini error (403): API key abc-secret revoked for billing account acme-org".to_string(),
+            },
+            12,
+        );
+        assert_eq!(degraded.status, HealthStatus::Degraded);
+        assert_eq!(
+            degraded.message.as_deref(),
+            Some("Embedding provider returned 403 (authentication failed)")
+        );
+        assert_eq!(degraded.last_probe_at, Some(ts));
+
+        let timed_out = embedding_check_from_readiness(
+            crate::services::EmbeddingReadiness::Degraded {
+                last_probe_at: ts,
+                error: "Embedding provider probe timed out after 10s".to_string(),
+            },
+            10_000,
+        );
+        assert_eq!(timed_out.status, HealthStatus::Degraded);
+        assert_eq!(
+            timed_out.message.as_deref(),
+            Some("Embedding request timed out")
+        );
+
+        let unknown =
+            embedding_check_from_readiness(crate::services::EmbeddingReadiness::Unknown, 1);
+        assert_eq!(unknown.status, HealthStatus::Unknown);
+        assert_eq!(
+            unknown.message.as_deref(),
+            Some("Embedding provider probe in progress")
+        );
+        assert_eq!(unknown.last_probe_at, None);
+
+        let unhealthy =
+            embedding_check_from_readiness(crate::services::EmbeddingReadiness::Unhealthy, 1);
+        assert_eq!(unhealthy.status, HealthStatus::Unhealthy);
+        assert_eq!(
+            unhealthy.message.as_deref(),
+            Some("No embedding provider configured")
+        );
+        assert_eq!(unhealthy.last_probe_at, None);
     }
 }

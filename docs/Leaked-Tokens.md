@@ -1,8 +1,13 @@
 # If a token has leaked
 
-If a token may have leaked, revoke it, then check what it may have left behind: other tokens for that user and, if GitHub or GitLab sign-in is or ever was on, linked accounts and open sessions. These stay valid; turning sign-in off does not end open sessions. If it was an admin token, check every user. With sign-in off, no new account can be linked. The steps are below.
+If a token may have leaked, revoke it, then check what it may have left behind.
 
-The steps are for Docker Compose installs of 0.6.4. They replace the database steps in the [0.6.4 release note](releases/v0.6.4.md).
+**What changed in 0.7.0:** Fold Community `0.7.0` closes the `0.6.4` weaknesses that let a non-admin API token mint new tokens (`POST /auth/tokens`) and let any API token initiate account linking (`GET /auth/connect/:provider` or MCP `connect_account`). On `0.7.0`:
+- A leaked **non-admin** or **restricted** (project-limited or read-only) API token cannot mint new tokens or link a GitHub/GitLab account; revoking it removes its access (though anyone who held it while it was live could still have read — or, unless `read_only`, modified — data it could reach).
+- A leaked **unrestricted admin** API token can still create or promote users, mint additional tokens, and add or modify LLM/embedding providers, so it still requires the full audit below.
+- **Upgrading to `0.7.0` does not remove old leftovers:** if a token leaked (or may have leaked) while running `0.6.4` or earlier, tokens, users, linked GitHub/GitLab accounts, open browser sessions, and providers created before the upgrade stay valid until you remove them. Turning sign-in off does not end open sessions.
+
+The steps below apply to Docker Compose installs of Fold Community (`0.7.0` and `0.6.4`). On `0.6.4`, they replace the database steps in the [0.6.4 release note](releases/v0.6.4.md).
 
 Run from the folder holding `docker-compose.yml`. Do Steps 1–8 with Fold **stopped** so nothing changes in the database while you inspect and clean it.
 
@@ -195,14 +200,18 @@ con.commit()
 
 ## 8. Remove any unrecognised LLM or embedding provider by ID (skip if none)
 
-Delete any unrecognised row from `llm_providers` (using `provider_id` from Step 3):
+Delete any unrecognised row from `llm_providers` (using `provider_id` from Step 3; on `0.7.0`, this also clears any `projects.llm_provider_id` reference to the deleted provider):
 
 ```bash
 docker run --rm --user 999:999 --volumes-from "$(docker compose ps -aq fold)" \
   python:3-alpine python3 -c '
 import sqlite3, sys
 con = sqlite3.connect("/data/fold.db")
+con.execute("PRAGMA foreign_keys = ON")
+proj_cols = {r[1] for r in con.execute("PRAGMA table_info(projects)")}
 for pid in sys.argv[1:]:
+    if "llm_provider_id" in proj_cols:
+        con.execute("UPDATE projects SET llm_provider_id = NULL WHERE llm_provider_id = ?", (pid,))
     n = con.execute("DELETE FROM llm_providers WHERE id = ?", (pid,)).rowcount
     print(f"deleted llm_providers {pid}: {n}")
 con.commit()
@@ -242,7 +251,7 @@ export FOLD_URL="http://localhost:8765"
 curl -fsS "$FOLD_URL/health" -w "\n"
 ```
 
-**What you should see:** `Container ...-fold-1 Recreated` / `Started` (when `.env` or `docker-compose.yml` changed), then `{"status":"healthy","version":"0.6.4","timestamp":"..."}`.
+**What you should see:** `Container ...-fold-1 Recreated` / `Started` (when `.env` or `docker-compose.yml` changed), then `{"status":"healthy","version":"0.7.0","timestamp":"..."}` (or `"0.6.4"` if you have not upgraded yet).
 
 If you generated a new admin key in Step 2, paste it in place of `PASTE_NEW_ADMIN_KEY_HERE` to confirm it works:
 

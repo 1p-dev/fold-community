@@ -32,10 +32,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeZone, Utc};
-use git2::{Cred, Delta, FetchOptions, Oid, RemoteCallbacks, Repository as GitRepo, Sort};
+use git2::{
+    Cred, Delta, ErrorClass, ErrorCode, FetchOptions, Oid, RemoteCallbacks, Repository as GitRepo,
+    Sort,
+};
 use tracing::{info, warn};
 
 /// Absolute ceiling for a clone operation. On a true hang the blocking
@@ -52,6 +56,16 @@ const TRANSFER_STALL: Duration = Duration::from_secs(120);
 /// A .git lock file older than this is treated as abandoned (left behind by
 /// a process killed mid-operation, e.g. a deploy restart) and removed.
 const STALE_LOCK_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Top-level `.git` lock files created by git/libgit2 during mutating operations.
+const LOCK_FILES: &[&str] = &[
+    "index.lock",
+    "HEAD.lock",
+    "FETCH_HEAD.lock",
+    "shallow.lock",
+    "config.lock",
+    "packed-refs.lock",
+];
 
 /// The host of a git remote URL, in lower case.
 fn remote_host(url: &str) -> String {
@@ -77,6 +91,26 @@ fn credentials(url: &str, provider: &str, token: &str) -> std::result::Result<Cr
     }
     // Use token as password with x-access-token as username (works for GitHub)
     Cred::userpass_plaintext("x-access-token", token)
+}
+
+/// Per-clone async mutex so two operations never work on the same clone
+/// directory at the same time.
+///
+/// Entries are held weakly so unused paths (e.g. temporary or removed clones)
+/// are reclaimed once no task holds or waits on the lock.
+fn clone_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    locks.retain(|_, entry| entry.strong_count() > 0);
+    if let Some(existing) = locks.get(path).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(path.to_path_buf(), Arc::downgrade(&lock));
+    lock
 }
 
 /// Build remote callbacks with token auth and a stall detector.
@@ -106,36 +140,160 @@ fn auth_callbacks(token: String, provider: String) -> RemoteCallbacks<'static> {
     callbacks
 }
 
+fn is_stale_lock(lock_path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(lock_path) else {
+        return false;
+    };
+    meta.modified()
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .map(|age| age > STALE_LOCK_AGE)
+        .unwrap_or(false)
+}
+
+/// True when the clone's `.git` directory currently holds a fresh (non-stale)
+/// lock file, indicating another operation or process is using the clone.
+fn has_active_git_lock(repo_path: &Path, branch: &str) -> bool {
+    let git_dir = repo_path.join(".git");
+    if !git_dir.is_dir() {
+        return false;
+    }
+    for name in LOCK_FILES {
+        let lock = git_dir.join(name);
+        if lock.exists() && !is_stale_lock(&lock) {
+            return true;
+        }
+    }
+    if !branch.is_empty() {
+        let ref_lock = format!("{branch}.lock");
+        for candidate in [
+            git_dir.join("refs").join("heads").join(&ref_lock),
+            git_dir
+                .join("refs")
+                .join("remotes")
+                .join("origin")
+                .join(&ref_lock),
+        ] {
+            if candidate.exists() && !is_stale_lock(&candidate) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Remove abandoned .git lock files.
 ///
 /// A process killed mid-operation (deploy restart, OOM kill) leaves lock
 /// files that make every subsequent git operation fail. Locks older than
 /// [`STALE_LOCK_AGE`] cannot belong to a live operation.
 fn clear_stale_locks(repo_path: &Path) {
-    for name in [
-        "index.lock",
-        "HEAD.lock",
-        "FETCH_HEAD.lock",
-        "shallow.lock",
-        "config.lock",
-    ] {
-        let lock = repo_path.join(".git").join(name);
-        let Ok(meta) = std::fs::metadata(&lock) else {
-            continue;
-        };
-        let stale = meta
-            .modified()
-            .ok()
-            .and_then(|m| m.elapsed().ok())
-            .map(|age| age > STALE_LOCK_AGE)
-            .unwrap_or(false);
-        if stale {
+    let git_dir = repo_path.join(".git");
+    for name in LOCK_FILES {
+        let lock = git_dir.join(name);
+        if is_stale_lock(&lock) {
             match std::fs::remove_file(&lock) {
                 Ok(()) => warn!(lock = %lock.display(), "Removed stale git lock file"),
-                Err(e) => warn!(lock = %lock.display(), error = %e, "Failed to remove stale git lock"),
+                Err(e) => {
+                    warn!(lock = %lock.display(), error = %e, "Failed to remove stale git lock")
+                }
             }
         }
     }
+}
+
+fn msg_indicates_lock_or_busy(raw: &str) -> bool {
+    let msg = raw.to_ascii_lowercase();
+    msg.contains(".lock")
+        || msg.contains("locked")
+        || msg.contains("lock file")
+        || msg.contains("cannot lock")
+        || msg.contains("failed to lock")
+        || msg.contains("unable to lock")
+        || msg.contains("busy")
+        || msg.contains("in use")
+        || msg.contains("used by another process")
+        || msg.contains("resource temporarily unavailable")
+        || msg.contains("conflict")
+}
+
+/// True when `err` indicates a git lock, checkout conflict, or busy clone
+/// rather than repository damage.
+fn is_lock_or_busy_error(err: &Error) -> bool {
+    match err {
+        Error::Git(git_err) => {
+            if matches!(
+                git_err.code(),
+                ErrorCode::Locked
+                    | ErrorCode::Conflict
+                    | ErrorCode::MergeConflict
+                    | ErrorCode::Exists
+                    | ErrorCode::IndexDirty
+                    | ErrorCode::Uncommitted
+            ) {
+                return true;
+            }
+            if git_err.class() == ErrorClass::Checkout {
+                return true;
+            }
+            msg_indicates_lock_or_busy(git_err.message())
+        }
+        Error::Io(io_err) => {
+            matches!(
+                io_err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::PermissionDenied
+            ) || msg_indicates_lock_or_busy(&io_err.to_string())
+        }
+        Error::Internal(msg) => msg_indicates_lock_or_busy(msg),
+        Error::Join(_) | Error::UnknownProvider(_) => false,
+    }
+}
+
+/// True only when a sync error indicates genuine local repository corruption
+/// that a fresh clone can fix. Lock, busy, conflict, auth, network, and
+/// timeout errors always return `false` so a live or busy clone is never
+/// deleted and re-cloned.
+fn should_reclone_after_sync_error(err: &Error) -> bool {
+    if is_lock_or_busy_error(err) {
+        return false;
+    }
+
+    let Error::Git(git_err) = err else {
+        return false;
+    };
+
+    if matches!(
+        git_err.code(),
+        ErrorCode::Auth | ErrorCode::Certificate | ErrorCode::Timeout
+    ) || matches!(
+        git_err.class(),
+        ErrorClass::Net
+            | ErrorClass::Http
+            | ErrorClass::Ssl
+            | ErrorClass::Ssh
+            | ErrorClass::Callback
+    ) {
+        return false;
+    }
+
+    // Check `git_err.message()` directly rather than `Display`, which appends
+    // `; class=Index (10)` or `; class=Reference (4)` to unrelated errors.
+    let msg = git_err.message().to_ascii_lowercase();
+
+    msg.contains("corrupt")
+        || msg.contains("invalid object")
+        || msg.contains("bad object")
+        || msg.contains("object not found")
+        || msg.contains("invalid data in index")
+        || msg.contains("invalid index")
+        || msg.contains("unsupported index")
+        || msg.contains("malformed index")
+        || msg.contains("truncated index")
+        || msg.contains("broken ref")
+        || msg.contains("corrupted loose reference")
+        || msg.contains("invalid reference")
+        || git_err.class() == ErrorClass::Odb
+        || msg.contains("odb")
 }
 
 /// Remove untracked files left behind by rebases, aborted merges, or crashes.
@@ -266,45 +424,59 @@ impl GitLocalService {
         provider: &str,
     ) -> Result<PathBuf> {
         let local_path = self.get_repo_path(project_slug, owner, repo);
+        let lock = clone_lock(&local_path);
+        let _syncing = lock.lock().await;
 
         if local_path.exists() {
-            if Self::is_valid_repo(&local_path) {
-                info!(
-                    path = %local_path.display(),
-                    "Repository already exists, syncing instead"
-                );
-                match self.pull_repo(&local_path, branch, token, provider).await {
-                    Ok(()) => return Ok(local_path),
-                    Err(e) => {
-                        // Sticky failures (corruption, broken refs/index) are
-                        // cheaper to fix with a fresh clone than to diagnose.
-                        // Auth/network/timeout errors propagate — recloning
-                        // would not fix those.
-                        let msg = e.to_string().to_lowercase();
-                        let recloneable = msg.contains("corrupt")
-                            || msg.contains("invalid object")
-                            || msg.contains("odb")
-                            || msg.contains("object not found")
-                            || msg.contains("reference")
-                            || msg.contains("index");
-                        if !recloneable {
-                            return Err(e);
+            match GitRepo::open(&local_path).map(|_| ()) {
+                Ok(()) => {
+                    info!(
+                        path = %local_path.display(),
+                        "Repository already exists, syncing instead"
+                    );
+                    match Self::sync_to_remote(&local_path, branch, token, provider).await {
+                        Ok(()) => return Ok(local_path),
+                        Err(e) => {
+                            // Never delete and re-clone on lock/busy errors or
+                            // while an active lock file is present on disk.
+                            let active_lock = has_active_git_lock(&local_path, branch);
+                            if active_lock || !should_reclone_after_sync_error(&e) {
+                                if active_lock || is_lock_or_busy_error(&e) {
+                                    warn!(
+                                        path = %local_path.display(),
+                                        error = %e,
+                                        "Sync failed because clone is locked or busy; keeping existing clone"
+                                    );
+                                }
+                                return Err(e);
+                            }
+                            warn!(
+                                path = %local_path.display(),
+                                error = %e,
+                                "Sync failed with repository damage, re-cloning fresh"
+                            );
+                            tokio::fs::remove_dir_all(&local_path).await?;
                         }
-                        warn!(
-                            path = %local_path.display(),
-                            error = %e,
-                            "Sync failed with repository damage, re-cloning fresh"
-                        );
-                        tokio::fs::remove_dir_all(&local_path).await?;
                     }
                 }
-            } else {
-                // Directory exists but is not a valid git repo, remove it
-                warn!(
-                    path = %local_path.display(),
-                    "Invalid repository directory, removing"
-                );
-                tokio::fs::remove_dir_all(&local_path).await?;
+                Err(open_err) => {
+                    let err = Error::Git(open_err);
+                    if is_lock_or_busy_error(&err) || has_active_git_lock(&local_path, branch) {
+                        warn!(
+                            path = %local_path.display(),
+                            error = %err,
+                            "Clone directory is locked or busy; refusing to remove"
+                        );
+                        return Err(err);
+                    }
+                    // Directory exists but is not a valid git repo, remove it
+                    warn!(
+                        path = %local_path.display(),
+                        error = %err,
+                        "Invalid repository directory, removing"
+                    );
+                    tokio::fs::remove_dir_all(&local_path).await?;
+                }
             }
         }
 
@@ -367,6 +539,19 @@ impl GitLocalService {
         token: &str,
         provider: &str,
     ) -> Result<()> {
+        let lock = clone_lock(local_path);
+        let _syncing = lock.lock().await;
+        Self::sync_to_remote(local_path, branch, token, provider).await
+    }
+
+    /// Perform the fetch, hard-reset, and clean while the caller holds the
+    /// per-clone lock.
+    async fn sync_to_remote(
+        local_path: &Path,
+        branch: &str,
+        token: &str,
+        provider: &str,
+    ) -> Result<()> {
         let token = token.to_string();
         let provider = provider.to_string();
         let branch = branch.to_string();
@@ -380,8 +565,15 @@ impl GitLocalService {
 
         let handle = tokio::task::spawn_blocking(move || {
             // A process killed mid-operation leaves locks that fail every
-            // future sync — clear abandoned ones first.
+            // future sync — clear abandoned ones first, then refuse to mutate
+            // the clone if an active (non-stale) lock is still held.
             clear_stale_locks(&repo_path);
+            if has_active_git_lock(&repo_path, &branch) {
+                return Err(Error::Internal(format!(
+                    "Repository clone at {} is locked by another operation",
+                    repo_path.display()
+                )));
+            }
 
             let repo = GitRepo::open(&repo_path)?;
 
@@ -425,6 +617,8 @@ impl GitLocalService {
 
     /// Get the current HEAD commit SHA.
     pub async fn get_head_sha(&self, local_path: &Path) -> Result<String> {
+        let lock = clone_lock(local_path);
+        let _syncing = lock.lock().await;
         let repo_path = local_path.to_path_buf();
 
         tokio::task::spawn_blocking(move || {
@@ -971,6 +1165,54 @@ mod tests {
         assert_eq!(per_file.last_commit, a.last_commit);
     }
 
+    /// The file index and the commit sync of one push both sync the clone.
+    /// Neither may fail, and neither may delete the clone the other is using.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn syncs_of_one_clone_at_the_same_time_all_succeed_and_keep_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = GitRepo::init(dir.path().join("origin")).unwrap();
+        commit_files(&origin, &[("a.txt", "one")], 1_600_000_000);
+        let branch = origin.head().unwrap().shorthand().unwrap().to_string();
+
+        let service = GitLocalService::with_base_dir(dir.path().join("clones"));
+        let clone = service.get_repo_path("demo", "owner", "repo");
+        std::fs::create_dir_all(clone.parent().unwrap()).unwrap();
+        GitRepo::clone(origin.path().to_str().unwrap(), &clone).unwrap();
+        // A fresh clone would not have this file.
+        let marker = clone.join(".git").join("still-the-same-clone");
+        std::fs::write(&marker, "").unwrap();
+
+        for round in 0..5 {
+            let files: Vec<(String, String)> = (0..50)
+                .map(|i| (format!("f{i}.txt"), format!("round {round}")))
+                .collect();
+            let files: Vec<(&str, &str)> = files
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect();
+            let head = commit_files(&origin, &files, 1_600_000_100 + round);
+
+            let syncs: Vec<_> = (0..8)
+                .map(|_| {
+                    let (service, branch) = (service.clone(), branch.clone());
+                    tokio::spawn(async move {
+                        service
+                            .clone_repo("demo", "owner", "repo", &branch, "token", "github")
+                            .await
+                    })
+                })
+                .collect();
+            for sync in syncs {
+                assert_eq!(sync.await.unwrap().unwrap(), clone);
+            }
+            assert_eq!(
+                service.get_head_sha(&clone).await.unwrap(),
+                head.to_string()
+            );
+            assert!(marker.exists(), "the clone was deleted and made again");
+        }
+    }
+
     #[test]
     fn test_get_repo_file_dates_not_a_repo() {
         let dir = tempfile::tempdir().unwrap();
@@ -985,5 +1227,246 @@ mod tests {
         // This might or might not be a git repo depending on the environment
         // Just test that the function doesn't panic
         let _ = GitLocalService::is_git_repo(&non_git);
+    }
+
+    /// Concurrent `clone_repo` and `pull_repo` calls against one clone must
+    /// serialize on the per-clone lock rather than colliding on git locks or
+    /// deleting and re-cloning the directory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_clone_and_pull_on_one_clone_serialize_and_preserve_clone() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = GitRepo::init(dir.path().join("origin")).unwrap();
+        commit_files(&origin, &[("a.txt", "one")], 1_600_000_000);
+        let branch = origin.head().unwrap().shorthand().unwrap().to_string();
+
+        let service = GitLocalService::with_base_dir(dir.path().join("clones"));
+        let clone = service.get_repo_path("demo", "owner", "repo");
+        std::fs::create_dir_all(clone.parent().unwrap()).unwrap();
+        GitRepo::clone(origin.path().to_str().unwrap(), &clone).unwrap();
+
+        // A fresh re-clone would erase this sentinel inside `.git`.
+        let marker = clone.join(".git").join("still-the-same-clone");
+        std::fs::write(&marker, "keep").unwrap();
+
+        for round in 0..5 {
+            let files: Vec<(String, String)> = (0..50)
+                .map(|i| (format!("f{i}.txt"), format!("round {round}")))
+                .collect();
+            let refs: Vec<(&str, &str)> = files
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect();
+            let head = commit_files(&origin, &refs, 1_600_000_100 + round);
+
+            let mut tasks = Vec::new();
+            for i in 0..8 {
+                let service = service.clone();
+                let branch = branch.clone();
+                let clone_path = clone.clone();
+                tasks.push(tokio::spawn(async move {
+                    if i % 2 == 0 {
+                        let path = service
+                            .clone_repo("demo", "owner", "repo", &branch, "token", "github")
+                            .await?;
+                        assert_eq!(path, clone_path);
+                    } else {
+                        service
+                            .pull_repo(&clone_path, &branch, "token", "github")
+                            .await?;
+                    }
+                    Ok::<(), Error>(())
+                }));
+            }
+
+            for task in tasks {
+                task.await.unwrap().unwrap();
+            }
+            assert_eq!(
+                service.get_head_sha(&clone).await.unwrap(),
+                head.to_string()
+            );
+            assert!(
+                marker.exists(),
+                "concurrent syncs deleted and re-cloned the directory"
+            );
+        }
+    }
+
+    /// A fresh git lock file (such as `.git/index.lock` or a branch ref lock)
+    /// must make `clone_repo` return an error without deleting the clone.
+    #[tokio::test]
+    async fn locked_clone_fails_without_deleting_or_recloning() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = GitRepo::init(dir.path().join("origin")).unwrap();
+        let initial = commit_files(&origin, &[("a.txt", "one")], 1_600_000_000);
+        let branch = origin.head().unwrap().shorthand().unwrap().to_string();
+
+        let service = GitLocalService::with_base_dir(dir.path().join("clones"));
+        let clone = service.get_repo_path("demo", "owner", "repo");
+        std::fs::create_dir_all(clone.parent().unwrap()).unwrap();
+        GitRepo::clone(origin.path().to_str().unwrap(), &clone).unwrap();
+
+        let marker = clone.join(".git").join("still-the-same-clone");
+        std::fs::write(&marker, "keep").unwrap();
+
+        let updated = commit_files(
+            &origin,
+            &[("a.txt", "two"), ("b.txt", "added")],
+            1_600_000_100,
+        );
+
+        // 1. Fresh index.lock blocks sync; clone and HEAD must stay intact.
+        let index_lock = clone.join(".git").join("index.lock");
+        std::fs::write(&index_lock, "").unwrap();
+        let err = service
+            .clone_repo("demo", "owner", "repo", &branch, "token", "github")
+            .await
+            .expect_err("sync must fail while index.lock is held");
+        assert!(
+            is_lock_or_busy_error(&err),
+            "expected lock/busy error, got: {err}"
+        );
+        assert!(clone.exists(), "clone directory must not be deleted");
+        assert!(marker.exists(), "existing clone must not be replaced");
+        assert!(
+            clone.join("a.txt").exists(),
+            "working tree files must remain intact"
+        );
+        assert_eq!(
+            service.get_head_sha(&clone).await.unwrap(),
+            initial.to_string(),
+            "HEAD must not advance while clone is locked"
+        );
+        assert!(index_lock.exists(), "fresh lock file must remain untouched");
+        std::fs::remove_file(&index_lock).unwrap();
+
+        // 2. Fresh branch ref lock blocks ref update; clone must stay intact.
+        let ref_lock = clone
+            .join(".git")
+            .join("refs")
+            .join("heads")
+            .join(format!("{branch}.lock"));
+        if let Some(parent) = ref_lock.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&ref_lock, "").unwrap();
+        let err = service
+            .clone_repo("demo", "owner", "repo", &branch, "token", "github")
+            .await
+            .expect_err("sync must fail while branch ref lock is held");
+        assert!(
+            is_lock_or_busy_error(&err),
+            "expected lock/busy error, got: {err}"
+        );
+        assert!(clone.exists(), "clone directory must not be deleted");
+        assert!(marker.exists(), "existing clone must not be replaced");
+        assert!(ref_lock.exists(), "fresh ref lock must remain untouched");
+        std::fs::remove_file(&ref_lock).unwrap();
+
+        // 3. Once the lock clears, the same clone syncs cleanly in place.
+        let synced = service
+            .clone_repo("demo", "owner", "repo", &branch, "token", "github")
+            .await
+            .unwrap();
+        assert_eq!(synced, clone);
+        assert_eq!(
+            service.get_head_sha(&clone).await.unwrap(),
+            updated.to_string()
+        );
+        assert!(clone.join("b.txt").exists());
+        assert!(marker.exists(), "clone should have been updated in place");
+    }
+
+    #[test]
+    fn lock_busy_and_conflict_errors_never_trigger_reclone() {
+        let never_reclone = [
+            Error::Git(git2::Error::new(
+                ErrorCode::Locked,
+                ErrorClass::Index,
+                "failed to create locked file '/data/repos/p/o-r/.git/index.lock': File exists",
+            )),
+            Error::Git(git2::Error::new(
+                ErrorCode::GenericError,
+                ErrorClass::Os,
+                "failed to create locked file '/data/repos/p/o-r/.git/index.lock': No such file or directory",
+            )),
+            Error::Git(git2::Error::new(
+                ErrorCode::Locked,
+                ErrorClass::Reference,
+                "cannot lock ref 'refs/heads/main'",
+            )),
+            Error::Git(git2::Error::new(
+                ErrorCode::Locked,
+                ErrorClass::Odb,
+                "odb pack lock held",
+            )),
+            Error::Git(git2::Error::new(
+                ErrorCode::Conflict,
+                ErrorClass::Checkout,
+                "2442 conflicts prevent checkout",
+            )),
+            Error::Git(git2::Error::new(
+                ErrorCode::IndexDirty,
+                ErrorClass::Index,
+                "index dirty",
+            )),
+            Error::Git(git2::Error::new(
+                ErrorCode::NotFound,
+                ErrorClass::Reference,
+                "reference 'FETCH_HEAD' not found",
+            )),
+            Error::Git(git2::Error::new(
+                ErrorCode::GenericError,
+                ErrorClass::Os,
+                "could not open '/data/repos/my-index/o-r/.git/index': Resource busy",
+            )),
+            Error::Git(git2::Error::new(
+                ErrorCode::Auth,
+                ErrorClass::Http,
+                "401 unauthorized",
+            )),
+            Error::Internal("Pull timed out after 600s".to_string()),
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "resource temporarily unavailable",
+            )),
+        ];
+
+        for err in &never_reclone {
+            assert!(
+                !should_reclone_after_sync_error(err),
+                "must never re-clone on: {err}"
+            );
+        }
+
+        let genuine_damage = [
+            Error::Git(git2::Error::new(
+                ErrorCode::GenericError,
+                ErrorClass::Index,
+                "invalid data in index - incorrect header signature",
+            )),
+            Error::Git(git2::Error::new(
+                ErrorCode::GenericError,
+                ErrorClass::Odb,
+                "corrupted loose object",
+            )),
+            Error::Git(git2::Error::new(
+                ErrorCode::NotFound,
+                ErrorClass::Odb,
+                "object not found - no match for id",
+            )),
+            Error::Git(git2::Error::new(
+                ErrorCode::GenericError,
+                ErrorClass::Reference,
+                "corrupted loose reference file: refs/heads/main",
+            )),
+        ];
+
+        for err in &genuine_damage {
+            assert!(
+                should_reclone_after_sync_error(err),
+                "should still re-clone on real corruption: {err}"
+            );
+        }
     }
 }

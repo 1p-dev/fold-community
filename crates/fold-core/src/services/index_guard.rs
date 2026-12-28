@@ -58,7 +58,7 @@ use serde::Serialize;
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, warn};
 
-use super::{EmbeddingService, LlmService};
+use super::{EmbeddingService, LlmRoute, LlmService};
 
 /// How many files or rows a self-initiated path may re-embed without an
 /// operator asking for it.
@@ -83,6 +83,14 @@ const PROBE_TTL: Duration = Duration::from_secs(30);
 
 /// Upper bound on a single embedding readiness probe.
 const EMBEDDING_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Upper bound on a probe of a project's own LLM provider. Without it one that
+/// accepts connections and never answers holds a probe for its whole request
+/// timeout, minutes by default. Long enough for a local model to load.
+#[cfg(not(test))]
+const PROJECT_LLM_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const PROJECT_LLM_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Minimum interval between repeated refusal warnings for the same
 /// `(IndexPath, RefusalCode)` while a refusal state persists.
@@ -269,6 +277,9 @@ pub struct GuardRequest {
     pub scope: ScopeEstimate,
     pub needs: ProviderNeeds,
     pub origin: WorkOrigin,
+    /// The LLM providers the work would pay. The server default unless set
+    /// here; with [`GuardRequest::for_project`], always the project's own.
+    pub llm_route: LlmRoute,
 }
 
 impl GuardRequest {
@@ -281,6 +292,7 @@ impl GuardRequest {
             scope,
             needs,
             origin: WorkOrigin::SelfInitiated,
+            llm_route: LlmRoute::ServerDefault,
         }
     }
 
@@ -297,6 +309,13 @@ impl GuardRequest {
     pub fn for_project(mut self, id: impl Into<String>, slug: impl Into<String>) -> Self {
         self.project_id = Some(id.into());
         self.project_slug = Some(slug.into());
+        self
+    }
+
+    /// Ask about the LLM providers of `route`, for a pass that spans every
+    /// project using them.
+    pub fn on_llm_route(mut self, route: LlmRoute) -> Self {
+        self.llm_route = route;
         self
     }
 }
@@ -344,10 +363,19 @@ struct CachedProbe {
     ok: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProviderKind {
-    Embedding,
-    Llm,
+/// Probe and canary state for one [`LlmRoute`], so one account's outage says
+/// nothing about another's.
+#[derive(Default)]
+struct LlmRouteState {
+    /// Held across the probe, so concurrent callers single-flight.
+    probe: Mutex<Option<CachedProbe>>,
+    /// Armed with the route's `real_success_seq_on` when a real LLM call
+    /// failed with `LlmUnavailable` yet the 1-token probe passed (e.g. a local
+    /// router answering pings while real calls fail). While that count has not
+    /// advanced, recovery ticks resume at most one canary job at a time
+    /// instead of waking every paused job every 30 s.
+    canary_armed_at_seq: RwLock<Option<u64>>,
+    refusal_log_throttle: StdMutex<RefusalLogThrottle>,
 }
 
 struct RefusalLogState {
@@ -355,7 +383,8 @@ struct RefusalLogState {
     suppressed: u64,
 }
 
-/// Per-`(IndexPath, RefusalCode)` throttle for the refusal warning log.
+/// Per-`(IndexPath, RefusalCode)` throttle for the refusal warning log, one
+/// per [`LlmRoute`] so a healthy route's `Allow` can't reset a failing one's.
 ///
 /// Logs once when a refusal state starts, then at most once per
 /// [`REFUSAL_LOG_INTERVAL`] (30 s) while it continues. Clearing a path on a
@@ -412,8 +441,8 @@ impl RefusalLogThrottle {
 struct IndexGuardInner {
     llm: Arc<LlmService>,
     embeddings: Arc<EmbeddingService>,
-    /// One slot per provider kind. The mutex is held across the probe, so
-    /// concurrent callers single-flight rather than each issuing one.
+    /// The mutex is held across the probe, so concurrent callers
+    /// single-flight rather than each issuing one.
     embedding_probe: Mutex<Option<CachedProbe>>,
     /// Timestamped outcome (and error message on failure) of the last
     /// completed embedding probe, readable without blocking on an in-flight
@@ -426,15 +455,9 @@ struct IndexGuardInner {
     /// Bumped on provider CRUD invalidation so an in-flight probe from an
     /// earlier provider config cannot write stale results over the cache.
     embedding_probe_generation: AtomicU64,
-    llm_probe: Mutex<Option<CachedProbe>>,
-    /// Armed with `llm.real_success_seq()` when a real LLM call failed with
-    /// `LlmUnavailable` yet the 1-token probe passed (e.g. a local router
-    /// answering pings while real calls fail). While `real_success_seq()` has
-    /// not advanced, recovery ticks resume at most one canary job at a time
-    /// instead of waking every paused job every 30 s.
-    llm_canary_armed_at_seq: RwLock<Option<u64>>,
+    /// Created on first use; bounded by the providers projects have named.
+    llm_routes: StdMutex<HashMap<LlmRoute, Arc<LlmRouteState>>>,
     last_refusal: RwLock<Option<GuardRefusalStatus>>,
-    refusal_log_throttle: StdMutex<RefusalLogThrottle>,
 }
 
 /// The shared guard. Cheap to clone; every clone shares one probe cache.
@@ -453,20 +476,33 @@ impl IndexGuard {
                 embedding_probe_detail: RwLock::new(None),
                 embedding_probe_in_flight: AtomicBool::new(false),
                 embedding_probe_generation: AtomicU64::new(0),
-                llm_probe: Mutex::new(None),
-                llm_canary_armed_at_seq: RwLock::new(None),
+                llm_routes: StdMutex::default(),
                 last_refusal: RwLock::new(None),
-                refusal_log_throttle: StdMutex::new(RefusalLogThrottle::default()),
             }),
         }
+    }
+
+    fn llm_route_state(&self, route: &LlmRoute) -> Arc<LlmRouteState> {
+        self.inner
+            .llm_routes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(route.clone())
+            .or_default()
+            .clone()
     }
 
     /// Decide whether one pass may start.
     ///
     /// Call this ONCE per pass, before any work is queued or any row is
     /// read. See the module documentation on granularity.
-    pub async fn check(&self, request: GuardRequest) -> GuardVerdict {
-        let health = self.provider_health(request.needs).await;
+    pub async fn check(&self, mut request: GuardRequest) -> GuardVerdict {
+        if let Some(project_id) = &request.project_id {
+            request.llm_route = self.inner.llm.route_for_project(project_id).await;
+        }
+        let health = self
+            .provider_health(request.needs, &request.llm_route)
+            .await;
 
         if request.origin == WorkOrigin::OperatorRequest {
             // A person asked. Tell them what we know and get out of the
@@ -492,7 +528,7 @@ impl IndexGuard {
 
         // Provider-failure refusal states proven healthy by this check have
         // cleared; a future refusal episode should log immediately when it starts.
-        self.inner
+        self.llm_route_state(&request.llm_route)
             .refusal_log_throttle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -508,8 +544,8 @@ impl IndexGuard {
 
     /// Provider health for an operator path: the note to show, if any.
     /// Never refuses and never records a refusal.
-    pub async fn advise(&self, needs: ProviderNeeds) -> Option<RefusalReason> {
-        self.provider_health(needs).await
+    pub async fn advise(&self, needs: ProviderNeeds, route: &LlmRoute) -> Option<RefusalReason> {
+        self.provider_health(needs, route).await
     }
 
     /// Cached one-input embedding probe for `GET /health/ready`, sharing the
@@ -674,18 +710,18 @@ impl IndexGuard {
     /// worker's claim gate and recovery loop both go through here, so a
     /// dead provider is one probe per 30 s for the whole process, not one
     /// per caller.
-    pub async fn providers_healthy(&self, needs: ProviderNeeds) -> bool {
-        self.provider_health(needs).await.is_none()
+    pub async fn providers_healthy(&self, needs: ProviderNeeds, route: &LlmRoute) -> bool {
+        self.provider_health(needs, route).await.is_none()
     }
 
-    /// Whether the LLM provider alone is healthy right now (cached).
+    /// Whether `route`'s LLM provider alone is healthy right now (cached).
     /// Used by the indexer right before calling the summariser so files
     /// that need no LLM still index when only the LLM is down.
-    pub async fn llm_healthy(&self) -> bool {
-        self.llm_health().await.is_none()
+    pub async fn llm_healthy(&self, route: &LlmRoute) -> bool {
+        self.llm_health(route).await.is_none()
     }
 
-    /// Actively probe the requested providers, bypassing the lazy
+    /// Actively probe the server's own providers, bypassing the lazy
     /// "unprobed closed breaker = healthy" shortcut while sharing the
     /// process-wide probe cache. Used at worker startup so
     /// `providers_available` starts from a live probe rather than `true`.
@@ -693,23 +729,24 @@ impl IndexGuard {
         if !self.inner.embeddings.has_providers().await {
             return false;
         }
-        if !self.cached_probe(ProviderKind::Embedding).await {
+        if !self.cached_embedding_probe().await {
             return false;
         }
         if needs == ProviderNeeds::EmbeddingAndLlm {
-            if !self.inner.llm.has_providers().await
-                || self.inner.llm.all_credentialed_providers_deferred().await
+            let route = LlmRoute::ServerDefault;
+            if !self.inner.llm.has_providers_on(&route).await
+                || self.inner.llm.is_deferred_on(&route).await
             {
                 return false;
             }
-            if !self.cached_probe(ProviderKind::Llm).await {
+            if !self.cached_llm_probe(&route).await {
                 return false;
             }
         }
         true
     }
 
-    /// Live-probe the LLM provider after a real call returned
+    /// Live-probe `route`'s LLM provider after a real call returned
     /// `Error::LlmUnavailable`. Reuses a fresh failing cache entry within
     /// `PROBE_TTL` so concurrent failing jobs cost at most one probe, and
     /// reuses a fresh passing entry while canary mode is already armed (so a
@@ -717,46 +754,41 @@ impl IndexGuard {
     /// When the live probe passes after a real failure, arms canary mode until
     /// a real completion succeeds so recovery ticks wake one canary job per
     /// tick instead of thundering every paused job every 30 s.
-    pub async fn probe_llm_after_failure(&self) -> bool {
-        if !self.inner.llm.has_providers().await
-            || self.inner.llm.all_credentialed_providers_deferred().await
+    pub async fn probe_llm_after_failure(&self, route: &LlmRoute) -> bool {
+        let state = self.llm_route_state(route);
+        if !self.inner.llm.has_providers_on(route).await
+            || self.inner.llm.is_deferred_on(route).await
         {
-            *self.inner.llm_canary_armed_at_seq.write().await = None;
+            *state.canary_armed_at_seq.write().await = None;
             return false;
         }
-        let mut cached = self.inner.llm_probe.lock().await;
+        let mut cached = state.probe.lock().await;
         if let Some(previous) = cached.as_ref() {
             if previous.at.elapsed() < PROBE_TTL {
                 if !previous.ok {
-                    *self.inner.llm_canary_armed_at_seq.write().await = None;
+                    *state.canary_armed_at_seq.write().await = None;
                     return false;
                 }
-                if self.is_llm_canary_mode().await {
+                if self.is_llm_canary_mode(route).await {
                     return true;
                 }
             }
         }
-        let ok = self.inner.llm.probe().await;
+        let ok = self.probe_llm(route).await;
         *cached = Some(CachedProbe {
             at: Instant::now(),
             ok,
         });
-        if ok {
-            *self.inner.llm_canary_armed_at_seq.write().await =
-                Some(self.inner.llm.real_success_seq());
-        } else {
-            *self.inner.llm_canary_armed_at_seq.write().await = None;
-        }
+        *state.canary_armed_at_seq.write().await =
+            ok.then(|| self.inner.llm.real_success_seq_on(route));
         ok
     }
 
-    /// True while a recent real LLM call failed even though the 1-token probe
-    /// passed, and no real LLM completion has succeeded since.
-    pub async fn is_llm_canary_mode(&self) -> bool {
-        matches!(
-            *self.inner.llm_canary_armed_at_seq.read().await,
-            Some(seq) if seq == self.inner.llm.real_success_seq()
-        )
+    /// True while a recent real LLM call on `route` failed even though the
+    /// 1-token probe passed, and no real LLM completion has succeeded since.
+    pub async fn is_llm_canary_mode(&self, route: &LlmRoute) -> bool {
+        let armed_at = *self.llm_route_state(route).canary_armed_at_seq.read().await;
+        armed_at == Some(self.inner.llm.real_success_seq_on(route))
     }
 
     /// The last refusal, for `GET /status`.
@@ -776,7 +808,7 @@ impl IndexGuard {
         now: Instant,
     ) -> GuardVerdict {
         let emit = self
-            .inner
+            .llm_route_state(&request.llm_route)
             .refusal_log_throttle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -856,29 +888,28 @@ impl IndexGuard {
     }
 
     /// Are the needed providers answering? `None` means yes.
-    async fn provider_health(&self, needs: ProviderNeeds) -> Option<RefusalReason> {
+    async fn provider_health(
+        &self,
+        needs: ProviderNeeds,
+        route: &LlmRoute,
+    ) -> Option<RefusalReason> {
         if let Some(reason) = self.embedding_health().await {
             return Some(reason);
         }
         if needs == ProviderNeeds::EmbeddingAndLlm {
-            if let Some(reason) = self.llm_health().await {
+            if let Some(reason) = self.llm_health(route).await {
                 return Some(reason);
             }
         }
         None
     }
 
-    /// True when the most recent live probe for `kind` failed. Because
+    /// True when the most recent live probe in `slot` failed. Because
     /// probes are asymmetric (a failing probe never arms the breaker),
     /// health checks must not fall back to the lazy "closed breaker = healthy"
     /// shortcut while the last probe was a failure.
-    async fn last_probe_failed(&self, kind: ProviderKind) -> bool {
-        let slot = match kind {
-            ProviderKind::Embedding => &self.inner.embedding_probe,
-            ProviderKind::Llm => &self.inner.llm_probe,
-        };
-        let cached = slot.lock().await;
-        matches!(cached.as_ref(), Some(prev) if !prev.ok)
+    async fn last_probe_failed(slot: &Mutex<Option<CachedProbe>>) -> bool {
+        matches!(slot.lock().await.as_ref(), Some(prev) if !prev.ok)
     }
 
     /// Embedding health, cheapest question first.
@@ -896,13 +927,13 @@ impl IndexGuard {
         //    healthy steady state, which must cost nothing at all.
         if !self.inner.embeddings.is_in_error_state().await
             && self.inner.embeddings.is_available().await
-            && !self.last_probe_failed(ProviderKind::Embedding).await
+            && !Self::last_probe_failed(&self.inner.embedding_probe).await
         {
             return None;
         }
         // 3. The breaker is open, the optimism window has reopened it, or
         //    the last probe failed. Only a live answer settles it.
-        if self.cached_probe(ProviderKind::Embedding).await {
+        if self.cached_embedding_probe().await {
             None
         } else {
             Some(RefusalReason::new(
@@ -912,27 +943,32 @@ impl IndexGuard {
         }
     }
 
-    /// LLM health, same order.
-    async fn llm_health(&self) -> Option<RefusalReason> {
-        if !self.inner.llm.has_providers().await {
-            return Some(RefusalReason::new(
-                RefusalCode::LlmProviderFailing,
-                "no LLM provider is configured",
-            ));
+    /// LLM health on `route`, same order.
+    async fn llm_health(&self, route: &LlmRoute) -> Option<RefusalReason> {
+        let llm = &self.inner.llm;
+        if !llm.has_providers_on(route).await {
+            let detail = match route {
+                LlmRoute::ServerDefault => "no LLM provider is configured",
+                LlmRoute::Provider(_) => {
+                    "the LLM provider chosen for the project is missing or disabled"
+                }
+                LlmRoute::Unresolved => "the project's LLM provider could not be read",
+            };
+            return Some(RefusalReason::new(RefusalCode::LlmProviderFailing, detail));
         }
-        if self.inner.llm.all_credentialed_providers_deferred().await {
+        if llm.is_deferred_on(route).await {
             return Some(RefusalReason::new(
                 RefusalCode::LlmProviderFailing,
                 "every credentialed LLM provider is deferred by an upstream Retry-After",
             ));
         }
-        if !self.inner.llm.is_in_error_state().await
-            && self.inner.llm.is_available().await
-            && !self.last_probe_failed(ProviderKind::Llm).await
+        if !llm.is_in_error_state_on(route).await
+            && llm.is_available_on(route).await
+            && !Self::last_probe_failed(&self.llm_route_state(route).probe).await
         {
             return None;
         }
-        if self.cached_probe(ProviderKind::Llm).await {
+        if self.cached_llm_probe(route).await {
             None
         } else {
             Some(RefusalReason::new(
@@ -942,36 +978,51 @@ impl IndexGuard {
         }
     }
 
-    /// One probe per provider kind per [`PROBE_TTL`], however many callers
-    /// ask. The TTL is re-checked inside the lock, so callers that queued
-    /// behind a running probe take its answer instead of issuing their own.
-    async fn cached_probe(&self, kind: ProviderKind) -> bool {
-        let slot = match kind {
-            ProviderKind::Embedding => &self.inner.embedding_probe,
-            ProviderKind::Llm => &self.inner.llm_probe,
-        };
-        let mut cached = slot.lock().await;
+    /// One embedding probe per [`PROBE_TTL`], however many callers ask. The
+    /// TTL is re-checked inside the lock, so callers that queued behind a
+    /// running probe take its answer instead of issuing their own.
+    async fn cached_embedding_probe(&self) -> bool {
+        let mut cached = self.inner.embedding_probe.lock().await;
         if let Some(previous) = cached.as_ref() {
             if previous.at.elapsed() < PROBE_TTL {
                 return previous.ok;
             }
         }
-        match kind {
-            ProviderKind::Embedding => {
-                let detail = self
-                    .run_and_cache_embedding_probe(&mut cached, EMBEDDING_PROBE_TIMEOUT)
-                    .await;
-                detail.ok
-            }
-            ProviderKind::Llm => {
-                let ok = self.inner.llm.probe().await;
-                *cached = Some(CachedProbe {
-                    at: Instant::now(),
-                    ok,
-                });
-                ok
+        let detail = self
+            .run_and_cache_embedding_probe(&mut cached, EMBEDDING_PROBE_TIMEOUT)
+            .await;
+        detail.ok
+    }
+
+    /// One live LLM probe. The server default keeps its providers' own request
+    /// timeouts; a project's provider gets [`PROJECT_LLM_PROBE_TIMEOUT`].
+    async fn probe_llm(&self, route: &LlmRoute) -> bool {
+        let probe = self.inner.llm.probe_on(route);
+        match route {
+            LlmRoute::ServerDefault => probe.await,
+            LlmRoute::Provider(_) | LlmRoute::Unresolved => {
+                tokio::time::timeout(PROJECT_LLM_PROBE_TIMEOUT, probe)
+                    .await
+                    .unwrap_or(false)
             }
         }
+    }
+
+    /// The same for the LLM: one probe per route per [`PROBE_TTL`].
+    async fn cached_llm_probe(&self, route: &LlmRoute) -> bool {
+        let state = self.llm_route_state(route);
+        let mut cached = state.probe.lock().await;
+        if let Some(previous) = cached.as_ref() {
+            if previous.at.elapsed() < PROBE_TTL {
+                return previous.ok;
+            }
+        }
+        let ok = self.probe_llm(route).await;
+        *cached = Some(CachedProbe {
+            at: Instant::now(),
+            ok,
+        });
+        ok
     }
 
     /// Expire cached probe timestamps (without discarding whether the last
@@ -986,8 +1037,18 @@ impl IndexGuard {
         if let Some(prev) = self.inner.embedding_probe_detail.write().await.as_mut() {
             prev.at = expired;
         }
-        if let Some(prev) = self.inner.llm_probe.lock().await.as_mut() {
-            prev.at = expired;
+        let routes: Vec<Arc<LlmRouteState>> = self
+            .inner
+            .llm_routes
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for route in routes {
+            if let Some(prev) = route.probe.lock().await.as_mut() {
+                prev.at = expired;
+            }
         }
     }
 }
@@ -1169,7 +1230,7 @@ mod tests {
         assert_eq!(stub.hits.load(Ordering::SeqCst), 1);
 
         // IndexGuard::cached_probe shares the exact same cache slot.
-        assert!(guard.cached_probe(ProviderKind::Embedding).await);
+        assert!(guard.cached_embedding_probe().await);
         assert_eq!(stub.hits.load(Ordering::SeqCst), 1);
 
         // Invalidating the probe forces a fresh probe on the next check.
@@ -1394,7 +1455,7 @@ mod tests {
         for _ in 0..3 {
             assert!(llm.complete("real work", 16).await.is_err());
         }
-        assert!(llm.is_in_error_state().await);
+        assert!(llm.is_in_error_state_on(&LlmRoute::ServerDefault).await);
         let guard = IndexGuard::new(llm, embeddings_for(stub.address));
 
         // Embeddings-only work is unaffected.
@@ -1442,7 +1503,9 @@ mod tests {
         for _ in 0..10 {
             let guard = guard.clone();
             handles.push(tokio::spawn(async move {
-                guard.providers_healthy(ProviderNeeds::Embedding).await
+                guard
+                    .providers_healthy(ProviderNeeds::Embedding, &LlmRoute::ServerDefault)
+                    .await
             }));
         }
         for handle in handles {
@@ -1479,7 +1542,9 @@ mod tests {
         assert_eq!(stub.hits.load(Ordering::SeqCst), 1);
 
         for _ in 0..50 {
-            let _ = guard.providers_healthy(ProviderNeeds::Embedding).await;
+            let _ = guard
+                .providers_healthy(ProviderNeeds::Embedding, &LlmRoute::ServerDefault)
+                .await;
         }
         assert_eq!(
             stub.hits.load(Ordering::SeqCst),
@@ -1552,7 +1617,10 @@ mod tests {
             "an advisory is not a refusal and must not be recorded as one"
         );
         // The advisory itself is still available to the handler.
-        assert!(guard.advise(ProviderNeeds::Embedding).await.is_some());
+        assert!(guard
+            .advise(ProviderNeeds::Embedding, &LlmRoute::ServerDefault)
+            .await
+            .is_some());
         stub.server.abort();
     }
 
@@ -1604,21 +1672,25 @@ mod tests {
         );
         assert_eq!(llm_hits.load(Ordering::SeqCst), 1, "one startup probe");
         assert!(
-            !llm.is_in_error_state().await,
+            !llm.is_in_error_state_on(&LlmRoute::ServerDefault).await,
             "probe asymmetry: failing probe must not arm the breaker"
         );
 
         // Inside the TTL, LLM health stays false with zero extra probes.
-        assert!(!guard.llm_healthy().await);
+        assert!(!guard.llm_healthy(&LlmRoute::ServerDefault).await);
         assert!(
             !guard
-                .providers_healthy(ProviderNeeds::EmbeddingAndLlm)
+                .providers_healthy(ProviderNeeds::EmbeddingAndLlm, &LlmRoute::ServerDefault)
                 .await
         );
         assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
 
         // Embeddings-only work is unaffected.
-        assert!(guard.providers_healthy(ProviderNeeds::Embedding).await);
+        assert!(
+            guard
+                .providers_healthy(ProviderNeeds::Embedding, &LlmRoute::ServerDefault)
+                .await
+        );
 
         stub.server.abort();
         llm_server.abort();
@@ -1666,14 +1738,18 @@ mod tests {
         let mut handles = Vec::new();
         for _ in 0..10 {
             let g = guard.clone();
-            handles.push(tokio::spawn(
-                async move { g.probe_llm_after_failure().await },
-            ));
+            handles.push(tokio::spawn(async move {
+                g.probe_llm_after_failure(&LlmRoute::ServerDefault).await
+            }));
         }
         for handle in handles {
             assert!(!handle.await.unwrap());
         }
-        assert!(!guard.probe_llm_after_failure().await);
+        assert!(
+            !guard
+                .probe_llm_after_failure(&LlmRoute::ServerDefault)
+                .await
+        );
         assert_eq!(
             llm_hits.load(Ordering::SeqCst),
             1,
@@ -1879,7 +1955,7 @@ mod tests {
 
             // Once EmbeddingAndLlm recovers, a subsequent LLM refusal logs immediately.
             guard
-                .inner
+                .llm_route_state(&LlmRoute::ServerDefault)
                 .refusal_log_throttle
                 .lock()
                 .unwrap()

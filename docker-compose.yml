@@ -23,6 +23,9 @@ services:
       # Session
       - SESSION_SECRET
       - ADMIN_BOOTSTRAP_TOKEN
+      # Job history retention in days (from .env file; see docs/Configuration.md)
+      - JOB_HISTORY_RETENTION_DAYS
+      - JOB_HISTORY_FAILED_RETENTION_DAYS
     volumes:
       - fold-data:/data
       - fastembed-cache:/root/.cache/fastembed

@@ -8,6 +8,7 @@ mod connected_accounts;
 mod git;
 mod groups;
 mod index_health;
+mod job_history;
 mod jobs;
 mod links;
 mod maintenance;
@@ -30,6 +31,7 @@ pub use connected_accounts::*;
 pub use git::*;
 pub use groups::*;
 pub use index_health::*;
+pub use job_history::*;
 pub use jobs::*;
 pub use links::*;
 pub use maintenance::*;
@@ -145,6 +147,11 @@ async fn run_migrations(pool: &DbPool) {
         "ALTER TABLE projects ADD COLUMN decay_strength_floor REAL",
         // Per-project override for the indexer's file size cap (#43)
         "ALTER TABLE projects ADD COLUMN max_file_bytes INTEGER",
+        // Which LLM provider pays for a project's calls, and which providers
+        // only serve the projects that name them
+        "ALTER TABLE projects ADD COLUMN llm_provider_id TEXT REFERENCES llm_providers(id)",
+        "ALTER TABLE llm_providers ADD COLUMN projects_only INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE project_token_usage_events ADD COLUMN llm_provider_id TEXT",
         // Distinguish user project pauses from provider-unavailable job pauses.
         "ALTER TABLE jobs ADD COLUMN blocked_reason TEXT",
         "CREATE INDEX IF NOT EXISTS idx_jobs_project_status ON jobs(project_id, status)",
@@ -156,6 +163,8 @@ async fn run_migrations(pool: &DbPool) {
         "CREATE INDEX IF NOT EXISTS idx_memories_meta_content_hash ON memories(json_extract(metadata, '$.content_hash'))",
         // Record which admin started a provider OAuth state
         "ALTER TABLE provider_oauth_states ADD COLUMN user_id TEXT",
+        // Read-only API tokens. Existing tokens default to 0 and keep their access.
+        "ALTER TABLE api_tokens ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0",
     ];
 
     for sql in &migrations {
@@ -352,7 +361,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        for required in ["operation_kind", "job_id"] {
+        for required in ["operation_kind", "job_id", "llm_provider_id"] {
             assert!(
                 usage_columns.iter().any(|column| column.1 == required),
                 "legacy token usage table did not receive {required}"
@@ -367,6 +376,42 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(aggregate_exists, 1);
+    }
+
+    /// `SELECT *` rows fail to decode when a column is missing, and a missing
+    /// one is only logged at debug, so check the upgrade path by name.
+    #[tokio::test]
+    async fn existing_projects_and_providers_receive_the_provider_choice() {
+        let pool = init_pool(":memory:").await.unwrap();
+        for statement in [
+            "CREATE TABLE projects (id TEXT PRIMARY KEY)",
+            "CREATE TABLE llm_providers (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
+            "INSERT INTO projects (id) VALUES ('p')",
+            "INSERT INTO llm_providers (id, name) VALUES ('l', 'house')",
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+
+        run_migrations(&pool).await;
+
+        assert_eq!(
+            get_project_llm_provider_id(&pool, "p").await.unwrap(),
+            None,
+            "existing projects stay on the server default"
+        );
+        let projects_only: i64 =
+            sqlx::query_scalar("SELECT projects_only FROM llm_providers WHERE id = 'l'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(projects_only, 0, "existing providers stay in the default");
+        assert!(
+            sqlx::query("UPDATE projects SET llm_provider_id = 'missing' WHERE id = 'p'")
+                .execute(&pool)
+                .await
+                .is_err(),
+            "the added column enforces its foreign key"
+        );
     }
 
     #[tokio::test]

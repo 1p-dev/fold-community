@@ -472,6 +472,45 @@ LLM_PROVIDER_PLAYER_ONE_EXTRA_HEADERS='{"X-Custom":"value"}'
 
 Supported field suffixes are `_TYPE` (required: `anthropic`, `openai`, `openrouter`, `openai_compat`, `ollama`, `gemini`), `_BASE_URL` (required for `openai_compat`), `_MODEL`, `_API_KEY`, `_PRIORITY` (default `10`), and `_EXTRA_HEADERS` (JSON object). Labels are extracted by matching these known suffixes, so labels may contain underscores (e.g. `PLAYER_ONE` becomes `player_one`). Any `LLM_PROVIDER_*` variable with an unknown field suffix or a missing `TYPE` logs a startup warning and is ignored.
 
+### One Project, One Provider
+
+By default every project uses the server's own LLM providers, in priority order with fallback. An admin can give a project a provider of its own, so that project's calls are paid by another account.
+
+1. Add the provider. `name` may be a label of your own when `provider_type` says what it is, so one server can hold several accounts of the same type. Set `projects_only` so no other project ever uses it:
+
+   ```bash
+   curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"name": "team-a", "provider_type": "anthropic", "api_key": "...", "projects_only": true}' \
+     http://localhost:8765/providers/llm
+   ```
+
+2. Give it to the project. Send `null` to return the project to the server's providers:
+
+   ```bash
+   curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"provider_id": "<provider id>"}' \
+     http://localhost:8765/projects/<project id or slug>/llm-provider
+   ```
+
+   Creating a remote project queues its first index at once, on the server's providers. To have the project's own provider pay for that too, create it with `"paused": true` in `POST /projects`, choose the provider, then resume it with `DELETE /projects/<project id>/pause`.
+
+Which provider is used:
+
+| Call | Provider |
+|---|---|
+| For a project that names a provider | That provider, and no other |
+| For a project that names none | The server's providers in priority order, without the `projects_only` ones |
+| For no project | The server's providers in priority order, without the `projects_only` ones |
+| Embeddings, for every project | The server's embedding providers |
+
+- **No fallback.** When a project's provider is disabled, rate limited or failing, its LLM work pauses and resumes when that provider answers. It never moves to another account. Other projects carry on.
+- **Its key is changed through the API only.** Startup fills in keys from the environment by provider name, but never writes to a `projects_only` provider: not its key, its settings or whether it is enabled. If its key goes stale, its projects wait. Without `projects_only`, a provider named like an environment provider (`openai`, `gemini` and so on) takes the environment's key at the next restart.
+- **A named provider can't be deleted.** `DELETE /providers/llm/:id` answers `409` until its projects have another provider.
+- **A provider without `projects_only`** stays in the server's list, so other projects can fall back to it even when a project names it.
+- **Changing the choice** applies to the project's next call. It re-indexes nothing and queues no job.
+- **Embeddings stay server-wide**, because vectors from different embedding models can't be searched together.
+- **Who paid for what:** `GET /providers/llm/token-usage` lists the last seven days by provider and project. `request_count` and `token_count` on each provider in `GET /providers/llm` are running totals. Provider tests and one-token health checks aren't counted.
+
 ### LLM Request Timeout and Local-Model Concurrency
 
 ```bash
@@ -484,10 +523,11 @@ INDEXING_CONCURRENCY=4
 CHUNK_SUMMARY_CONCURRENCY=6
 ```
 
+- **Indexing jobs take turns:** `INDEXING_CONCURRENCY` is shared by every running indexing job. A job keeps a file slot for about ten seconds, then offers it to the jobs waiting, so no running job waits behind another for good, even with one slot. A file is never interrupted: a job can still wait for as long as another job's current file takes.
 - **Per-provider timeout override:** set `timeout_secs` (positive integer seconds) in an LLM provider's `config` object via `POST /providers/llm` or `PUT /providers/llm/:id` to override `LLM_REQUEST_TIMEOUT_SECS` for that provider.
 - **Opt out of router-injected prompt caching:** set `"disable_prompt_caching": true` in an OpenAI-compatible LLM provider's `config` object via `POST /providers/llm` or `PUT /providers/llm/:id`. Off by default; when enabled, Fold adds `"prompt_cache_options": {"mode": "explicit"}` to `/chat/completions` request bodies so routers like CLIProxyAPI skip automatic cache-breakpoint injection for one-off file summary prompts.
 - **Per-provider summary output limit:** set `"summary_max_tokens"` (positive integer) in an LLM provider's `config` object to override the single-item summary output ceiling (default `1500` tokens; multi-section batches scale proportionally from this value). Replies cut off at the output limit (`finish_reason: "length"` / `stop_reason: "max_tokens"` / `finishReason: "MAX_TOKENS"`) are recognised as truncated and retried once with double the limit (up to 16,384) and a brevity instruction, rather than being split into smaller batches.
-- **Automatic local-provider summary concurrency:** when every enabled LLM provider is local — type `ollama`, or a base URL whose host is literally `localhost` or a loopback IP (`127.0.0.0/8`, `::1`, checked without DNS) — and `CHUNK_SUMMARY_CONCURRENCY` is unset, Fold defaults summary concurrency to `1` (summaries already run one at a time). For slow local models, raise `LLM_REQUEST_TIMEOUT_SECS` (default `120` s) or set per-provider `config.timeout_secs`. Container hostnames (e.g. `http://gateway:18789/v1`) and private IP addresses are not treated as local and keep the default `6`. An explicit `CHUNK_SUMMARY_CONCURRENCY` always wins.
+- **Automatic local-provider summary concurrency:** when every enabled LLM provider the project can use is local — type `ollama`, or a base URL whose host is literally `localhost` or a loopback IP (`127.0.0.0/8`, `::1`, checked without DNS) — and `CHUNK_SUMMARY_CONCURRENCY` is unset, Fold defaults summary concurrency to `1` (summaries already run one at a time). For slow local models, raise `LLM_REQUEST_TIMEOUT_SECS` (default `120` s) or set per-provider `config.timeout_secs`. Container hostnames (e.g. `http://gateway:18789/v1`) and private IP addresses are not treated as local and keep the default `6`. An explicit `CHUNK_SUMMARY_CONCURRENCY` always wins.
 
 ### Indexing File Size Cap
 
@@ -498,6 +538,45 @@ INDEXING_MAX_FILE_BYTES=26214400
 ```
 
 Lowering `INDEXING_MAX_FILE_BYTES` or a project's `max_file_bytes` **keeps unchanged indexed files**: existing memories for files that have not changed since they were indexed remain searchable and are reported under `index.files_over_cap_kept` on `GET /projects/:id/health`. Only new or changed files over the cap are skipped (`file_too_large`).
+
+### Job History Retention
+
+```bash
+# Days a completed or cancelled job is kept (default: 14). 0 keeps them for good.
+JOB_HISTORY_RETENTION_DAYS=14
+
+# Days a failed job is kept (default: 30, or JOB_HISTORY_RETENTION_DAYS when
+# that is longer or 0). 0 keeps them for good.
+JOB_HISTORY_FAILED_RETENTION_DAYS=30
+```
+
+Fold deletes finished jobs past these ages, with their log lines, resume checkpoints and per-job token totals. **This cannot be undone.** The sweep first runs five minutes after startup, then every hour. Memories, files, commits and project token usage are not touched.
+
+- **Turn it off:** set `JOB_HISTORY_RETENTION_DAYS=0`. Failed jobs follow it unless `JOB_HISTORY_FAILED_RETENTION_DAYS` is set too. **Keep more:** raise the number of days.
+- **Set it where the server sees it.** With Docker Compose, a line in `.env` reaches Fold only when the `fold` service lists the variable under `environment:`, as `docker-compose.example.yml` does. The startup log line that begins `Job history cleanup is` shows the ages in force.
+- **A value that is not a whole number of days** (`14d`, `-1`) counts as `0`, so nothing is deleted by mistake, and logs a warning. An empty value counts as unset.
+- **Always kept:** jobs that have not finished, and the newest completed, failed and cancelled job of each type in each project, because the project's health and "last indexed" time are read from them. A finished pull request analysis is also kept while an older one in the same project is unfinished.
+- Job lists and job counts in the API cover only the jobs still kept, and a deleted job's ID answers `404`.
+- Deleted rows leave free space inside `fold.db`, which new rows reuse: the file stops growing but does not shrink. See [Reclaiming Disk Space](./Deployment-Operations.md#reclaiming-disk-space).
+
+### Section Size
+
+```bash
+# Upper limit on one section of a file, in bytes (default: 16000).
+# Text is never cut above 4000 bytes and code never above 11000, so only a
+# lower value than those changes anything for newly indexed files.
+INDEXING_MAX_CHUNK_BYTES=16000
+```
+
+[How Files Are Cut Into Sections](./Users-and-API-Keys.md#how-files-are-cut-into-sections) describes the cuts. Files indexed by Fold 0.6.4 or earlier were cut into larger, overlapping chunks (index format 1; sections are format 2):
+
+- **An upgrade rebuilds nothing.** An indexed file keeps its chunks, summaries and vectors, and stays searchable, until it changes. `stale_format_files` on `GET /projects/:id/stats` counts the files still in the older format.
+- **To cut a whole project again,** run `POST /projects/:id/reindex` with `{"force": true}`. That summarises and embeds every file again.
+- **Healing vectors works for both formats,** for example after you change the embedding provider. Keep `INDEXING_MAX_CHUNK_BYTES` as it was when those files were indexed: files in the older format are cut with it again, and a chunk that comes out differently can't be healed.
+
+**What sections cost.** The LLM reads the same text, but writes a summary for more sections, and there is a vector for each. Text files that were one chunk become two or more, and large code files get about twice as many sections. In a repository of Markdown notes, expect roughly 15 to 20 per cent more summary tokens for each file that is indexed, and more in one with many files between 4,000 and 16,000 bytes.
+
+**Summaries are not shared between the formats.** Indexing a file that another project already holds normally costs no LLM call. If that copy is in the older format, its summaries fit only where both cuts agree, so most such files are summarised again. A new project that mirrors an older one can therefore cost as much as a first index.
 
 ---
 
@@ -548,7 +627,7 @@ Fold uses OAuth 2.0 / OpenID Connect for authentication. Configure at least one 
 
 For every provider type (`github`, `gitlab`, and `oidc`), `AUTH_PROVIDER_{NAME}_ALLOW_NEW_USERS` defaults to `false`: unknown users cannot self-register unless you explicitly set `AUTH_PROVIDER_{NAME}_ALLOW_NEW_USERS=true`. Existing users and users who already linked a connected account continue to sign in without changes.
 
-> **GitLab is not fully supported yet.** Fold 0.6.4 refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
+> **GitLab is not fully supported yet.** From 0.6.4, Fold refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
 
 ### Google
 
@@ -588,7 +667,7 @@ AUTH_PROVIDER_GITHUB_ALLOW_NEW_USERS=false
 5. Copy the Client ID and generate a Client Secret
 6. Note the App slug from the URL (e.g. `my-fold-app` from `github.com/apps/my-fold-app`)
 
-**Permissions** are configured on the GitHub App itself, not via OAuth scopes. The `APP_SLUG` is used to build the installation URL that gives users the "All repositories" / "Only select repositories" picker.
+**Permissions** are configured on the GitHub App itself, not via OAuth scopes. The `APP_SLUG` is used to build the installation URL for first-time setup (and "Manage repository access on GitHub"); once an installation is recorded, repeat sign-ins and reconnects use GitHub's standard OAuth authorise URL.
 
 GitHub App user tokens expire after 8 hours and are automatically refreshed using a stored refresh token.
 
@@ -636,7 +715,7 @@ Fold automatically verifies webhook signatures using the project's webhook secre
 
 ### GitLab Projects
 
-> **GitLab is not fully supported yet.** Fold 0.6.4 refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
+> **GitLab is not fully supported yet.** From 0.6.4, Fold refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
 
 Similar to GitHub:
 
@@ -657,7 +736,7 @@ For local development (provider: local):
 
 ## Project Configuration
 
-> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 indexes them, apart from installed dependencies.
+> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 and later index them, apart from installed dependencies.
 
 Each project has optional `fold/project.toml`:
 
@@ -1044,7 +1123,7 @@ docker exec <container-id> ollama pull bge-large
 
 ### "Memory not indexed"
 
-> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 indexes them, apart from installed dependencies.
+> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 and later index them, apart from installed dependencies.
 
 Check:
 1. Repository is connected

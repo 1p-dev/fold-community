@@ -106,11 +106,16 @@ pub async fn require_session(
 
     // Validate session and get user
     let session_user = validate_session(&state, &session_id).await?;
+    let allow_raw_provider =
+        crate::api::status::caller_sees_raw_provider_detail(session_user.is_admin(), None);
 
     // Inject SessionUser into request extensions
     req.extensions_mut().insert(session_user);
 
-    Ok(next.run(req).await)
+    Ok(crate::error::maybe_restore_raw_provider_error(
+        next.run(req).await,
+        allow_raw_provider,
+    ))
 }
 
 /// Middleware that requires admin role.
@@ -256,14 +261,17 @@ pub async fn optional_session(
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
+    let mut allow_raw_provider = false;
     // Try to extract and validate session
     if let Some(session_id) = jar.get(SESSION_COOKIE_NAME).map(|c| c.value().to_string()) {
         if let Ok(session_user) = validate_session(&state, &session_id).await {
+            allow_raw_provider =
+                crate::api::status::caller_sees_raw_provider_detail(session_user.is_admin(), None);
             req.extensions_mut().insert(session_user);
         }
     }
 
-    next.run(req).await
+    crate::error::maybe_restore_raw_provider_error(next.run(req).await, allow_raw_provider)
 }
 
 #[cfg(test)]

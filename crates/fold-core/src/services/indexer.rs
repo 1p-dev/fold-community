@@ -86,7 +86,8 @@ use crate::error::{Error, Result};
 use crate::models::{MemoryCreate, MemorySource, MemoryType, Project};
 
 use super::{
-    ChunkerService, FoldStorageService, IndexGuard, LinkerService, LlmService, MemoryService,
+    ChunkerService, FoldStorageService, IndexGuard, LinkerService, LlmRoute, LlmService,
+    MemoryService,
 };
 
 /// The size cap Fold shipped with before it became configurable (#43).
@@ -109,39 +110,20 @@ pub struct IndexCostEstimate {
 
 /// Estimate what summarising a file of `bytes` will cost, before spending it.
 ///
-/// Size-only, so it never reads the file. `chunks` is an approximation
-/// with a known direction of error per chunking path, not a bound. It
-/// counts chunks at the byte budget's stride, which is exactly what a
-/// single-line export or minified asset produces. Content with many short
-/// lines runs HIGHER, because line chunking cuts every `line_chunk_size`
-/// lines and only the byte budget caps a chunk from above; a 2.2 MB
-/// pretty-printed JSON file measured 238 against an estimate of 146 (#43).
-/// Prose and markdown can run LOWER, because text-splitter targets
-/// 4000..16000 characters with no overlap. The only relation that always
-/// holds is the one the test asserts: `chunks * max_chunk_bytes >= bytes`.
+/// Size-only, so it never reads the file. `chunks` is the fewest sections the
+/// file can be cut into: none holds more than the section budget of its
+/// language, and since cuts fall where the text allows, real sections are
+/// smaller and there can be up to about three times as many.
 ///
-/// `summary_input_tokens` holds across the line and byte paths. Prompted
-/// bytes are the file size times one plus the overlap fraction whatever
-/// the cutting strategy, and those two strategies share that fraction by
-/// construction: `line_overlap / line_chunk_size` is 20/400 and
-/// `byte_overlap / max_chunk_bytes` is 800/16000, both 5%. Whoever changes
-/// one overlap without the other decouples the token figure from the line
-/// path. Text-splitter has no overlap, so for prose and markdown the token
-/// figure overstates by about that 5%: the safe direction for a cost
-/// warning, and deliberate. Tokens use the conventional four-bytes-a-token
-/// ratio.
-pub fn estimate_index_cost(bytes: u64) -> IndexCostEstimate {
-    let indexing = &crate::config::config().indexing;
-    let budget = indexing.max_chunk_bytes.max(1) as u64;
-    // Mirrors the chunker's overlap, which caps at half the budget.
-    let overlap = (fold_chunker::ChunkerConfig::default().byte_overlap as u64).min(budget / 2);
-    let stride = budget.saturating_sub(overlap).max(1);
-
-    let chunks = bytes.div_ceil(stride).max(1);
-    let prompted_bytes = chunks.saturating_mul(budget.min(bytes.max(1)));
+/// `summary_input_tokens` does not depend on where the cuts fall: sections
+/// never overlap, so the summariser reads the file once. Tokens use the
+/// conventional four-bytes-a-token ratio.
+pub fn estimate_index_cost(bytes: u64, language: &str) -> IndexCostEstimate {
+    let budget =
+        ChunkerService::with_config(configured_chunker_config()).section_budget(language) as u64;
     IndexCostEstimate {
-        chunks,
-        summary_input_tokens: prompted_bytes / 4,
+        chunks: bytes.div_ceil(budget).max(1),
+        summary_input_tokens: bytes.div_ceil(4),
     }
 }
 
@@ -183,9 +165,10 @@ async fn large_file_costs(
         if bytes <= LEGACY_MAX_FILE_SIZE || bytes > max_file_bytes {
             continue;
         }
-        let estimate = estimate_index_cost(bytes);
+        let rel_path = IndexerService::relative_path(root, path);
+        let estimate = estimate_index_cost(bytes, &IndexerService::detect_language(&rel_path));
         costs.push(LargeFileCost {
-            path: IndexerService::relative_path(root, path),
+            path: rel_path,
             bytes,
             chunks: estimate.chunks,
             summary_input_tokens: estimate.summary_input_tokens,
@@ -384,7 +367,31 @@ fn unreadable_error_message(op: &str, rel_path: &str, err: &std::io::Error) -> S
 /// content hash is unchanged. Memories without a stamp (pre-versioning)
 /// count as CURRENT so existing indexes stay intact; stamp them with an old
 /// value (e.g. 0) to deliberately trigger a rebuild for one project.
-pub const INDEX_FORMAT_VERSION: u32 = 1;
+///
+/// - 1: chunks of up to 16,000 bytes, by parsed nodes, headings or lines.
+/// - 2: sections that are each embedded whole (`ChunkerService::sections`).
+pub const INDEX_FORMAT_VERSION: u32 = 2;
+
+/// The first format cut by `ChunkerService::sections`.
+const SECTIONS_FORMAT_VERSION: u32 = 2;
+
+/// Whether a row's text came from `ChunkerService::sections`, by the
+/// `index_version` it was stored with. Rows without one are older.
+pub(crate) fn is_cut_into_sections(stored_version: Option<u32>) -> bool {
+    stored_version.is_some_and(|version| version >= SECTIONS_FORMAT_VERSION)
+}
+
+/// A file at most this big gets its links from similarity and paths alone.
+/// Asking the LLM for more costs a call a file, which used to be made only
+/// for files too big for one chunk; sections are smaller than chunks were, so
+/// without this limit most files would pay it.
+const LLM_LINK_MIN_FILE_BYTES: usize = 16_000;
+
+/// Metadata key on a section row: the SHA-256 of the source text its summary
+/// was made from (the row's own `content_hash` metadata is the whole file's).
+/// Rows stored before it existed have none, so the first edit of such a file
+/// summarises it whole and later ones do not.
+pub(crate) const SECTION_HASH_KEY: &str = "section_hash";
 
 /// True only for an explicit operator request to rebuild an unchanged file:
 /// its `index_version` stamped 0. Any real version (older or newer) and an
@@ -498,6 +505,22 @@ const LANGUAGE_MAP: &[(&str, &str)] = &[
     (".properties", "properties"),
 ];
 
+/// How long a job keeps a file slot before it offers it to the jobs waiting.
+///
+/// The slot queue is first come, first served, so giving a slot back after
+/// every file would make jobs alternate file by file. That is only fair when
+/// files cost the same: a job skipping thousands of unchanged files would wait
+/// for one of another job's slow files before each skip, and look stuck for
+/// hours. A turn measured in time lets it skip as many as fit.
+const FILE_TURN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A file slot a job keeps from one file to the next, until its turn is spent
+/// (see [`IndexerService::index_file_in_turn`]). Dropping it frees the slot.
+#[derive(Default)]
+pub struct FileTurn {
+    held: Option<(tokio::sync::OwnedSemaphorePermit, std::time::Instant)>,
+}
+
 /// Service for indexing codebases into memories.
 #[derive(Clone)]
 pub struct IndexerService {
@@ -511,6 +534,8 @@ pub struct IndexerService {
     concurrency_limit: usize,
     /// Process-wide file indexing slots, shared by all project jobs.
     file_slots: Arc<tokio::sync::Semaphore>,
+    /// How long one turn on a file slot lasts. [`FILE_TURN`] outside tests.
+    file_turn: std::time::Duration,
     /// Process-wide LLM summary-call slots, shared by all files and project jobs.
     summary_slots: Arc<tokio::sync::Semaphore>,
     /// Chunker service for extracting semantic code chunks
@@ -733,6 +758,10 @@ struct PassCounters {
     /// Summary reuse hits and misses.
     hits: AtomicUsize,
     misses: AtomicUsize,
+    /// Sections of changed files that kept their summary because their
+    /// source text is unchanged, and sections sent to the LLM.
+    sections_kept: AtomicUsize,
+    sections_summarised: AtomicUsize,
     /// Files over the size cap whose indexed memories were kept because
     /// the file is unchanged.
     over_cap_kept: AtomicUsize,
@@ -830,9 +859,9 @@ struct LlmThrottle {
 
 /// Chunker settings taken from the server config.
 ///
-/// Only the byte ceiling is configurable; line and AST sizing stay at the
-/// chunker's own defaults. The in-place heal re-cuts files with these same
-/// settings to find each chunk row's text.
+/// Only the byte ceiling is configurable, and for sections only downwards;
+/// line and AST sizing stay at the chunker's own defaults. The in-place heal
+/// re-cuts files with these same settings to find each chunk row's text.
 pub(crate) fn configured_chunker_config() -> fold_chunker::ChunkerConfig {
     fold_chunker::ChunkerConfig {
         max_chunk_bytes: crate::config::config().indexing.max_chunk_bytes,
@@ -860,6 +889,7 @@ impl IndexerService {
             file_hashes: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             concurrency_limit: file_limit,
             file_slots: Arc::new(tokio::sync::Semaphore::new(file_limit)),
+            file_turn: FILE_TURN,
             summary_slots: Arc::new(tokio::sync::Semaphore::new(summary_limit)),
             chunker: Arc::new(ChunkerService::with_config(configured_chunker_config())),
             throttle: Arc::new(LlmThrottle::default()),
@@ -885,6 +915,7 @@ impl IndexerService {
             file_hashes: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             concurrency_limit: file_limit,
             file_slots: Arc::new(tokio::sync::Semaphore::new(file_limit)),
+            file_turn: FILE_TURN,
             summary_slots: Arc::new(tokio::sync::Semaphore::new(summary_limit)),
             chunker: Arc::new(ChunkerService::with_config(configured_chunker_config())),
             throttle: Arc::new(LlmThrottle::default()),
@@ -1013,11 +1044,32 @@ impl IndexerService {
         self.concurrency_limit = limit.max(1); // Ensure at least 1
     }
 
-    async fn acquire_file_slot(&self) -> tokio::sync::OwnedSemaphorePermit {
-        Arc::clone(&self.file_slots)
+    /// Make sure `turn` holds a file slot, waiting for one if needed.
+    ///
+    /// A turn that still has time left keeps its slot. A spent one gives the
+    /// slot back and queues again, behind every job already waiting; with
+    /// nobody waiting it gets the slot straight back. A file is never
+    /// interrupted, so a turn can overrun by the file it is on.
+    async fn take_file_turn(&self, turn: &mut FileTurn) {
+        if let Some((_, since)) = &turn.held {
+            if since.elapsed() < self.file_turn {
+                return;
+            }
+        }
+        turn.held = None;
+        let permit = Arc::clone(&self.file_slots)
             .acquire_owned()
             .await
-            .expect("file semaphore is never closed")
+            .expect("file semaphore is never closed");
+        turn.held = Some((permit, std::time::Instant::now()));
+    }
+
+    /// Occupy every free file slot, as other jobs would.
+    #[cfg(test)]
+    pub(crate) fn occupy_file_slots(&self) -> tokio::sync::OwnedSemaphorePermit {
+        Arc::clone(&self.file_slots)
+            .try_acquire_many_owned(self.file_slots.available_permits() as u32)
+            .expect("the free slots can be taken")
     }
 
     async fn acquire_summary_slot(&self) -> tokio::sync::OwnedSemaphorePermit {
@@ -1395,6 +1447,13 @@ impl IndexerService {
 
         let total_files = files.len();
         let progress = Arc::new(progress);
+        // Say how much there is to do before the first file: this job may
+        // now wait for a slot behind others.
+        if total_files > 0 {
+            if let Some(ref callback) = *progress {
+                callback(0, total_files, "");
+            }
+        }
         let cancel = cancel.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
 
         // Raised when a file exhausts the embedding wait-for-recovery
@@ -1411,10 +1470,14 @@ impl IndexerService {
         let llm_saw_unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let llm_stop_walk = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-        // Each job may schedule up to its local window. The shared semaphore
-        // bounds actual file processing across every active project job.
-        stream::iter(files.into_iter().enumerate())
-            .for_each_concurrent(self.concurrency_limit, |(_, file_path)| {
+        // Each job works through its files in up to its local window of lanes.
+        // The shared semaphore bounds actual file processing across every
+        // active project job, and each lane holds its slot for a turn at a
+        // time so that every running job keeps moving.
+        let queue = Arc::new(std::sync::Mutex::new(files.into_iter()));
+        stream::iter(0..self.concurrency_limit)
+            .for_each_concurrent(self.concurrency_limit, |_| {
+                let queue = Arc::clone(&queue);
                 let indexed_count = Arc::clone(&indexed_count);
                 let skipped_count = Arc::clone(&skipped_count);
                 let reuse_counters = Arc::clone(&reuse_counters);
@@ -1438,121 +1501,132 @@ impl IndexerService {
                 let large_indexed = Arc::clone(&large_indexed);
 
                 async move {
-                    // Check cancellation before processing each file
-                    if cancel.load(Ordering::Relaxed)
-                        || embeddings_stalled.load(Ordering::Relaxed)
-                        || llm_stop_walk.load(Ordering::Relaxed)
-                    {
-                        return;
-                    }
+                    let mut turn = FileTurn::default();
+                    loop {
+                        let next = queue.lock().unwrap().next();
+                        let Some(file_path) = next else {
+                            return;
+                        };
 
-                    let _file_permit = self.acquire_file_slot().await;
+                        // Check cancellation before processing each file
+                        if cancel.load(Ordering::Relaxed)
+                            || embeddings_stalled.load(Ordering::Relaxed)
+                            || llm_stop_walk.load(Ordering::Relaxed)
+                        {
+                            return;
+                        }
 
-                    // Cancellation may have happened while this file waited
-                    // for a global slot.
-                    if cancel.load(Ordering::Relaxed)
-                        || embeddings_stalled.load(Ordering::Relaxed)
-                        || llm_stop_walk.load(Ordering::Relaxed)
-                    {
-                        return;
-                    }
+                        self.take_file_turn(&mut turn).await;
 
-                    match self
-                        .index_file_inner(
-                            &file_path,
-                            &project,
-                            &root,
-                            author.as_deref(),
-                            force,
-                            &job_id,
-                            checkpoint.as_ref(),
-                            Some(&cancel),
-                            git_dates.as_deref(),
-                            Some(reuse_counters.as_ref()),
-                        )
-                        .await
-                    {
-                        Ok(indexed) => {
-                            if indexed {
-                                indexed_count.fetch_add(1, Ordering::Relaxed);
-                                if !large_paths.is_empty() {
-                                    let rel = IndexerService::relative_path(&root, &file_path);
-                                    if large_paths.contains(&rel) {
-                                        large_indexed.lock().unwrap().insert(rel);
+                        // Cancellation may have happened while this lane waited
+                        // for a global slot.
+                        if cancel.load(Ordering::Relaxed)
+                            || embeddings_stalled.load(Ordering::Relaxed)
+                            || llm_stop_walk.load(Ordering::Relaxed)
+                        {
+                            return;
+                        }
+
+                        match self
+                            .index_file_inner(
+                                &file_path,
+                                &project,
+                                &root,
+                                author.as_deref(),
+                                force,
+                                &job_id,
+                                checkpoint.as_ref(),
+                                Some(&cancel),
+                                git_dates.as_deref(),
+                                Some(reuse_counters.as_ref()),
+                            )
+                            .await
+                        {
+                            Ok(indexed) => {
+                                if indexed {
+                                    indexed_count.fetch_add(1, Ordering::Relaxed);
+                                    if !large_paths.is_empty() {
+                                        let rel = IndexerService::relative_path(&root, &file_path);
+                                        if large_paths.contains(&rel) {
+                                            large_indexed.lock().unwrap().insert(rel);
+                                        }
                                     }
+                                } else {
+                                    skipped_count.fetch_add(1, Ordering::Relaxed);
                                 }
-                            } else {
-                                skipped_count.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                if matches!(&e, Error::EmbeddingUnavailable(_)) {
+                                    embeddings_stalled.store(true, Ordering::Relaxed);
+                                } else if matches!(&e, Error::LlmUnavailable(_)) {
+                                    llm_saw_unavailable.store(true, Ordering::Relaxed);
+                                    // When the live probe fails (401/403/500/no LLM),
+                                    // wait_for_llm_slot now fails fast with zero calls,
+                                    // so continuing lets raw/single-chunk and reused
+                                    // files later in the walk still index. When the
+                                    // probe passes while real calls fail, stop the walk
+                                    // immediately to avoid burning calls per file.
+                                    let route = self.llm.route_for_project(&project.id).await;
+                                    let probe_ok = match self.guard.as_ref() {
+                                        Some(guard) => guard.probe_llm_after_failure(&route).await,
+                                        None => self.llm.is_available_on(&route).await,
+                                    };
+                                    if probe_ok {
+                                        llm_stop_walk.store(true, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    let rel_path = Self::relative_path(&root, &file_path);
+                                    // A failure already recorded by a previous
+                                    // job (marker predates this pass) is known,
+                                    // not news; the count feeds the issue #48
+                                    // complete-with-failures decision.
+                                    if previously_failed.contains(&rel_path) {
+                                        known_error_count.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    // Leave a countable record so the file does
+                                    // not read as healthy until it is retried
+                                    // (#43). Skipped for a provider outage
+                                    // above: that says nothing about the file.
+                                    self.mark_file_failed(&project, &rel_path, &e, &job_id)
+                                        .await;
+                                }
+                                warn!(
+                                    file = %file_path.display(),
+                                    error = %e,
+                                    "CHUNK_FAIL: error indexing file"
+                                );
+                                error_count.fetch_add(1, Ordering::Relaxed);
+                                let mut details = error_details.lock().unwrap();
+                                if details.len() < MAX_FILE_ERROR_DETAILS {
+                                    details.push(FileIndexError {
+                                        path: file_path
+                                            .strip_prefix(&root)
+                                            .unwrap_or(&file_path)
+                                            .display()
+                                            .to_string(),
+                                        error: e.to_string(),
+                                    });
+                                }
                             }
                         }
-                        Err(e) => {
-                            if matches!(&e, Error::EmbeddingUnavailable(_)) {
-                                embeddings_stalled.store(true, Ordering::Relaxed);
-                            } else if matches!(&e, Error::LlmUnavailable(_)) {
-                                llm_saw_unavailable.store(true, Ordering::Relaxed);
-                                // When the live probe fails (401/403/500/no LLM),
-                                // wait_for_llm_slot now fails fast with zero calls,
-                                // so continuing lets raw/single-chunk and reused
-                                // files later in the walk still index. When the
-                                // probe passes while real calls fail, stop the walk
-                                // immediately to avoid burning calls per file.
-                                let probe_ok = match self.guard.as_ref() {
-                                    Some(guard) => guard.probe_llm_after_failure().await,
-                                    None => self.llm.is_available().await,
-                                };
-                                if probe_ok {
-                                    llm_stop_walk.store(true, Ordering::Relaxed);
-                                }
-                            } else {
-                                let rel_path = Self::relative_path(&root, &file_path);
-                                // A failure already recorded by a previous
-                                // job (marker predates this pass) is known,
-                                // not news; the count feeds the issue #48
-                                // complete-with-failures decision.
-                                if previously_failed.contains(&rel_path) {
-                                    known_error_count.fetch_add(1, Ordering::Relaxed);
-                                }
-                                // Leave a countable record so the file does
-                                // not read as healthy until it is retried
-                                // (#43). Skipped for a provider outage
-                                // above: that says nothing about the file.
-                                self.mark_file_failed(&project, &rel_path, &e, &job_id)
-                                    .await;
-                            }
-                            warn!(
-                                file = %file_path.display(),
-                                error = %e,
-                                "CHUNK_FAIL: error indexing file"
+
+                        let completed = processed_count.fetch_add(1, Ordering::Relaxed) + 1;
+
+                        // Log RSS every 5 files to track memory growth
+                        if completed % 5 == 0 || completed == total_files {
+                            info!(
+                                project = %project.slug,
+                                job_id = %job_id,
+                                completed,
+                                total = total_files,
+                                rss = %rss_label(),
+                                "MEMORY_PROFILE: progress"
                             );
-                            error_count.fetch_add(1, Ordering::Relaxed);
-                            let mut details = error_details.lock().unwrap();
-                            if details.len() < MAX_FILE_ERROR_DETAILS {
-                                details.push(FileIndexError {
-                                    path: file_path
-                                        .strip_prefix(&root)
-                                        .unwrap_or(&file_path)
-                                        .display()
-                                        .to_string(),
-                                    error: e.to_string(),
-                                });
-                            }
                         }
-                    }
 
-                    let completed = processed_count.fetch_add(1, Ordering::Relaxed) + 1;
-
-                    // Log RSS every 5 files to track memory growth
-                    if completed % 5 == 0 || completed == total_files {
-                        info!(
-                            completed,
-                            total = total_files,
-                            rss = %rss_label(),
-                            "MEMORY_PROFILE: progress"
-                        );
-                    }
-
-                    if let Some(ref callback) = *progress {
-                        callback(completed, total_files, &file_path.display().to_string());
+                        if let Some(ref callback) = *progress {
+                            callback(completed, total_files, &file_path.display().to_string());
+                        }
                     }
                 }
             })
@@ -1706,6 +1780,16 @@ impl IndexerService {
             &format!(
                 "Summary reuse totals: reuse_hits={} reuse_misses={}",
                 stats.summary_reuse_hits, stats.summary_reuse_misses
+            ),
+        )
+        .await;
+        self.log_to_job(
+            job_id,
+            LogLevel::Info,
+            &format!(
+                "Section summary totals: kept={} summarised={}",
+                reuse_counters.sections_kept.load(Ordering::Relaxed),
+                reuse_counters.sections_summarised.load(Ordering::Relaxed)
             ),
         )
         .await;
@@ -1899,6 +1983,7 @@ impl IndexerService {
     /// validation error), writes the same `index_failed` marker that the
     /// project walk writes so pushed files that fail are visible in project
     /// health and counted by issue #48's known-failure rule.
+    #[allow(clippy::too_many_arguments)]
     pub async fn index_file(
         &self,
         file_path: &Path,
@@ -1909,7 +1994,34 @@ impl IndexerService {
         job_id: &str,
         checkpoint: Option<&IndexJobCheckpoint>,
     ) -> Result<bool> {
-        let _file_permit = self.acquire_file_slot().await;
+        self.index_file_in_turn(
+            &mut FileTurn::default(),
+            file_path,
+            project,
+            root,
+            author,
+            force,
+            job_id,
+            checkpoint,
+        )
+        .await
+    }
+
+    /// [`Self::index_file`] for a job with several files: pass the same
+    /// `turn` for each, and drop it after the last.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn index_file_in_turn(
+        &self,
+        turn: &mut FileTurn,
+        file_path: &Path,
+        project: &Project,
+        root: &Path,
+        author: Option<&str>,
+        force: bool,
+        job_id: &str,
+        checkpoint: Option<&IndexJobCheckpoint>,
+    ) -> Result<bool> {
+        self.take_file_turn(turn).await;
         let result = self
             .index_file_inner(
                 file_path, project, root, author, force, job_id, checkpoint, None, None, None,
@@ -2503,25 +2615,36 @@ impl IndexerService {
             self.record_llm_failure();
         }
 
+        // The callers write an index_failed marker for any failure that is
+        // not a provider outage. The file's old memories go first, so none
+        // is left behind the marker, and none of their vectors.
+        if result
+            .as_ref()
+            .is_err_and(|e| !matches!(e, Error::EmbeddingUnavailable(_) | Error::LlmUnavailable(_)))
+        {
+            self.clear_replaced_memories(project, &rel_path).await;
+        }
+
         if result.is_ok() {
             Self::record_checkpoint(checkpoint, &rel_path, &content_hash_value).await?;
         }
         result
     }
 
-    /// Check LLM availability and apply the adaptive throttle gate before
-    /// making LLM calls on a summary-reuse miss. Returns `Ok(None)` if cancelled,
+    /// Check that the project's LLM provider is available and apply the
+    /// adaptive throttle gate before making LLM calls on a summary-reuse miss. Returns `Ok(None)` if cancelled,
     /// or `Err(Error::LlmUnavailable)` immediately when the guard or LLM
     /// service already knows no LLM provider can answer (so the job pauses
     /// cleanly and frees its indexing slot instead of sleeping for minutes).
     async fn wait_for_llm_slot(
         &self,
+        route: &LlmRoute,
         rel_path: &str,
         cancel: Option<&CancellationFlag>,
     ) -> Result<Option<(bool, std::time::Instant)>> {
         let llm_ok = match self.guard.as_ref() {
-            Some(guard) => guard.llm_healthy().await,
-            None => self.llm.is_available().await,
+            Some(guard) => guard.llm_healthy(route).await,
+            None => self.llm.is_available_on(route).await,
         };
         if !llm_ok {
             warn!(
@@ -2775,7 +2898,7 @@ impl IndexerService {
             }
         }
 
-        let cost = estimate_index_cost(file_size);
+        let cost = estimate_index_cost(file_size, &Self::detect_language(rel_path));
         warn!(
             file = %rel_path,
             size = file_size,
@@ -3186,6 +3309,33 @@ impl IndexerService {
         }
     }
 
+    /// Delete the memories an attempt is about to replace (summary + old
+    /// chunks), but KEEP an index_failed marker (issue #48).
+    ///
+    /// The outcome of the attempt is not known until its rows are stored: if
+    /// it is interrupted (container restart mid-pass, provider stall), a
+    /// deleted marker is gone with no outcome to replace it, the next pass's
+    /// pre-walk snapshot forgets the path, and the job retries LLM work on a
+    /// failure it already knew about. The marker holds no metadata
+    /// content_hash, so it never satisfies change detection; it is replaced
+    /// when the attempt resolves: by the real rows on success (they upsert
+    /// over its id) or by mark_file_failed on failure.
+    async fn clear_replaced_memories(&self, project: &Project, rel_path: &str) {
+        match self
+            .memory_service
+            .delete_by_file_path_keeping_failure_marker(&project.id, &project.slug, rel_path)
+            .await
+        {
+            Ok(deleted) if deleted > 0 => {
+                info!(file = %rel_path, deleted = deleted, "Cleaned up old memories for changed file");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(file = %rel_path, error = %e, "Failed to clean up old memories (proceeding anyway)");
+            }
+        }
+    }
+
     /// Index a file's raw content as a single memory, without chunking or
     /// LLM summarisation.
     ///
@@ -3280,7 +3430,8 @@ impl IndexerService {
     /// Index a file using the chunk-first approach.
     ///
     /// 1. Chunk the content using the chunker service
-    /// 2. LLM summarises each chunk individually (title + summary)
+    /// 2. LLM summarises the chunks (title + summary), except those a changed
+    ///    file still holds word for word, which keep the summary they have
     /// 3. LLM produces an overall file summary from the chunk summaries
     /// 4. Create the Memory record with the file-level summary
     /// 5. Store chunks (with LLM-generated titles) and embed everything
@@ -3312,31 +3463,6 @@ impl IndexerService {
             "MEMORY_PROFILE: file start"
         );
 
-        // Step 0: Delete the file's existing memories (summary + old chunks)
-        // for a clean slate when re-indexing a changed file — but KEEP an
-        // index_failed marker (issue #48). The outcome of this attempt is
-        // not known yet: if the attempt is interrupted here (container
-        // restart mid-pass, provider stall), a deleted marker is gone with
-        // no outcome to replace it, the next pass's pre-walk snapshot
-        // forgets the path, and the job retries LLM work on a failure it
-        // already knew about. The marker holds no metadata content_hash,
-        // so it never satisfies change detection; it is replaced when this
-        // attempt resolves — by the real rows on success (they upsert over
-        // its id) or by mark_file_failed on failure.
-        match self
-            .memory_service
-            .delete_by_file_path_keeping_failure_marker(&project.id, &project.slug, rel_path)
-            .await
-        {
-            Ok(deleted) if deleted > 0 => {
-                info!(file = %rel_path, deleted = deleted, "Cleaned up old memories for changed file");
-            }
-            Ok(_) => {}
-            Err(e) => {
-                warn!(file = %rel_path, error = %e, "Failed to clean up old memories (proceeding anyway)");
-            }
-        }
-
         // Step 1: Chunk the content
         info!(
             file = %rel_path,
@@ -3354,15 +3480,21 @@ impl IndexerService {
         // blocking pool so the runtime stays responsive whatever the file
         // sizes and concurrency. The content clone is transient and small
         // next to the owned copies the chunker produces anyway.
-        let mut code_chunks = {
+        // The section hashes scan the same bytes, so they are taken there too.
+        let (mut code_chunks, section_hashes) = {
             let chunker = Arc::clone(&self.chunker);
             let content_owned = content.to_string();
             let language_owned = language.to_string();
-            tokio::task::spawn_blocking(move || chunker.chunk(&content_owned, &language_owned))
-                .await
-                .map_err(|e| {
-                    Error::Internal(format!("Chunking task failed for {}: {}", rel_path, e))
-                })?
+            tokio::task::spawn_blocking(move || {
+                let chunks = chunker.sections(&content_owned, &language_owned);
+                let hashes: Vec<String> = chunks
+                    .iter()
+                    .map(|c| Self::content_hash(&c.content))
+                    .collect();
+                (chunks, hashes)
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("Chunking task failed for {}: {}", rel_path, e)))?
         };
         let chunk_ms = chunk_start.elapsed().as_millis() as u64;
         if code_chunks.is_empty() {
@@ -3372,6 +3504,7 @@ impl IndexerService {
             // the old skip marker spent on its placeholder, but the content
             // becomes searchable (issue #37).
             info!(file = %rel_path, "No chunks produced, indexing raw content directly");
+            self.clear_replaced_memories(project, rel_path).await;
             return self
                 .index_file_raw(
                     content,
@@ -3402,7 +3535,9 @@ impl IndexerService {
         );
 
         // Reuse existing LLM summaries across projects when an identical file
-        // (same source content hash, language, and chunk line ranges) is already indexed.
+        // (same source content hash, language, and chunk line ranges) is already
+        // indexed. A copy indexed in format 1 was cut elsewhere, so it matches
+        // only where the cuts happen to agree.
         let chunk_ranges: Vec<(i32, i32)> = code_chunks
             .iter()
             .map(|c| (c.start_line as i32, c.end_line as i32))
@@ -3413,6 +3548,7 @@ impl IndexerService {
                     content_hash_value,
                     language,
                     &chunk_ranges,
+                    &section_hashes,
                     &project.id,
                     rel_path,
                 )
@@ -3450,8 +3586,44 @@ impl IndexerService {
             );
         }
 
+        // A changed file keeps the summary of every section whose source text
+        // is still in it, wherever the section now sits, so a small edit to a
+        // big file pays for the sections it touched and the file summary. A
+        // force pass asked for new summaries and gets them. A single-section
+        // file has nothing to keep once it changed.
+        let mut known_summaries: Vec<Option<(String, String)>> = vec![None; total_chunks];
+        if !force && !reused_summary && total_chunks > 1 {
+            match self
+                .memory_service
+                .section_summaries_by_source_hash(&project.id, rel_path, language)
+                .await
+            {
+                Ok(stored) => {
+                    for (known, hash) in known_summaries.iter_mut().zip(&section_hashes) {
+                        *known = stored.get(hash).cloned();
+                    }
+                }
+                Err(e) => {
+                    warn!(file = %rel_path, error = %e, "Section summary lookup failed; summarising the whole file");
+                }
+            }
+        }
+        let sections_kept = known_summaries.iter().flatten().count();
+        if sections_kept > 0 {
+            info!(
+                project = %project.slug,
+                job_id = %job_id,
+                file = %rel_path,
+                sections = total_chunks,
+                kept = sections_kept,
+                summarising = total_chunks - sections_kept,
+                "Unchanged sections keep their summaries"
+            );
+        }
+
+        let llm_route = self.llm.route_for_project(&project.id).await;
         let llm_slot = if !reused_summary {
-            match self.wait_for_llm_slot(rel_path, cancel).await? {
+            match self.wait_for_llm_slot(&llm_route, rel_path, cancel).await? {
                 Some(slot) => Some(slot),
                 None => return Ok(false),
             }
@@ -3465,8 +3637,8 @@ impl IndexerService {
         // every file and project job. `buffered` keeps results in order and
         // `try_collect` fails fast on the first error.
         let indexing_cfg = &crate::config::config().indexing;
-        let summary_concurrency =
-            indexing_cfg.effective_chunk_summary_concurrency(self.llm.all_providers_local());
+        let summary_concurrency = indexing_cfg
+            .effective_chunk_summary_concurrency(self.llm.is_local_on(&llm_route).await);
         let batch_size = indexing_cfg.chunk_summary_batch.max(1);
         let summarise_start = std::time::Instant::now();
         // Box the per-batch futures: the opaque closure/future type otherwise
@@ -3479,25 +3651,32 @@ impl IndexerService {
         // mirrors the truncation summarize_chunk applies.
         const SECTION_CHAR_CAP: usize = 16_000;
         const BATCH_CHAR_BUDGET: usize = 48_000; // ≈12k input tokens of sections
+
+        // A kept section ends the batch before it, so every batch is a run of
+        // neighbouring sections and the prompt's section numbers stay true.
         let mut batches: Vec<(usize, Vec<&str>)> = Vec::new();
-        {
-            let mut start = 0usize;
-            let mut current: Vec<&str> = Vec::new();
-            let mut current_chars = 0usize;
-            for (i, chunk) in code_chunks.iter().enumerate() {
-                let len = chunk.content.len().min(SECTION_CHAR_CAP);
-                let full = !current.is_empty()
-                    && (current.len() >= batch_size || current_chars + len > BATCH_CHAR_BUDGET);
-                if full {
-                    batches.push((start, std::mem::take(&mut current)));
-                    start = i;
-                    current_chars = 0;
-                }
-                current.push(chunk.content.as_str());
-                current_chars += len;
+        let mut batch_open = false;
+        let mut batch_chars = 0usize;
+        for (i, chunk) in code_chunks.iter().enumerate() {
+            if known_summaries[i].is_some() {
+                batch_open = false;
+                continue;
             }
-            if !current.is_empty() {
-                batches.push((start, current));
+            let len = chunk.content.len().min(SECTION_CHAR_CAP);
+            match batches.last_mut() {
+                Some((_, contents))
+                    if batch_open
+                        && contents.len() < batch_size
+                        && batch_chars + len <= BATCH_CHAR_BUDGET =>
+                {
+                    contents.push(chunk.content.as_str());
+                    batch_chars += len;
+                }
+                _ => {
+                    batches.push((i, vec![chunk.content.as_str()]));
+                    batch_open = true;
+                    batch_chars = len;
+                }
             }
         }
         // When the whole file fits in one batch (most files), a single
@@ -3507,7 +3686,7 @@ impl IndexerService {
             reused.as_ref().map(|r| r.file_summary.clone());
         let chunk_summaries: Vec<(String, String)> = if let Some(reused) = reused {
             reused.chunk_summaries
-        } else if batches.len() == 1 {
+        } else if batches.len() == 1 && sections_kept == 0 {
             let contents = &batches[0].1;
             let combined = {
                 let _summary_permit = self.acquire_summary_slot().await;
@@ -3554,6 +3733,7 @@ impl IndexerService {
                 }
             }
         } else {
+            let first_indices: Vec<usize> = batches.iter().map(|(first, _)| *first).collect();
             let summary_futures: Vec<_> = batches
                 .into_iter()
                 .map(|(first_index, contents)| {
@@ -3586,14 +3766,25 @@ impl IndexerService {
                     fut
                 })
                 .collect();
-            stream::iter(summary_futures)
+            let summarised = stream::iter(summary_futures)
                 .buffered(summary_concurrency)
                 .try_collect::<Vec<Vec<(String, String)>>>()
-                .await?
+                .await?;
+            for (first_index, summaries) in first_indices.into_iter().zip(summarised) {
+                for (known, summary) in known_summaries[first_index..].iter_mut().zip(summaries) {
+                    *known = Some(summary);
+                }
+            }
+            known_summaries
                 .into_iter()
-                .flatten()
+                .map(Option::unwrap_or_default)
                 .collect()
         };
+        if let Some(c) = reuse_counters.filter(|_| !reused_summary) {
+            c.sections_kept.fetch_add(sections_kept, Ordering::Relaxed);
+            c.sections_summarised
+                .fetch_add(total_chunks - sections_kept, Ordering::Relaxed);
+        }
 
         let summarise_ms = summarise_start.elapsed().as_millis() as u64;
         let summaries_bytes: usize = chunk_summaries.iter().map(|(t, s)| t.len() + s.len()).sum();
@@ -3657,6 +3848,11 @@ impl IndexerService {
             git_dates,
         )
         .await;
+
+        // Every summary is in hand: only now do the file's old memories go. An
+        // attempt that stops earlier (provider outage, pause, restart) leaves
+        // them searchable, and the next one can still keep their summaries.
+        self.clear_replaced_memories(project, rel_path).await;
 
         // Step 5-6: Only create a file-level sentinel memory when there are
         // multiple chunks. For single-chunk files the chunk IS the file —
@@ -3723,7 +3919,7 @@ impl IndexerService {
 
             // Auto-link (skip LLM link suggestions on reused files so a hit makes zero LLM calls)
             if let Some(ref linker) = self.linker {
-                let link_result = if reused_summary {
+                let link_result = if reused_summary || content.len() <= LLM_LINK_MIN_FILE_BYTES {
                     linker
                         .auto_link_without_llm_for_indexing_job(
                             &project.id,
@@ -3816,6 +4012,12 @@ impl IndexerService {
             chunk_metadata.insert(
                 "chunk_index".to_string(),
                 serde_json::Value::Number(i.into()),
+            );
+            // What the summary was made from: a later edit of the file keeps
+            // this summary for as long as this text stays in the file.
+            chunk_metadata.insert(
+                SECTION_HASH_KEY.to_string(),
+                serde_json::Value::String(section_hashes[i].clone()),
             );
             chunk_metadata.insert(
                 "index_version".to_string(),
@@ -4086,27 +4288,27 @@ mod tests {
     /// with (#43).
     #[test]
     fn cost_estimate_accounts_for_every_byte_and_scales_with_size() {
-        // The chunk figure accounts for the whole file at the byte budget:
-        // chunks * max_chunk_bytes >= bytes. That is the only relation it
-        // guarantees; it is neither a ceiling nor a floor on the real chunk
-        // count, whose direction depends on the chunking path (#43).
-        let budget = crate::config::config().indexing.max_chunk_bytes.max(1) as u64;
-        for bytes in [1_000u64, 2_210_782, 2_441_154, 40_800_000] {
-            let est = estimate_index_cost(bytes);
-            assert!(
-                est.chunks.saturating_mul(budget) >= bytes,
-                "whole-file relation violated for {} bytes: {} chunks x {} budget",
-                bytes,
-                est.chunks,
-                budget
-            );
+        // The chunk figure accounts for the whole file at the section budget:
+        // chunks * budget >= bytes, and one chunk fewer would not hold it.
+        for (language, limit) in [
+            ("json", fold_chunker::MAX_CODE_SECTION_BYTES),
+            ("markdown", fold_chunker::MAX_TEXT_SECTION_BYTES),
+        ] {
+            let budget = limit.min(crate::config::config().indexing.max_chunk_bytes) as u64;
+            for bytes in [1_000u64, 2_210_782, 2_441_154, 40_800_000] {
+                let chunks = estimate_index_cost(bytes, language).chunks;
+                assert!(
+                    chunks * budget >= bytes && (chunks - 1) * budget < bytes,
+                    "{language}: {bytes} bytes in {chunks} chunks of {budget}"
+                );
+            }
         }
 
-        let small = estimate_index_cost(1_000);
+        let small = estimate_index_cost(1_000, "json");
         assert_eq!(small.chunks, 1, "a small file is one chunk");
         assert!(small.summary_input_tokens > 0);
 
-        let big = estimate_index_cost(40_800_000);
+        let big = estimate_index_cost(40_800_000, "json");
         assert!(
             big.chunks > 2_000,
             "a 40.8 MB export should be thousands of chunks, got {}",
@@ -4117,7 +4319,7 @@ mod tests {
 
         // An empty file still costs one call, not zero and not a divide by
         // zero.
-        assert_eq!(estimate_index_cost(0).chunks, 1);
+        assert_eq!(estimate_index_cost(0, "json").chunks, 1);
     }
 
     /// Every failure kind maps to a stage, so an `index_failed` marker
@@ -5805,5 +6007,210 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    // ── Jobs sharing file slots ──────────────────────────────────────
+
+    /// A turn keeps its slot while it has time left, even with another job
+    /// waiting, and once spent goes behind that job.
+    #[tokio::test]
+    async fn a_file_turn_is_kept_until_spent_then_goes_to_the_job_waiting() {
+        use std::time::Duration;
+
+        let (_db, mut indexer, server) = indexer_with_slow_embeddings(Duration::ZERO).await;
+        indexer.file_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        indexer.file_turn = Duration::from_secs(3600);
+        let mut out_of_time = indexer.clone();
+        out_of_time.file_turn = Duration::ZERO;
+
+        let mut first = FileTurn::default();
+        let mut second = FileTurn::default();
+        indexer.take_file_turn(&mut first).await;
+        let mut second_waits = Box::pin(indexer.take_file_turn(&mut second));
+        assert!(futures::poll!(second_waits.as_mut()).is_pending());
+
+        // Time left: the next file goes ahead of the waiting job.
+        indexer.take_file_turn(&mut first).await;
+        assert!(futures::poll!(second_waits.as_mut()).is_pending());
+
+        // Time spent: the waiting job gets the slot, the first one queues.
+        let mut first_waits = Box::pin(out_of_time.take_file_turn(&mut first));
+        assert!(futures::poll!(first_waits.as_mut()).is_pending());
+        second_waits.await;
+        assert!(second.held.is_some());
+        assert!(futures::poll!(first_waits.as_mut()).is_pending());
+
+        // Dropping a turn frees its slot.
+        drop(second);
+        first_waits.await;
+        assert!(first.held.is_some());
+
+        // With nobody waiting, a spent turn gets the slot straight back.
+        out_of_time.take_file_turn(&mut first).await;
+        assert!(first.held.is_some());
+
+        server.abort();
+    }
+
+    /// Two jobs share one file slot: one has slow files, the other only
+    /// unchanged files to pass over. Alternating file by file, the second
+    /// would pay one slow file for each file it skips, and could only finish
+    /// after the first.
+    #[tokio::test]
+    async fn two_jobs_sharing_one_file_slot_both_make_progress() {
+        use std::time::Duration;
+
+        const SLOW_FILES: usize = 40;
+        const UNCHANGED_FILES: usize = 80;
+
+        let (db, mut indexer, server) =
+            indexer_with_slow_embeddings(Duration::from_millis(50)).await;
+        indexer.concurrency_limit = 1;
+        indexer.file_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        indexer.file_turn = Duration::from_millis(200);
+
+        let slow_dir = tempfile::tempdir().unwrap();
+        for i in 0..SLOW_FILES {
+            std::fs::write(
+                slow_dir.path().join(format!("note-{i}.md")),
+                format!("Note {i} is one line long and has to be embedded before it is stored."),
+            )
+            .unwrap();
+        }
+        let unchanged_dir = tempfile::tempdir().unwrap();
+        for i in 0..UNCHANGED_FILES {
+            std::fs::write(unchanged_dir.path().join(format!("tiny-{i}.md")), "x").unwrap();
+        }
+        let slow = local_project(&db, "slow", slow_dir.path()).await;
+        let unchanged = local_project(&db, "unchanged", unchanged_dir.path()).await;
+        indexer
+            .index_project(&unchanged, None, None, None, false, "job-first", None)
+            .await
+            .unwrap();
+
+        let slow_done = Arc::new(AtomicUsize::new(0));
+        let slow_job = {
+            let indexer = indexer.clone();
+            let slow_done = Arc::clone(&slow_done);
+            tokio::spawn(async move {
+                let progress: ProgressCallback =
+                    Box::new(move |done, _, _| slow_done.store(done, Ordering::SeqCst));
+                indexer
+                    .index_project(&slow, None, Some(progress), None, false, "job-slow", None)
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while slow_done.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the slow job starts");
+
+        let skipped = indexer
+            .index_project(&unchanged, None, None, None, false, "job-again", None)
+            .await
+            .unwrap();
+        let slow_done_by_then = slow_done.load(Ordering::SeqCst);
+        assert_eq!(skipped.skipped_files, UNCHANGED_FILES);
+        assert!(
+            slow_done_by_then < SLOW_FILES,
+            "the job with nothing to do had to wait for all the slow files"
+        );
+
+        let finished = slow_job.await.unwrap().unwrap();
+        assert_eq!(finished.indexed_files, SLOW_FILES);
+
+        server.abort();
+    }
+
+    /// A project row and its indexer-side project, rooted at `root`.
+    async fn local_project(db: &DbPool, id: &str, root: &Path) -> Project {
+        let root = root.to_string_lossy().to_string();
+        sqlx::query(
+            "INSERT INTO projects (id, slug, name, provider, root_path) \
+             VALUES (?, ?, ?, 'local', ?)",
+        )
+        .bind(id)
+        .bind(id)
+        .bind(id)
+        .bind(&root)
+        .execute(db)
+        .await
+        .unwrap();
+        let mut project = Project::new(id.to_string());
+        project.id = id.to_string();
+        project.slug = id.to_string();
+        project.root_path = Some(root);
+        project
+    }
+
+    /// An indexer whose embedding provider answers after `delay`. Its LLM is
+    /// configured but never reachable, so index only single-section files.
+    async fn indexer_with_slow_embeddings(
+        delay: std::time::Duration,
+    ) -> (DbPool, IndexerService, tokio::task::JoinHandle<()>) {
+        use axum::{routing::post, Json, Router};
+        use serde_json::json;
+
+        let db = crate::db::init_pool(":memory:").await.unwrap();
+        crate::db::migrate(&db).await.unwrap();
+
+        let app = Router::new().route(
+            "/embeddings",
+            post(move || async move {
+                tokio::time::sleep(delay).await;
+                Json(json!({"data": [{"embedding": vec![0.1_f32; 768], "index": 0}]}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let embeddings = Arc::new(
+            crate::services::EmbeddingService::from_config(&crate::config::EmbeddingConfig {
+                providers: vec![crate::config::EmbeddingProvider {
+                    name: "openai".to_string(),
+                    base_url: format!("http://{address}"),
+                    model: "text-embedding-3-small".to_string(),
+                    api_key: "test-key".to_string(),
+                    priority: 1,
+                    search_priority: None,
+                }],
+                dimension: 768,
+            })
+            .unwrap(),
+        );
+        let llm = Arc::new(crate::services::LlmService::from_config(
+            &crate::config::LlmConfig {
+                providers: vec![crate::config::LlmProvider {
+                    name: "test".to_string(),
+                    provider_type: Some("openai_compat".to_string()),
+                    base_url: "http://127.0.0.1:9".to_string(),
+                    model: "test".to_string(),
+                    api_key: "unused".to_string(),
+                    priority: 1,
+                    extra_headers: None,
+                }],
+            },
+        ));
+        let qdrant = Arc::new(
+            crate::services::QdrantService::new_stub_store(&fold_qdrant::QdrantConfig::new(
+                "http://127.0.0.1:1",
+                "test_file_turns_",
+            ))
+            .unwrap(),
+        );
+        let memory = MemoryService::new(
+            db.clone(),
+            qdrant,
+            embeddings,
+            llm.clone(),
+            Arc::new(FoldStorageService::new()),
+        );
+        (db, IndexerService::new(memory, llm), server)
     }
 }

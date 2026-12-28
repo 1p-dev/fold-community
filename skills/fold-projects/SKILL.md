@@ -42,7 +42,7 @@ Admins can root a local project anywhere except `/proc`, `/sys` and `/dev`. A no
 
 ## Create a project (remote — GitHub)
 
-> **GitLab is not fully supported yet.** Fold 0.6.4 refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
+> **GitLab is not fully supported yet.** From 0.6.4, Fold refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" \
@@ -65,7 +65,7 @@ Post-create, the worker:
 3. Registers a webhook (best-effort, non-blocking) so future pushes trigger reindex.
 4. Queues an initial `index_repo` job.
 
-If the connected account isn't set up yet, see `connect_account` in MCP or the UI's Connections page.
+If the connected account isn't set up yet, connect it from a signed-in browser session in the Fold UI's Connections page.
 
 ### MCP shortcut for GitHub
 
@@ -93,7 +93,7 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/projects/$SLUG/stat
 
 ## Update include/exclude patterns
 
-> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 indexes them, apart from installed dependencies.
+> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 and later index them, apart from installed dependencies.
 
 ```bash
 curl -X PATCH -H "Authorization: Bearer $TOKEN" \

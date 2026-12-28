@@ -9,11 +9,15 @@
 //! use fold_chunker::{ChunkerService, ChunkStrategy};
 //!
 //! let service = ChunkerService::new();
-//! let chunks = service.chunk("fn hello() { }", "rust");
+//! let sections = service.sections("fn hello() {\n    greet();\n}\n", "rust");
 //! ```
 
 use regex::Regex;
 use tracing::{debug, info, warn};
+
+mod sections;
+
+pub use sections::{MAX_CODE_SECTION_BYTES, MAX_TEXT_SECTION_BYTES};
 
 /// Chunking strategy based on file type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,7 +155,12 @@ impl ChunkerService {
         }
     }
 
-    /// Chunk content based on detected language
+    /// Cut content the way index format 1 did.
+    ///
+    /// New and changed files are cut by [`ChunkerService::sections`]. This
+    /// stays, unchanged, because files indexed before it keep the chunks they
+    /// have until they change, and rebuilding one of their vectors needs the
+    /// exact text its chunk held.
     pub fn chunk(&self, content: &str, language: &str) -> Vec<CodeChunk> {
         let strategy = self.select_strategy(language);
         debug!(language = %language, strategy = ?strategy, "Chunking content");
@@ -311,8 +320,10 @@ impl ChunkerService {
     // Tree-sitter AST Chunking
     // =========================================================================
 
-    /// Chunk code using tree-sitter AST
-    fn chunk_ast(&self, content: &str, language: &str) -> Vec<CodeChunk> {
+    /// Parse code with tree-sitter and return its interesting nodes in source
+    /// order, not overlapping. `None` when the file is too large, has no
+    /// grammar, or does not parse in time.
+    fn parse_nodes(&self, content: &str, language: &str) -> Option<Vec<CodeChunk>> {
         // Guard: skip tree-sitter for very large files to avoid pathological
         // grammar cases that can cause multi-GB allocations (see OOM on
         // fold-chunker/src/lib.rs where tree-sitter-rust tried to allocate 13 GiB).
@@ -324,16 +335,13 @@ impl ChunkerService {
                 limit = MAX_TREE_SITTER_BYTES,
                 "File too large for tree-sitter, falling back to line-based"
             );
-            return self.chunk_lines(content);
+            return None;
         }
 
         // Create a FRESH parser each time instead of reusing cached ones.
         // Reused parsers caused multi-GB memory consumption on certain Rust
         // files, likely due to accumulated internal state in the C scanner.
-        let mut parser = match self.create_parser(language) {
-            Some(p) => p,
-            None => return self.chunk_lines(content),
-        };
+        let mut parser = self.create_parser(language)?;
 
         // Enforce a parse timeout via progress callback to prevent pathological
         // grammars from running indefinitely and consuming gigabytes of memory.
@@ -355,7 +363,7 @@ impl ChunkerService {
                     size = content.len(),
                     "Tree-sitter parse failed or timed out, falling back to line-based"
                 );
-                return self.chunk_lines(content);
+                return None;
             }
         };
 
@@ -368,10 +376,16 @@ impl ChunkerService {
         );
 
         let interesting_types = self.interesting_node_types(language);
-        let mut chunks = Vec::new();
-        let source = content.as_bytes();
+        let mut nodes = Vec::new();
+        self.extract_nodes(&tree.root_node(), bytes, &interesting_types, &mut nodes);
+        Some(nodes)
+    }
 
-        self.extract_nodes(&tree.root_node(), source, &interesting_types, &mut chunks);
+    /// Chunk code using tree-sitter AST
+    fn chunk_ast(&self, content: &str, language: &str) -> Vec<CodeChunk> {
+        let Some(mut chunks) = self.parse_nodes(content, language) else {
+            return self.chunk_lines(content);
+        };
         let nodes_extracted = chunks.len();
 
         // Filter out tiny chunks

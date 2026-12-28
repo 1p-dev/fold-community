@@ -511,6 +511,16 @@ pub async fn claim_job(pool: &DbPool, worker_id: &str) -> Result<Option<Job>> {
                           = json_extract(candidate.payload, '$.pr_number')
                 )
             )
+            AND NOT (
+                candidate.project_id IS NOT NULL
+                AND candidate.type IN ('index_repo', 'reindex_repo', 'sync_commits')
+                AND EXISTS (
+                    SELECT 1 FROM jobs AS active_clone
+                    WHERE active_clone.project_id = candidate.project_id
+                      AND active_clone.type IN ('index_repo', 'reindex_repo', 'sync_commits')
+                      AND active_clone.status = 'running'
+                )
+            )
             ORDER BY candidate.priority DESC, candidate.created_at ASC
             LIMIT 1
         )
@@ -531,6 +541,16 @@ pub async fn claim_job(pool: &DbPool, worker_id: &str) -> Result<Option<Job>> {
                   AND active_pr.status = 'running'
                   AND json_extract(active_pr.payload, '$.pr_number')
                       = json_extract(jobs.payload, '$.pr_number')
+            )
+        )
+        AND NOT (
+            jobs.project_id IS NOT NULL
+            AND jobs.type IN ('index_repo', 'reindex_repo', 'sync_commits')
+            AND EXISTS (
+                SELECT 1 FROM jobs AS active_clone
+                WHERE active_clone.project_id = jobs.project_id
+                  AND active_clone.type IN ('index_repo', 'reindex_repo', 'sync_commits')
+                  AND active_clone.status = 'running'
             )
         )
         RETURNING *
@@ -580,6 +600,16 @@ pub async fn claim_non_indexing_job(pool: &DbPool, worker_id: &str) -> Result<Op
                           = json_extract(candidate.payload, '$.pr_number')
                 )
             )
+            AND NOT (
+                candidate.project_id IS NOT NULL
+                AND candidate.type IN ('index_repo', 'reindex_repo', 'sync_commits')
+                AND EXISTS (
+                    SELECT 1 FROM jobs AS active_clone
+                    WHERE active_clone.project_id = candidate.project_id
+                      AND active_clone.type IN ('index_repo', 'reindex_repo', 'sync_commits')
+                      AND active_clone.status = 'running'
+                )
+            )
             ORDER BY candidate.priority DESC, candidate.created_at ASC
             LIMIT 1
         )
@@ -600,6 +630,16 @@ pub async fn claim_non_indexing_job(pool: &DbPool, worker_id: &str) -> Result<Op
                   AND active_pr.status = 'running'
                   AND json_extract(active_pr.payload, '$.pr_number')
                       = json_extract(jobs.payload, '$.pr_number')
+            )
+        )
+        AND NOT (
+            jobs.project_id IS NOT NULL
+            AND jobs.type IN ('index_repo', 'reindex_repo', 'sync_commits')
+            AND EXISTS (
+                SELECT 1 FROM jobs AS active_clone
+                WHERE active_clone.project_id = jobs.project_id
+                  AND active_clone.type IN ('index_repo', 'reindex_repo', 'sync_commits')
+                  AND active_clone.status = 'running'
             )
         )
         RETURNING *
@@ -914,8 +954,8 @@ pub async fn heartbeat_job(pool: &DbPool, job_id: &str, worker_id: &str) -> Resu
 ///
 /// `processed_items` is a monotonic high-water mark (async reporters can
 /// land out of order), capped at `total_items` when a total is known — a
-/// resume baseline seeded from stale indexed-path counts must not push
-/// progress past 100% (#32).
+/// count kept from an earlier attempt of the job must not push progress
+/// past 100% (#32).
 pub async fn update_job_progress(
     pool: &DbPool,
     id: &str,
@@ -947,8 +987,8 @@ pub async fn update_job_progress(
 /// Used by full-reindex jobs, which previously reported nothing until
 /// completion and read as stalled in the UI. `processed_items` stays a
 /// monotonic high-water mark but is capped at the (also monotonic) total,
-/// so an inflated resume baseline self-corrects once the walk total is
-/// known instead of sticking above 100% (#32).
+/// so a higher count kept from an earlier attempt of the job self-corrects
+/// once the walk total is known instead of sticking above 100% (#32).
 pub async fn update_job_progress_with_total(
     pool: &DbPool,
     id: &str,
@@ -1244,8 +1284,26 @@ pub async fn pause_job_for_project(
     .map_err(Error::Database)
 }
 
-/// Resume all paused jobs (when providers become available).
-/// Returns the number of jobs resumed.
+/// The LLM providers named by projects whose jobs wait for a provider. Jobs on
+/// the server's default providers aren't listed.
+pub async fn list_paused_job_llm_providers(pool: &DbPool) -> Result<Vec<String>> {
+    sqlx::query_scalar(
+        r#"
+        SELECT DISTINCT projects.llm_provider_id
+        FROM jobs JOIN projects ON projects.id = jobs.project_id
+        WHERE jobs.status = 'paused' AND jobs.blocked_reason = ?
+          AND projects.llm_provider_id IS NOT NULL
+        "#,
+    )
+    .bind(JOB_BLOCKED_PROVIDER_UNAVAILABLE)
+    .fetch_all(pool)
+    .await
+    .map_err(Error::Database)
+}
+
+/// Resume the provider-paused jobs of the projects on one LLM provider, once
+/// it answers. `None` is the server's default providers, which also covers
+/// jobs without a project. Returns the number of jobs resumed.
 ///
 /// A provider-paused job whose project is paused now is not resumed: it
 /// is handed to the project pause instead (blocked as `project_paused`),
@@ -1253,7 +1311,7 @@ pub async fn pause_job_for_project(
 /// brings it back. Without this a job paused by a rate limit went back to
 /// `pending` on provider recovery while its owner had paused the project
 /// to stop spend.
-pub async fn resume_paused_jobs(pool: &DbPool) -> Result<u64> {
+pub async fn resume_paused_jobs(pool: &DbPool, llm_provider_id: Option<&str>) -> Result<u64> {
     let mut tx = pool.begin().await?;
     sqlx::query(
         r#"
@@ -1281,9 +1339,12 @@ pub async fn resume_paused_jobs(pool: &DbPool) -> Result<u64> {
             last_error = NULL,
             blocked_reason = NULL
         WHERE status = 'paused' AND blocked_reason = ?
+          AND (SELECT llm_provider_id FROM projects
+               WHERE projects.id = jobs.project_id) IS ?
         "#,
     )
     .bind(JOB_BLOCKED_PROVIDER_UNAVAILABLE)
+    .bind(llm_provider_id)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -1291,13 +1352,13 @@ pub async fn resume_paused_jobs(pool: &DbPool) -> Result<u64> {
     Ok(result.rows_affected())
 }
 
-/// Resume at most one provider-paused job (canary mode).
+/// Resume at most one provider-paused job on one LLM provider (canary mode).
 ///
 /// Used when the 1-token LLM probe passes while real completions fail: waking
 /// one job per recovery tick caps spend until a real completion succeeds,
 /// instead of returning every paused job to `pending` every 30 s. Mirrors
 /// [`resume_paused_jobs`]'s project-pause handoff first.
-pub async fn resume_one_paused_job(pool: &DbPool) -> Result<u64> {
+pub async fn resume_one_paused_job(pool: &DbPool, llm_provider_id: Option<&str>) -> Result<u64> {
     let mut tx = pool.begin().await?;
     sqlx::query(
         r#"
@@ -1327,12 +1388,15 @@ pub async fn resume_one_paused_job(pool: &DbPool) -> Result<u64> {
         WHERE id = (
             SELECT id FROM jobs
             WHERE status = 'paused' AND blocked_reason = ?
+              AND (SELECT llm_provider_id FROM projects
+                   WHERE projects.id = jobs.project_id) IS ?
             ORDER BY priority DESC, started_at ASC, created_at ASC, id ASC
             LIMIT 1
         )
         "#,
     )
     .bind(JOB_BLOCKED_PROVIDER_UNAVAILABLE)
+    .bind(llm_provider_id)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -2262,21 +2326,6 @@ pub async fn count_project_jobs_by_type(
             .fetch_one(pool)
             .await?;
     Ok(count)
-}
-
-/// Delete old completed/failed jobs.
-pub async fn cleanup_old_jobs(pool: &DbPool, days: i64) -> Result<u64> {
-    let result = sqlx::query(
-        r#"
-        DELETE FROM jobs
-        WHERE status IN ('completed', 'failed')
-        AND datetime(completed_at, '+' || ? || ' days') < datetime('now')
-        "#,
-    )
-    .bind(days)
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected())
 }
 
 // ============================================================================

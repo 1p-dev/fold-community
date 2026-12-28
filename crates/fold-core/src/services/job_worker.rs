@@ -8,6 +8,7 @@
 //! - Execution history tracking
 //! - Heartbeat to prevent job timeouts
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,13 +22,17 @@ use crate::config;
 use crate::db::{self, DbPool, JobType, LogLevel};
 use crate::error::{Error, Result};
 use crate::services::{
-    CommitIndexerService, EventBroadcaster, GitHubService, GitLocalService, GuardRequest,
-    IndexGuard, IndexJobCheckpoint, IndexPath, IndexerService, LlmService, MemoryService,
+    CommitIndexerService, EventBroadcaster, FileTurn, GitHubService, GitLocalService, GuardRequest,
+    IndexGuard, IndexJobCheckpoint, IndexPath, IndexerService, LlmRoute, LlmService, MemoryService,
     MetadataSyncService, PrIndexerService, ProviderNeeds, ScopeEstimate, WorkOrigin,
 };
 
 /// Poll interval for checking new jobs (seconds)
 const POLL_INTERVAL_SECS: u64 = 2;
+
+/// A reindex job reports its progress every ten files, and after any file
+/// that finishes this long after the last report.
+const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Default maximum jobs of all types to process concurrently.
 const DEFAULT_MAX_CONCURRENT_JOBS: usize = 5;
@@ -89,9 +94,9 @@ struct JobWorkerInner {
     repos_path: PathBuf,
     /// The gate in front of every self-initiated path (issue #54).
     guard: IndexGuard,
-    /// True while the deferred-work sweep is being refused, so the reason
-    /// is logged once per outage rather than once per second.
-    resume_refusal_logged: RwLock<bool>,
+    /// The LLM routes whose deferred-work sweep is being refused, so the
+    /// reason is logged once per outage rather than once per second.
+    resume_refusal_logged: RwLock<HashSet<LlmRoute>>,
 }
 
 impl JobWorker {
@@ -134,7 +139,7 @@ impl JobWorker {
                 providers_available: RwLock::new(true),
                 repos_path,
                 guard,
-                resume_refusal_logged: RwLock::new(false),
+                resume_refusal_logged: RwLock::new(HashSet::new()),
             }),
         }
     }
@@ -235,6 +240,14 @@ impl JobWorker {
             provider_worker.run_provider_check_loop().await;
         });
 
+        // Projects with their own LLM provider recover in a loop of their own,
+        // so a provider that hangs never delays claiming or the default's
+        // recovery.
+        let project_provider_worker = self.clone();
+        tokio::spawn(async move {
+            project_provider_worker.run_project_provider_loop().await;
+        });
+
         info!(
             worker_id = %self.inner.worker_id,
             max_concurrent_indexing = self.inner.max_concurrent_indexing,
@@ -320,7 +333,23 @@ impl JobWorker {
         }
     }
 
-    /// Check if LLM and embedding providers are available.
+    /// The LLM route a job's calls take: its project's, or the server default
+    /// for a job without a project. Unreadable means unresolved, never default.
+    async fn llm_route_for_job(&self, job_id: &str) -> LlmRoute {
+        match db::get_job(&self.inner.db, job_id).await {
+            Ok(job) => match job.project_id {
+                Some(project_id) => self.inner.llm.route_for_project(&project_id).await,
+                None => LlmRoute::ServerDefault,
+            },
+            Err(error) => {
+                warn!(job_id, %error, "Failed to read the job's project");
+                LlmRoute::Unresolved
+            }
+        }
+    }
+
+    /// Check if the server's default LLM and embedding providers are
+    /// available. Projects on a provider of their own are asked for separately.
     ///
     /// Configuration alone is not availability: during the 2026-09 Gemini
     /// billing outage every provider was configured yet returned 403 for a
@@ -335,7 +364,7 @@ impl JobWorker {
     async fn check_providers_available(&self) -> bool {
         self.inner
             .guard
-            .providers_healthy(ProviderNeeds::EmbeddingAndLlm)
+            .providers_healthy(ProviderNeeds::EmbeddingAndLlm, &LlmRoute::ServerDefault)
             .await
     }
 
@@ -357,14 +386,24 @@ impl JobWorker {
     /// by optimism flaps the whole queue between resume and re-pause every
     /// interval, which is how one tenant paid a skip-scan on every restart.
     async fn resume_paused_jobs_if_recovered(&self) -> Result<Option<u64>> {
+        self.resume_paused_jobs_on(None).await
+    }
+
+    /// The same for the projects on one LLM provider (`None` for the server's
+    /// default), so each account's jobs wait only for that account.
+    async fn resume_paused_jobs_on(&self, llm_provider_id: Option<&str>) -> Result<Option<u64>> {
+        let route = LlmRoute::from_provider_id(llm_provider_id.map(String::from));
         let verdict = self
             .inner
             .guard
-            .check(GuardRequest::self_initiated(
-                IndexPath::BreakerRecovery,
-                ScopeEstimate::incremental(),
-                ProviderNeeds::EmbeddingAndLlm,
-            ))
+            .check(
+                GuardRequest::self_initiated(
+                    IndexPath::BreakerRecovery,
+                    ScopeEstimate::incremental(),
+                    ProviderNeeds::EmbeddingAndLlm,
+                )
+                .on_llm_route(route.clone()),
+            )
             .await;
         if let Some(reason) = verdict.refusal() {
             debug!(
@@ -373,10 +412,41 @@ impl JobWorker {
             );
             return Ok(None);
         }
-        if self.inner.guard.is_llm_canary_mode().await {
-            return db::resume_one_paused_job(&self.inner.db).await.map(Some);
+        if self.inner.guard.is_llm_canary_mode(&route).await {
+            return db::resume_one_paused_job(&self.inner.db, llm_provider_id)
+                .await
+                .map(Some);
         }
-        db::resume_paused_jobs(&self.inner.db).await.map(Some)
+        db::resume_paused_jobs(&self.inner.db, llm_provider_id)
+            .await
+            .map(Some)
+    }
+
+    /// Resume the paused jobs of projects that name their own LLM provider,
+    /// whatever the state of the server's default. The providers are asked side
+    /// by side, so one that hangs doesn't hold up another's projects.
+    /// Returns true when at least one of them still doesn't answer.
+    async fn resume_paused_jobs_on_project_providers(&self) -> Result<bool> {
+        let providers = db::list_paused_job_llm_providers(&self.inner.db).await?;
+        let mut checks = Vec::with_capacity(providers.len());
+        for provider_id in &providers {
+            checks.push(self.resume_paused_jobs_on(Some(provider_id.as_str())));
+        }
+        let results = futures::future::join_all(checks).await;
+        let mut still_waiting = false;
+        for result in results {
+            match result? {
+                Some(count) if count > 0 => {
+                    info!(
+                        count,
+                        "Resumed jobs of projects with their own LLM provider"
+                    );
+                }
+                Some(_) => {}
+                None => still_waiting = true,
+            }
+        }
+        Ok(still_waiting)
     }
 
     /// Un-pause embedding-only jobs (`heal_embeddings`, `sync_commits`) when
@@ -407,30 +477,102 @@ impl JobWorker {
     /// for the sweep — never per project and never inside the sweep's
     /// transaction, where a probe would hold a database lock open across a
     /// network call.
+    ///
+    /// Covers the projects on the server's default providers. The others wait
+    /// for their own: see [`Self::sweep_due_project_resumes_on_project_providers`].
     async fn sweep_due_project_resumes(&self) -> Result<Option<Vec<db::ProjectResumeResult>>> {
+        self.sweep_due_project_resumes_on(None).await
+    }
+
+    /// End the expired timed pauses of projects that name their own LLM
+    /// provider, asking the providers side by side. Never call it from the claim
+    /// loop: it can wait for a provider that hangs.
+    async fn sweep_due_project_resumes_on_project_providers(
+        &self,
+    ) -> Result<Vec<db::ProjectResumeResult>> {
+        let providers = db::list_due_project_llm_providers(&self.inner.db).await?;
+        let mut checks = Vec::with_capacity(providers.len());
+        for provider_id in &providers {
+            checks.push(self.sweep_due_project_resumes_on(Some(provider_id.as_str())));
+        }
+        let results = futures::future::join_all(checks).await;
+        let mut resumed = Vec::new();
+        for result in results {
+            resumed.extend(result?.unwrap_or_default());
+        }
+        Ok(resumed)
+    }
+
+    async fn sweep_due_project_resumes_on(
+        &self,
+        llm_provider_id: Option<&str>,
+    ) -> Result<Option<Vec<db::ProjectResumeResult>>> {
+        let route = LlmRoute::from_provider_id(llm_provider_id.map(String::from));
         let verdict = self
             .inner
             .guard
-            .check(GuardRequest::self_initiated(
-                IndexPath::DeferredWorkResume,
-                ScopeEstimate::incremental(),
-                ProviderNeeds::EmbeddingAndLlm,
-            ))
+            .check(
+                GuardRequest::self_initiated(
+                    IndexPath::DeferredWorkResume,
+                    ScopeEstimate::incremental(),
+                    ProviderNeeds::EmbeddingAndLlm,
+                )
+                .on_llm_route(route.clone()),
+            )
             .await;
         if let Some(reason) = verdict.refusal() {
-            let mut logged = self.inner.resume_refusal_logged.write().await;
-            if !*logged {
+            if self.inner.resume_refusal_logged.write().await.insert(route) {
                 warn!(
                     code = reason.code.as_str(),
                     "Timed project pauses stay paused: {}. The sweep resumes when the provider does",
                     reason.detail
                 );
-                *logged = true;
             }
             return Ok(None);
         }
-        *self.inner.resume_refusal_logged.write().await = false;
-        db::resume_due_projects(&self.inner.db, 100).await.map(Some)
+        self.inner
+            .resume_refusal_logged
+            .write()
+            .await
+            .remove(&route);
+        db::resume_due_projects(&self.inner.db, llm_provider_id, 100)
+            .await
+            .map(Some)
+    }
+
+    /// Recover projects that name their own LLM provider: expired timed pauses
+    /// every second, as in the claim loop, and provider-paused jobs every
+    /// [`PROVIDER_CHECK_INTERVAL_SECS`], as in the default's check loop.
+    async fn run_project_provider_loop(&self) {
+        let mut last_recovery: Option<Instant> = None;
+        while *self.inner.running.read().await {
+            match self.sweep_due_project_resumes_on_project_providers().await {
+                Ok(resumed) if !resumed.is_empty() => {
+                    info!(projects = resumed.len(), "Resumed timed project pauses");
+                }
+                Ok(_) => {}
+                Err(error) => warn!(%error, "Failed to resume timed project pauses"),
+            }
+
+            let recovery_due = last_recovery
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(PROVIDER_CHECK_INTERVAL_SECS));
+            if recovery_due {
+                match self.resume_paused_jobs_on_project_providers().await {
+                    // Embedding-only jobs don't need the LLM that is down.
+                    Ok(true) => {
+                        if let Err(e) = self.resume_paused_embedding_only_jobs_if_recovered().await
+                        {
+                            error!(error = %e, "Failed to resume paused embedding-only jobs");
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => error!(error = %e, "Failed to resume jobs on project LLM providers"),
+                }
+                last_recovery = Some(Instant::now());
+            }
+
+            sleep(Duration::from_secs(1)).await;
+        }
     }
 
     /// Run provider availability check loop.
@@ -496,7 +638,7 @@ impl JobWorker {
                 && self
                     .inner
                     .guard
-                    .providers_healthy(ProviderNeeds::Embedding)
+                    .providers_healthy(ProviderNeeds::Embedding, &LlmRoute::ServerDefault)
                     .await
             {
                 match self.resume_paused_embedding_only_jobs_if_recovered().await {
@@ -830,8 +972,10 @@ impl JobWorker {
             if !providers_ok {
                 // Double-check by asking the guard for the providers this job
                 // actually needs up front.
-                let actually_available = self.inner.guard.providers_healthy(needs).await;
-                if needs == ProviderNeeds::EmbeddingAndLlm {
+                let route = self.llm_route_for_job(job_id).await;
+                let actually_available = self.inner.guard.providers_healthy(needs, &route).await;
+                // The flag stands for the server's default providers only.
+                if needs == ProviderNeeds::EmbeddingAndLlm && route == LlmRoute::ServerDefault {
                     *self.inner.providers_available.write().await = actually_available;
                 }
 
@@ -932,8 +1076,11 @@ impl JobWorker {
                 // fails real calls), pause this job without marking the whole
                 // queue down so other jobs keep moving and the 30s loop
                 // retries this job without spending retry budget.
-                let probe_ok = self.inner.guard.probe_llm_after_failure().await;
-                if !probe_ok {
+                // A project's own provider never marks the queue down: only
+                // that project's jobs depend on it.
+                let route = self.llm_route_for_job(job_id).await;
+                let probe_ok = self.inner.guard.probe_llm_after_failure(&route).await;
+                if !probe_ok && route == LlmRoute::ServerDefault {
                     *self.inner.providers_available.write().await = false;
                 }
 
@@ -1581,6 +1728,9 @@ impl JobWorker {
         let mut first_error: Option<String> = None;
         let mut llm_unavailable_error: Option<Error> = None;
         let mut logged_errors = 0usize;
+        // One turn for the whole push, so a resumed job passes the files it
+        // already indexed without queueing for a slot before each one.
+        let mut file_turn = FileTurn::default();
 
         for (i, file_path) in files.iter().enumerate() {
             self.check_run_control(job_id).await?;
@@ -1589,7 +1739,8 @@ impl JobWorker {
             match self
                 .inner
                 .indexer
-                .index_file(
+                .index_file_in_turn(
+                    &mut file_turn,
                     &full_path,
                     &indexed_project,
                     &local_path,
@@ -1622,7 +1773,8 @@ impl JobWorker {
                 // passes (probe-passes-calls-fail or blip), stop immediately so
                 // remaining LLM-needing files don't each burn provider calls.
                 Err(e) if matches!(e, Error::LlmUnavailable(_)) => {
-                    let probe_ok = self.inner.guard.probe_llm_after_failure().await;
+                    let route = self.inner.llm.route_for_project(&project.id).await;
+                    let probe_ok = self.inner.guard.probe_llm_after_failure(&route).await;
                     if probe_ok {
                         warn!(job_id, file = %file_path, error = %e, "LLM provider unavailable while probe passes, stopping index pass");
                         return Err(e);
@@ -1658,8 +1810,9 @@ impl JobWorker {
                 }
             }
 
-            // Update progress
-            db::update_job_progress(&self.inner.db, job_id, indexed, failed).await?;
+            // Update progress. A skipped file is dealt with too.
+            let processed = indexed + skipped;
+            db::update_job_progress(&self.inner.db, job_id, processed, failed).await?;
 
             // Log and emit progress periodically
             if (i + 1) % 10 == 0 || i + 1 == total {
@@ -1669,7 +1822,7 @@ impl JobWorker {
                     "index_repo",
                     Some(&project.id),
                     Some(&project.name),
-                    indexed,
+                    processed,
                     failed,
                     Some(total as i32),
                 );
@@ -1683,6 +1836,8 @@ impl JobWorker {
                 );
             }
         }
+
+        drop(file_turn);
 
         let suppressed = (failed as usize).saturating_sub(logged_errors);
         if suppressed > 0 {
@@ -1799,10 +1954,15 @@ impl JobWorker {
             let branch = project.remote_branch.as_deref().unwrap_or("main");
             let access_token = self.resolve_project_token(&project).await?;
 
-            // Ensure the repo is cloned locally. clone_repo handles all cases:
-            // missing directory, empty directory (from eager creation), and
-            // existing valid repo (pulls instead).
-            let clone_path = self
+            self.log_job(job_id, LogLevel::Info, "Pulling latest changes from remote")
+                .await?;
+
+            // Ensure the repo is cloned and synced locally. clone_repo handles
+            // missing directories, invalid directories, and existing valid
+            // clones (pulling in place). Abort on failure rather than walking
+            // whatever happens to be on disk: walking a partial or stale clone
+            // would cause orphan cleanup to drop existing memories.
+            let clone_path = match self
                 .inner
                 .git_local
                 .clone_repo(
@@ -1813,7 +1973,28 @@ impl JobWorker {
                     &access_token,
                     &project.provider,
                 )
-                .await?;
+                .await
+            {
+                Ok(path) => path,
+                Err(e) => {
+                    self.log_job(
+                        job_id,
+                        LogLevel::Error,
+                        &format!(
+                            "Failed to pull latest changes: {}; aborting reindex to preserve existing memories",
+                            e
+                        ),
+                    )
+                    .await?;
+                    warn!(
+                        job_id,
+                        project = %project.full_name(),
+                        error = %e,
+                        "Failed to pull latest changes, aborting reindex"
+                    );
+                    return Err(e);
+                }
+            };
 
             clone_path.to_string_lossy().to_string()
         } else {
@@ -1884,43 +2065,45 @@ impl JobWorker {
 
         let path = PathBuf::from(local_path);
 
-        // Pull latest changes first for remote projects
+        // Remote projects were already cloned/pulled by `process_reindex_repo`
+        // (which aborts on pull failure so orphan cleanup never runs against a
+        // partial or stale clone). Verify HEAD is readable before walking.
         if project.is_remote() {
-            self.log_job(job_id, LogLevel::Info, "Pulling latest changes from remote")
-                .await?;
-
-            let branch = project.remote_branch.as_deref().unwrap_or("main");
-            let access_token = self.resolve_project_token(project).await?;
-
-            if let Err(e) = self
-                .inner
-                .git_local
-                .pull_repo(&path, branch, &access_token, &project.provider)
-                .await
-            {
-                self.log_job(
-                    job_id,
-                    LogLevel::Warn,
-                    &format!("Failed to pull latest changes: {}, using existing files", e),
-                )
-                .await?;
-
-                warn!(
-                    job_id,
-                    project = %project.full_name(),
-                    error = %e,
-                    "Failed to pull latest changes, indexing existing files"
-                );
-            }
-        }
-
-        // Update the HEAD SHA after pulling (if it's a git repo)
-        if let Ok(sha) = self.inner.git_local.get_head_sha(&path).await {
+            let sha = match self.inner.git_local.get_head_sha(&path).await {
+                Ok(sha) => sha,
+                Err(e) => {
+                    self.log_job(
+                        job_id,
+                        LogLevel::Error,
+                        &format!(
+                            "Local clone is unreadable before reindex: {}; aborting to preserve existing memories",
+                            e
+                        ),
+                    )
+                    .await?;
+                    warn!(
+                        job_id,
+                        project = %project.full_name(),
+                        path = %path.display(),
+                        error = %e,
+                        "Local clone is unreadable before reindex, aborting"
+                    );
+                    return Err(e);
+                }
+            };
             db::update_project_indexed(&self.inner.db, &project.id, Some(&sha)).await?;
             self.log_job(
                 job_id,
                 LogLevel::Info,
-                &format!("Updated HEAD to {}", &sha[..8]),
+                &format!("Updated HEAD to {}", &sha[..8.min(sha.len())]),
+            )
+            .await?;
+        } else if let Ok(sha) = self.inner.git_local.get_head_sha(&path).await {
+            db::update_project_indexed(&self.inner.db, &project.id, Some(&sha)).await?;
+            self.log_job(
+                job_id,
+                LogLevel::Info,
+                &format!("Updated HEAD to {}", &sha[..8.min(sha.len())]),
             )
             .await?;
         }
@@ -1998,11 +2181,11 @@ impl JobWorker {
             }
         });
 
-        // Seed progress with the durable position so a restarted pass shows
-        // where the project actually is, instead of resetting to zero while
-        // the walk re-skips completed files. Force passes redo everything,
-        // so they genuinely start from zero.
-        let baseline: usize = if force {
+        // How many files an earlier pass left indexed, for the log only. It
+        // must not feed the progress counter: this pass still has to check
+        // those files, and a counter that starts at the end hides a job that
+        // is waiting or stuck. Force passes redo everything.
+        let already_indexed: usize = if force {
             0
         } else {
             self.inner
@@ -2012,14 +2195,13 @@ impl JobWorker {
                 .map(|paths| paths.len())
                 .unwrap_or(0)
         };
-        if baseline > 0 {
-            let _ = db::update_job_progress(&self.inner.db, job_id, baseline as i32, 0).await;
+        if already_indexed > 0 {
             self.log_job(
                 job_id,
                 LogLevel::Info,
                 &format!(
                     "Resuming: ~{} files already indexed; fast skip-scan first",
-                    baseline
+                    already_indexed
                 ),
             )
             .await?;
@@ -2027,20 +2209,27 @@ impl JobWorker {
 
         // Report progress as the walk proceeds — reindex jobs previously
         // wrote nothing until completion and read as stalled in the UI.
-        // Reported position never drops below the seeded baseline (clamped
-        // to the walk total). Throttled to every 10 files; DB write + SSE
-        // event off-thread.
+        // Counts the files this pass has dealt with, unchanged ones included.
+        // Throttled to every 10 files while they go fast; slow files show as
+        // they finish. DB write + SSE event off-thread.
         let progress_db = self.inner.db.clone();
         let progress_events = self.inner.events.clone();
         let progress_job_id = job_id.to_string();
         let progress_project_id = project.id.clone();
         let progress_project_name = project.name.clone();
+        let last_report = std::sync::Mutex::new(None::<Instant>);
         let progress: crate::services::ProgressCallback =
             Box::new(move |completed, total, _current_file| {
-                if completed % 10 != 0 && completed != total {
-                    return;
+                {
+                    let mut last = last_report.lock().unwrap();
+                    if completed % 10 != 0
+                        && completed != total
+                        && last.is_some_and(|at| at.elapsed() < PROGRESS_REPORT_INTERVAL)
+                    {
+                        return;
+                    }
+                    *last = Some(Instant::now());
                 }
-                let reported = completed.max(baseline).min(total);
                 let db = progress_db.clone();
                 let events = progress_events.clone();
                 let jid = progress_job_id.clone();
@@ -2050,7 +2239,7 @@ impl JobWorker {
                     let _ = db::update_job_progress_with_total(
                         &db,
                         &jid,
-                        reported as i32,
+                        completed as i32,
                         0,
                         total as i32,
                     )
@@ -2060,7 +2249,7 @@ impl JobWorker {
                         "reindex_repo",
                         Some(&pid),
                         Some(&pname),
-                        reported as i32,
+                        completed as i32,
                         0,
                         Some(total as i32),
                     );
@@ -2507,7 +2696,7 @@ impl JobWorker {
                     job_id,
                     LogLevel::Warn,
                     &format!(
-                        "Stopped at limit of {} commits; cursor not advanced, next sync resumes",
+                        "Stopped at limit of {} commits. Older ones may not be indexed yet: run Sync commits without a limit to add them",
                         fetched
                     ),
                 )
@@ -3857,7 +4046,7 @@ mod tests {
         let job = db::get_job(&p.db, &job_id).await.unwrap();
         assert_eq!(job.status, "paused");
         assert_eq!(
-            db::resume_paused_jobs(&p.db).await.unwrap(),
+            db::resume_paused_jobs(&p.db, None).await.unwrap(),
             0,
             "a provider recovery does not resume a project-paused heal"
         );
@@ -4159,7 +4348,9 @@ mod tests {
             .expect_err("skip + new failure must fail the push job into retry");
         assert!(err.to_string().contains("All 1 files failed"));
         assert_eq!(
-            db::list_index_failed_paths(&pool, "push-proj").await.unwrap(),
+            db::list_index_failed_paths(&pool, "push-proj")
+                .await
+                .unwrap(),
             vec!["broken.md".to_string()]
         );
 
@@ -4205,6 +4396,11 @@ mod tests {
             .process_index_repo(&job3)
             .await
             .expect("skip-only push must complete cleanly");
+        assert_eq!(
+            db::get_job(&pool, &job3).await.unwrap().processed_items,
+            1,
+            "a skipped file has been dealt with"
+        );
 
         emb_server.abort();
         llm_server.abort();
@@ -4222,6 +4418,7 @@ mod tests {
     }
 
     struct ConfigurableLlmStub {
+        base_url: String,
         mode: Arc<std::sync::Mutex<LlmStubMode>>,
         probe_hits: Arc<AtomicUsize>,
         real_hits: Arc<AtomicUsize>,
@@ -4355,6 +4552,7 @@ mod tests {
             }],
         }));
         ConfigurableLlmStub {
+            base_url: format!("http://{address}"),
             mode,
             probe_hits,
             real_hits,
@@ -4637,6 +4835,98 @@ mod tests {
 
         embed_stub.server.abort();
         llm_stub.server.abort();
+    }
+
+    /// A reindex job of an already indexed project counts the files it has
+    /// checked, not the files an earlier pass left indexed: while it waits
+    /// for a file slot it shows none done, out of a known total.
+    #[tokio::test]
+    async fn a_reindex_waiting_for_a_file_slot_shows_no_files_done() {
+        const FILES: i32 = 12;
+
+        async fn job_when(
+            pool: &DbPool,
+            job_id: &str,
+            what: &str,
+            ready: impl Fn(&db::Job) -> bool,
+        ) -> db::Job {
+            for _ in 0..600 {
+                let job = db::get_job(pool, job_id).await.unwrap();
+                if ready(&job) {
+                    return job;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+            panic!("the job never showed {what}");
+        }
+
+        let (pool, dir) = project_in_tempdir("proj-progress").await;
+        for i in 0..FILES {
+            std::fs::write(dir.path().join(format!("tiny-{i}.md")), "x").unwrap();
+        }
+        let embed_stub = provider_stub(true).await;
+        let (llm, llm_server) = healthy_llm().await;
+        let (worker, memory) =
+            worker_with_stub_qdrant(pool.clone(), embed_stub.embeddings.clone(), llm);
+
+        let mut jobs = Vec::new();
+        for _ in 0..2 {
+            let job_id = crate::models::new_id();
+            db::create_job(
+                &pool,
+                db::CreateJob::new(job_id.clone(), JobType::ReindexRepo)
+                    .with_project("proj-progress"),
+            )
+            .await
+            .unwrap();
+            jobs.push(job_id);
+        }
+
+        // First pass: every file is settled, so the next one finds them all
+        // already dealt with.
+        db::claim_job_by_id(&pool, &jobs[0], worker.worker_id())
+            .await
+            .unwrap()
+            .expect("first pass is claimable");
+        worker.process_job(&jobs[0], "reindex_repo").await.unwrap();
+        assert_eq!(
+            memory
+                .list_indexed_file_paths("proj-progress")
+                .await
+                .unwrap()
+                .len(),
+            FILES as usize
+        );
+
+        // Second pass, with every file slot taken by other jobs.
+        let others = worker.inner.indexer.occupy_file_slots();
+        db::claim_job_by_id(&pool, &jobs[1], worker.worker_id())
+            .await
+            .unwrap()
+            .expect("second pass is claimable");
+        let second = {
+            let worker = worker.clone();
+            let job_id = jobs[1].clone();
+            tokio::spawn(async move { worker.process_job(&job_id, "reindex_repo").await })
+        };
+        let waiting = job_when(&pool, &jobs[1], "its total", |job| {
+            job.total_items.is_some()
+        })
+        .await;
+        assert_eq!(waiting.status, "running");
+        assert_eq!(waiting.total_items, Some(FILES));
+        assert_eq!(waiting.processed_items, 0, "nothing is done while waiting");
+
+        drop(others);
+        second.await.unwrap().unwrap();
+        // The last report is written off-thread.
+        job_when(&pool, &jobs[1], "every file done", |job| {
+            job.processed_items == FILES
+        })
+        .await;
+
+        embed_stub.server.abort();
+        llm_server.abort();
     }
 
     /// Push route with a 500-returning LLM pauses `provider_unavailable`
@@ -5206,7 +5496,13 @@ mod tests {
             .await
             .unwrap();
         }
-        assert!(worker.inner.guard.is_llm_canary_mode().await);
+        assert!(
+            worker
+                .inner
+                .guard
+                .is_llm_canary_mode(&LlmRoute::ServerDefault)
+                .await
+        );
 
         let mut prev_real = llm_stub.real_hits.load(AtomicOrdering::SeqCst);
         let mut prev_probe = llm_stub.probe_hits.load(AtomicOrdering::SeqCst);
@@ -5274,7 +5570,11 @@ mod tests {
             .await
             .expect("canary succeeds once model connects");
         assert!(
-            !worker.inner.guard.is_llm_canary_mode().await,
+            !worker
+                .inner
+                .guard
+                .is_llm_canary_mode(&LlmRoute::ServerDefault)
+                .await,
             "a real completion clears canary mode"
         );
         assert_eq!(
@@ -5422,5 +5722,313 @@ mod tests {
 
         embed_stub.server.abort();
         llm_stub.server.abort();
+    }
+
+    // ── A project's own LLM provider ────────────────────────────────
+
+    /// A service with `house` as the server default and `own` serving only
+    /// `project_id`, which names it.
+    async fn house_and_own_llm(
+        pool: &DbPool,
+        house: &ConfigurableLlmStub,
+        own: &ConfigurableLlmStub,
+        project_id: &str,
+    ) -> (Arc<LlmService>, String) {
+        let mut ids = Vec::new();
+        for (name, stub, projects_only) in [("house", house, false), ("own", own, true)] {
+            let row = db::create_llm_provider(
+                pool,
+                db::CreateLlmProvider {
+                    name: name.to_string(),
+                    enabled: true,
+                    priority: 1,
+                    auth_type: "api_key".to_string(),
+                    api_key: Some("unused".to_string()),
+                    config: serde_json::json!({
+                        "provider_type": "openai_compat",
+                        "endpoint": stub.base_url,
+                    }),
+                    projects_only,
+                },
+            )
+            .await
+            .unwrap();
+            ids.push(row.id);
+        }
+        let own_id = ids.pop().unwrap();
+        db::set_project_llm_provider_id(pool, project_id, Some(&own_id))
+            .await
+            .unwrap();
+        let llm = LlmService::new_with_timeout(
+            pool.clone(),
+            &crate::config::LlmConfig { providers: vec![] },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        (Arc::new(llm), own_id)
+    }
+
+    async fn claimed_push_job(pool: &DbPool, worker: &JobWorker, project_id: &str) -> String {
+        let job_id = crate::models::new_id();
+        db::create_job(
+            pool,
+            db::CreateJob::new(job_id.clone(), JobType::IndexRepo)
+                .with_project(project_id)
+                .with_payload(serde_json::json!({"files": ["guide.md"]})),
+        )
+        .await
+        .unwrap();
+        db::claim_job_by_id(pool, &job_id, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("job claimable");
+        job_id
+    }
+
+    #[tokio::test]
+    async fn a_project_on_its_own_provider_indexes_while_the_default_is_down() {
+        let (pool, dir) = project_in_tempdir("proj-own-up").await;
+        std::fs::write(dir.path().join("guide.md"), two_chunk_markdown()).unwrap();
+        let embed_stub = provider_stub(true).await;
+        let house = configurable_llm_stub(LlmStubMode::Auth401).await;
+        let own = configurable_llm_stub(LlmStubMode::Healthy).await;
+        let (llm, own_id) = house_and_own_llm(&pool, &house, &own, "proj-own-up").await;
+        let (worker, _memory) =
+            worker_with_stub_qdrant(pool.clone(), embed_stub.embeddings.clone(), llm);
+
+        // The server default is down, so the queue-wide flag is false.
+        assert!(!worker.probe_providers_available().await);
+        *worker.inner.providers_available.write().await = false;
+
+        // A job this project paused earlier comes back without the default.
+        let job_id = claimed_push_job(&pool, &worker, "proj-own-up").await;
+        db::pause_job_owned(&pool, &job_id, worker.worker_id(), "an earlier blip")
+            .await
+            .unwrap()
+            .expect("job paused");
+        assert_eq!(
+            worker.resume_paused_jobs_if_recovered().await.unwrap(),
+            None
+        );
+        assert!(!worker
+            .resume_paused_jobs_on_project_providers()
+            .await
+            .unwrap());
+        db::claim_job_by_id(&pool, &job_id, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("resumed job claimable");
+
+        worker
+            .process_job(&job_id, "index_repo")
+            .await
+            .expect("the project's own provider is up");
+        assert_eq!(
+            db::get_job(&pool, &job_id).await.unwrap().status,
+            "completed"
+        );
+        assert!(own.real_hits.load(AtomicOrdering::SeqCst) > 0);
+        assert_eq!(house.real_hits.load(AtomicOrdering::SeqCst), 0);
+        let usage = db::list_llm_provider_token_usage(
+            &pool,
+            chrono::Utc::now() - chrono::Duration::hours(1),
+        )
+        .await
+        .unwrap();
+        assert!(!usage.is_empty());
+        assert!(usage
+            .iter()
+            .all(|row| row.provider_id.as_deref() == Some(own_id.as_str())));
+
+        embed_stub.server.abort();
+        house.server.abort();
+        own.server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_failing_project_provider_pauses_only_its_own_project() {
+        let (pool, dir) = project_in_tempdir("proj-own-down").await;
+        std::fs::write(dir.path().join("guide.md"), two_chunk_markdown()).unwrap();
+        let embed_stub = provider_stub(true).await;
+        let house = configurable_llm_stub(LlmStubMode::Healthy).await;
+        let own = configurable_llm_stub(LlmStubMode::Auth401).await;
+        let (llm, _own_id) = house_and_own_llm(&pool, &house, &own, "proj-own-down").await;
+        let (worker, _memory) =
+            worker_with_stub_qdrant(pool.clone(), embed_stub.embeddings.clone(), llm);
+
+        let job_id = claimed_push_job(&pool, &worker, "proj-own-down").await;
+        let err = worker
+            .process_job(&job_id, "index_repo")
+            .await
+            .expect_err("the project's provider refuses, so its job pauses");
+        assert!(is_paused_sentinel(&err), "{err:?}");
+        assert!(
+            *worker.inner.providers_available.read().await,
+            "one project's provider must not mark the queue down"
+        );
+        assert_eq!(
+            house.real_hits.load(AtomicOrdering::SeqCst),
+            0,
+            "a failing project provider never falls back to the default"
+        );
+
+        // The healthy default doesn't wake it into the same failure.
+        assert_eq!(
+            worker.resume_paused_jobs_if_recovered().await.unwrap(),
+            Some(0)
+        );
+        assert!(worker
+            .resume_paused_jobs_on_project_providers()
+            .await
+            .unwrap());
+        assert_eq!(db::get_job(&pool, &job_id).await.unwrap().status, "paused");
+
+        own.set_mode(LlmStubMode::Healthy);
+        worker.inner.guard.expire_probe_cache().await;
+        assert!(!worker
+            .resume_paused_jobs_on_project_providers()
+            .await
+            .unwrap());
+        db::claim_job_by_id(&pool, &job_id, worker.worker_id())
+            .await
+            .unwrap()
+            .expect("resumed job claimable");
+        worker
+            .process_job(&job_id, "index_repo")
+            .await
+            .expect("resumed job completes");
+        assert_eq!(house.real_hits.load(AtomicOrdering::SeqCst), 0);
+
+        embed_stub.server.abort();
+        house.server.abort();
+        own.server.abort();
+    }
+
+    #[tokio::test]
+    async fn timed_pauses_end_with_the_projects_own_provider() {
+        let (pool, _dir) = project_in_tempdir("proj-own-timed").await;
+        let embed_stub = provider_stub(true).await;
+        let house = configurable_llm_stub(LlmStubMode::Auth401).await;
+        let own = configurable_llm_stub(LlmStubMode::Healthy).await;
+        let (llm, _own_id) = house_and_own_llm(&pool, &house, &own, "proj-own-timed").await;
+        let worker = test_worker(pool.clone(), embed_stub.embeddings.clone(), llm);
+        assert!(!worker.probe_providers_available().await);
+
+        db::set_project_pause(&pool, "proj-own-timed", None, None)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE project_runtime_state SET paused_until = datetime('now', '-1 minute')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(worker.sweep_due_project_resumes().await.unwrap().is_none());
+        let resumed = worker
+            .sweep_due_project_resumes_on_project_providers()
+            .await
+            .unwrap();
+        assert_eq!(resumed.len(), 1);
+
+        embed_stub.server.abort();
+        house.server.abort();
+        own.server.abort();
+    }
+
+    /// One account that accepts connections and never answers must cost the
+    /// others nothing: not the claim loop, not another provider's recovery.
+    #[tokio::test]
+    async fn a_hanging_project_provider_holds_up_nobody_else() {
+        let (pool, _dir) = project_in_tempdir("proj-healthy").await;
+        sqlx::query(
+            "INSERT INTO projects (id, slug, name, provider, root_path)
+             VALUES ('proj-hanging', 'proj-hanging', 'proj-hanging', 'local', '/tmp/proj-hanging')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let embed_stub = provider_stub(true).await;
+        let house = configurable_llm_stub(LlmStubMode::Healthy).await;
+        let own = configurable_llm_stub(LlmStubMode::Healthy).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hanging_url = format!("http://{}", listener.local_addr().unwrap());
+        let hanging_server = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open.push(socket);
+            }
+        });
+        let hanging = db::create_llm_provider(
+            &pool,
+            db::CreateLlmProvider {
+                name: "hanging".to_string(),
+                enabled: true,
+                priority: 1,
+                auth_type: "api_key".to_string(),
+                api_key: Some("unused".to_string()),
+                // Far beyond the test: only the probe's own bound can end it.
+                config: serde_json::json!({
+                    "provider_type": "openai_compat",
+                    "endpoint": hanging_url,
+                    "timeout_secs": 600,
+                }),
+                projects_only: true,
+            },
+        )
+        .await
+        .unwrap();
+        db::set_project_llm_provider_id(&pool, "proj-hanging", Some(&hanging.id))
+            .await
+            .unwrap();
+        let (llm, _own_id) = house_and_own_llm(&pool, &house, &own, "proj-healthy").await;
+        let worker = test_worker(pool.clone(), embed_stub.embeddings.clone(), llm);
+
+        // An earlier failed probe, now stale: the next check asks it again.
+        let route = LlmRoute::Provider(hanging.id.clone());
+        let asked = Instant::now();
+        assert!(!worker.inner.guard.probe_llm_after_failure(&route).await);
+        assert!(
+            asked.elapsed() < Duration::from_secs(30),
+            "probe is bounded"
+        );
+        worker.inner.guard.expire_probe_cache().await;
+
+        for project in ["proj-healthy", "proj-hanging"] {
+            db::set_project_pause(&pool, project, None, None)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE project_runtime_state SET paused_until = datetime('now', '-1 minute')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // The claim loop's own sweep never asks a project's provider.
+        let swept = tokio::time::timeout(
+            Duration::from_millis(1500),
+            worker.sweep_due_project_resumes(),
+        )
+        .await
+        .expect("the claim loop must not wait for a project's provider");
+        assert!(swept.unwrap().is_some_and(|resumed| resumed.is_empty()));
+
+        // The other provider's project comes back; the hanging one's stays.
+        let resumed = tokio::time::timeout(
+            Duration::from_secs(30),
+            worker.sweep_due_project_resumes_on_project_providers(),
+        )
+        .await
+        .expect("a hanging provider is bounded")
+        .unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(
+            db::list_due_project_llm_providers(&pool).await.unwrap(),
+            vec![hanging.id]
+        );
+
+        hanging_server.abort();
+        embed_stub.server.abort();
+        house.server.abort();
+        own.server.abort();
     }
 }

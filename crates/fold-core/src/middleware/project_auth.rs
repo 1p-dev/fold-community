@@ -150,7 +150,8 @@ pub async fn require_project_read(
 ///
 /// # Errors
 ///
-/// Returns 403 Forbidden if the user lacks write access to the project.
+/// Returns 403 Forbidden if the user lacks write access to the project or the
+/// API token is read-only.
 /// Returns 400 Bad Request if project_id cannot be extracted from path.
 pub async fn require_project_write(
     State(state): State<AppState>,
@@ -239,6 +240,19 @@ pub async fn require_project_write(
         }
     }
 
+    // Read-only tokens were already refused for anything but a read; this also
+    // closes the reads that need write access. It comes after the access
+    // checks so it cannot confirm that a project exists.
+    if req
+        .extensions()
+        .get::<token_auth::AuthContext>()
+        .is_some_and(|token| token.read_only)
+    {
+        return Err(Error::PermissionDenied(
+            token_auth::READ_ONLY_TOKEN_REFUSAL_MESSAGE.into(),
+        ));
+    }
+
     let ctx = ProjectAccessContext {
         project_id: project.id,
         user_id: auth_user.user_id,
@@ -254,12 +268,13 @@ pub async fn require_project_write(
 /// Middleware that requires admin role (global admin, not project-level).
 ///
 /// Checks if the user has the `admin` global role.
-/// Returns 403 Forbidden if the user is not an admin.
+/// Returns 403 Forbidden if the user is not an admin, or if the API token is
+/// limited to named projects or read-only.
 pub async fn require_admin(req: Request<Body>, next: Next) -> Result<Response, Error> {
     if req
         .extensions()
         .get::<token_auth::AuthContext>()
-        .is_some_and(token_auth::AuthContext::is_project_scoped)
+        .is_some_and(token_auth::AuthContext::is_restricted)
     {
         return Err(Error::Forbidden);
     }
@@ -280,13 +295,14 @@ pub async fn require_admin(req: Request<Body>, next: Next) -> Result<Response, E
     Ok(next.run(req).await)
 }
 
-/// Reject project-scoped API tokens from global account-management surfaces.
+/// Reject project-scoped and read-only API tokens from global
+/// account-management surfaces.
 /// Sessions and unrestricted API tokens are unaffected.
 pub async fn require_unscoped_auth(req: Request<Body>, next: Next) -> Result<Response, Error> {
     if req
         .extensions()
         .get::<token_auth::AuthContext>()
-        .is_some_and(token_auth::AuthContext::is_project_scoped)
+        .is_some_and(token_auth::AuthContext::is_restricted)
     {
         return Err(Error::Forbidden);
     }

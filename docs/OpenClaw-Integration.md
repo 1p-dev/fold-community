@@ -47,15 +47,17 @@ Replace the URL with your Fold instance address and the token with your API toke
 
 If you do not yet have a token:
 
-1. Log in to the Fold web UI (or use the bootstrap admin token if this is a fresh install)
-2. Create a token via the API:
+1. Log in to the Fold web UI (or use an unrestricted admin API token such as the bootstrap admin token)
+2. Create a token via the UI or, as an admin, via the API:
 
 ```bash
 curl -X POST https://fold.example.com/auth/tokens \
-  -H "Authorization: Bearer <admin_or_api_token>" \
+  -H "Authorization: Bearer <admin_token>" \
   -H "Content-Type: application/json" \
   -d '{"name": "openclaw-agent"}'
 ```
+
+Non-admin users create tokens from a signed-in browser session cookie (`-b "fold_session=<session_id>"` with a same-origin `Origin` header) rather than an API token.
 
 The response contains a `token` field (format: `fold_xxxx...`). Copy it to your config file. The token is only shown once.
 

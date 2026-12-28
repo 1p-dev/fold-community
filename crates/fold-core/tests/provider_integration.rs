@@ -560,6 +560,7 @@ mod service_integration {
                     "model": "gemini-1.5-flash",
                     "endpoint": "https://generativelanguage.googleapis.com/v1beta"
                 }),
+                projects_only: false,
             },
         )
         .await
@@ -669,6 +670,7 @@ mod service_integration {
                     "model": "gpt-4o-mini",
                     "endpoint": "https://api.openai.com/v1"
                 }),
+                projects_only: false,
             },
         )
         .await
@@ -687,6 +689,7 @@ mod service_integration {
                     "model": "gemini-1.5-flash",
                     "endpoint": "https://generativelanguage.googleapis.com/v1beta"
                 }),
+                projects_only: false,
             },
         )
         .await

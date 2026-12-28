@@ -89,7 +89,7 @@ Fold makes any piece of your project knowledge capable of reconstructing the who
 - **[Overview & Concepts](./Overview-Concepts.md)** — What Fold is, why it matters, how it works (with AI focus)
 - **[Getting Started](./Getting-Started.md)** — Installation and first steps
 - **[Configuration](./Configuration.md)** — Auth providers, LLM setup, git integration
-- **[Users and API Keys](./Users-and-API-Keys.md)** — User management, authentication, API tokens, chunking during indexing
+- **[Users and API Keys](./Users-and-API-Keys.md)** — User management, authentication, API tokens, how files are cut into sections
 - **[Connected Accounts](./Connected-Accounts.md)** — Link GitHub accounts for automatic repository access
 - **[Core Concepts](./Core-Concepts.md)** — How memories, embeddings, and the knowledge graph work
 - **[API Reference](./API-Reference.md)** — Complete REST API documentation
@@ -110,7 +110,7 @@ Research links for A-MEM, SDM, HRR, VSA, and Zettelkasten are collected in [Refe
 - **How does semantic search work?** See [Core Concepts](./Core-Concepts.md)
 - **Need to set up authentication?** See [Configuration](./Configuration.md) and [Users and API Keys](./Users-and-API-Keys.md)
 - **Want to use Fold's API?** See [API Reference](./API-Reference.md) and [Users and API Keys](./Users-and-API-Keys.md)
-- **How does chunking work during indexing?** See [Users and API Keys](./Users-and-API-Keys.md)
+- **How are files cut into sections during indexing?** See [Users and API Keys](./Users-and-API-Keys.md#how-files-are-cut-into-sections)
 
 ---
 
