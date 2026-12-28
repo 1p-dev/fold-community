@@ -600,6 +600,41 @@ async fn get_gitlab_webhook_token(state: &AppState, project_id: Uuid) -> Result<
 // Event Processing Functions
 // ============================================================================
 
+/// The most commits a push makes the server index, newest first.
+///
+/// A push normally brings a handful and the sync stops at the last commit it
+/// indexed. A project whose commits were never synced since it was created can
+/// be thousands behind; embedding all of those is for a person to start
+/// (`POST /projects/:id/sync-commits`), as with any other work above this bound.
+const MAX_COMMITS_PER_PUSH: u64 = crate::services::SELF_INITIATED_REEMBED_BOUND;
+
+/// Queue the commit sync that turns the pushed commits into memories.
+///
+/// A failure is logged and nothing more: the files of the push still have to
+/// be indexed, and the next push syncs these commits too.
+async fn queue_commit_sync(state: &AppState, project: &db::Project) {
+    let admission = db::admit_project_work(
+        &state.db,
+        db::CreateJob::new(crate::models::new_id(), db::JobType::SyncCommits)
+            .with_project(project.id.clone())
+            .with_payload(serde_json::json!({ "force": false, "limit": MAX_COMMITS_PER_PUSH })),
+        db::DeferredWorkIntent::sync_commits(false),
+    )
+    .await;
+    match admission {
+        Ok(admission) => tracing::info!(
+            project = %project.slug,
+            job_id = admission.job().map(|job| job.id.as_str()).unwrap_or("-"),
+            created = admission.is_created(),
+            deferred = admission.is_deferred(),
+            "Commit sync requested by push"
+        ),
+        Err(e) => {
+            tracing::warn!(project = %project.slug, error = %e, "Failed to queue commit sync for push")
+        }
+    }
+}
+
 /// Process GitHub push event.
 async fn process_github_push(
     state: &AppState,
@@ -635,6 +670,7 @@ async fn process_github_push(
     // Collect changed and removed files, filtering out bot commits and .fold/ paths
     let mut changed_files: Vec<String> = Vec::new();
     let mut removed_files: Vec<String> = Vec::new();
+    let mut has_own_commits = false;
     if let Some(commits) = &payload.commits {
         for commit in commits {
             // Skip commits from fold-meta-bot to prevent feedback loops
@@ -648,6 +684,7 @@ async fn process_github_push(
                 );
                 continue;
             }
+            has_own_commits = true;
 
             if let Some(added) = &commit.added {
                 changed_files.extend(added.iter().filter(|f| !f.starts_with(".fold/")).cloned());
@@ -664,6 +701,10 @@ async fn process_github_push(
                 removed_files.extend(removed.iter().filter(|f| !f.starts_with(".fold/")).cloned());
             }
         }
+    }
+
+    if has_own_commits {
+        queue_commit_sync(state, &project).await;
     }
 
     // Deduplicate file paths (same file may appear in multiple commits)

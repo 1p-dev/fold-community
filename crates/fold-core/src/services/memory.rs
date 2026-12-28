@@ -36,8 +36,8 @@ use super::index_guard::{
     GuardRequest, IndexGuard, IndexPath, ProviderNeeds, RefusalReason, ScopeEstimate, WorkOrigin,
 };
 use super::indexer::{
-    bounded_embedding_text, configured_chunker_config, EMBED_INPUT_BYTE_BUDGET,
-    EMBED_JOINED_BYTE_BUDGET,
+    bounded_embedding_text, configured_chunker_config, format_rebuild_requested,
+    is_cut_into_sections, EMBED_INPUT_BYTE_BUDGET, EMBED_JOINED_BYTE_BUDGET, SECTION_HASH_KEY,
 };
 use super::EmbeddingService;
 use super::IndexerService;
@@ -139,11 +139,19 @@ pub struct HealProjectReport {
 
 /// Snapshot of a source file for in-place heals: its current content hash
 /// (the same digest the indexer stamps as `content_hash`), its text, and,
-/// once a chunk row needs them, its chunks as the indexer cuts them.
+/// once a chunk row needs them, its chunks as the indexer cut them.
 struct SourceFile {
     hash: String,
     text: String,
     chunks: Option<Vec<CodeChunk>>,
+    /// How `chunks` were cut: into sections, or the older way.
+    in_sections: bool,
+}
+
+/// The index format a row was stored with.
+fn row_index_version(metadata: &HashMap<String, Value>) -> Option<u32> {
+    let version = metadata.get("index_version").and_then(Value::as_u64)?;
+    u32::try_from(version).ok()
 }
 
 impl SourceFile {
@@ -159,6 +167,7 @@ impl SourceFile {
             hash,
             text,
             chunks: None,
+            in_sections: false,
         })
     }
 
@@ -166,19 +175,35 @@ impl SourceFile {
     /// detection, once per file. Chunking is CPU-bound and proportional to
     /// file size, so it runs on the blocking pool, as in the indexer.
     ///
+    /// The cut is the one of the format the row was indexed in: a file keeps
+    /// its chunks when the format changes, so a file indexed long ago is
+    /// still cut the way it was then. All rows of a file share one format.
+    ///
     /// Only for a row indexed from this very content (`row_hash` is the
     /// file hash the row stored): a row of a changed file is deferred
     /// whatever the chunks say, so cutting for it is wasted work. The raw
     /// text is not needed once the chunks exist and is dropped, so a big
     /// file is not held twice.
-    async fn ensure_chunks(&mut self, rel_path: &str, row_hash: Option<&str>) {
+    async fn ensure_chunks(
+        &mut self,
+        rel_path: &str,
+        row_hash: Option<&str>,
+        row_version: Option<u32>,
+    ) {
         if self.chunks.is_some() || row_hash != Some(self.hash.as_str()) {
             return;
         }
         let text = std::mem::take(&mut self.text);
         let language = IndexerService::detect_language(rel_path);
+        let in_sections = is_cut_into_sections(row_version);
+        self.in_sections = in_sections;
         let result = tokio::task::spawn_blocking(move || {
-            ChunkerService::with_config(configured_chunker_config()).chunk(&text, &language)
+            let chunker = ChunkerService::with_config(configured_chunker_config());
+            if in_sections {
+                chunker.sections(&text, &language)
+            } else {
+                chunker.chunk(&text, &language)
+            }
         })
         .await;
         // A panicked chunker leaves no chunks: every chunk row of the
@@ -227,8 +252,8 @@ pub(crate) fn embedding_input(memory: &Memory, content: &str) -> String {
 /// Rebuild the text a file-source row was embedded from, exactly as a
 /// fresh index of the same file builds it, before `build_embedding_text`:
 ///
-/// - a chunk row: re-cut the file with the indexer's chunker, take the
-///   chunk at the row's `chunk_index`, and bound it with the row's summary
+/// - a chunk row: re-cut the file as it was cut when the row was indexed, take
+///   the chunk at the row's `chunk_index`, and bound it with the row's summary
 ///   through `bounded_embedding_text` (the summary is empty when the row
 ///   stored the chunk itself, as the indexer does when there was none);
 /// - a file summary or raw-content row: its stored content, through the
@@ -248,6 +273,9 @@ fn rebuild_file_embed_source(memory: &Memory, file: Option<&SourceFile>) -> Opti
     let file = file?;
     let stored_hash = metadata.get("content_hash").and_then(|v| v.as_str());
     if stored_hash != Some(file.hash.as_str()) {
+        return None;
+    }
+    if file.in_sections != is_cut_into_sections(row_index_version(&metadata)) {
         return None;
     }
     let chunks = file.chunks.as_deref()?;
@@ -454,7 +482,7 @@ impl MemoryService {
         job_id: Option<&str>,
         content: &str,
     ) -> Result<ContentAnalysis> {
-        if !self.llm.is_available().await {
+        if !self.llm.is_available_for_project(project_id).await {
             debug!("LLM not available, returning empty analysis");
             return Ok(ContentAnalysis::default());
         }
@@ -558,7 +586,7 @@ Return JSON:
         job_id: Option<&str>,
         content: &str,
     ) -> Result<String> {
-        if !self.llm.is_available().await {
+        if !self.llm.is_available_for_project(project_id).await {
             debug!("LLM not available for title generation");
             return Err(Error::Internal("LLM not available".to_string()));
         }
@@ -678,7 +706,7 @@ Return only the title, nothing else."#,
         neighbours_text: &str,
         neighbour_count: usize,
     ) -> Result<EvolutionDecision> {
-        if !self.llm.is_available().await || neighbour_count == 0 {
+        if neighbour_count == 0 || !self.llm.is_available_for_project(&memory.project_id).await {
             return Ok(EvolutionDecision::default());
         }
 
@@ -1541,11 +1569,17 @@ Return JSON:
     /// holding a complete set of non-empty summaries for `expected_chunk_ranges`,
     /// then loads only that file's rows and verifies both chunk line boundaries
     /// and summary integrity (`sha256(content) == content_hash`).
+    ///
+    /// `expected_section_hashes` are the hashes of the chunks' own text. A row
+    /// that recorded one must hold the same; for an older row the line range
+    /// has to be enough, so none is reused when two chunks share a range (one
+    /// long line in pieces), since its pieces may have been other ones.
     pub async fn find_reusable_file_summary(
         &self,
         content_hash: &str,
         language: &str,
         expected_chunk_ranges: &[(i32, i32)],
+        expected_section_hashes: &[String],
         exclude_project_id: &str,
         exclude_file_path: &str,
     ) -> Result<Option<ReusedFileSummary>> {
@@ -1621,13 +1655,21 @@ Return JSON:
             }
         }
 
+        let ranges_repeat = expected_chunk_ranges.windows(2).any(|w| w[0] == w[1]);
         let mut chunk_summaries = Vec::with_capacity(expected_chunks);
         for (i, &(line_start, line_end)) in expected_chunk_ranges.iter().enumerate() {
             let Some(r) = chunks.get(&i) else {
                 return Ok(None);
             };
+            let same_text = match r.metadata_map().get(SECTION_HASH_KEY) {
+                Some(stored) => {
+                    stored.as_str() == expected_section_hashes.get(i).map(String::as_str)
+                }
+                None => !ranges_repeat,
+            };
             if r.line_start != Some(line_start)
                 || r.line_end != Some(line_end)
+                || !same_text
                 || !summary_content_matches_hash(r)
             {
                 return Ok(None);
@@ -1670,6 +1712,55 @@ Return JSON:
             file_summary,
             chunk_summaries,
         }))
+    }
+
+    /// The summaries this file's stored sections hold, by the hash of the
+    /// source text each was made from: `(title, summary)` per hash.
+    ///
+    /// Empty when a rebuild of the file was asked for (`index_version` 0).
+    /// Left out: sections stored before the hash was recorded, sections
+    /// stored without a summary, and rows whose summary no longer matches
+    /// the `content_hash` written with it.
+    pub async fn section_summaries_by_source_hash(
+        &self,
+        project_id: &str,
+        file_path: &str,
+        language: &str,
+    ) -> Result<HashMap<String, (String, String)>> {
+        let rows: Vec<Memory> = sqlx::query_as(
+            "SELECT * FROM memories WHERE project_id = ? AND file_path = ? \
+             AND type = 'codebase' AND source = 'file' AND COALESCE(language, '') = ?",
+        )
+        .bind(project_id)
+        .bind(file_path)
+        .bind(language)
+        .fetch_all(&self.db)
+        .await?;
+
+        let mut summaries = HashMap::new();
+        for row in &rows {
+            let metadata = row.metadata_map();
+            let version = metadata.get("index_version").and_then(Value::as_u64);
+            if format_rebuild_requested(version.map(|v| v as u32)) {
+                return Ok(HashMap::new());
+            }
+            let Some(source_hash) = metadata.get(SECTION_HASH_KEY).and_then(Value::as_str) else {
+                continue;
+            };
+            let summary = row.content.as_deref().unwrap_or_default();
+            // A section without a summary stores its source text instead.
+            if summary.trim().is_empty()
+                || row.content_hash.as_deref() == Some(source_hash)
+                || !summary_content_matches_hash(row)
+            {
+                continue;
+            }
+            summaries.insert(
+                source_hash.to_string(),
+                (row.title.clone().unwrap_or_default(), summary.to_string()),
+            );
+        }
+        Ok(summaries)
     }
 
     /// Get a memory without updating access tracking (for internal use).
@@ -2354,7 +2445,9 @@ Return JSON:
                     let metadata = memory.metadata_map();
                     if metadata.contains_key("chunk_index") {
                         let row_hash = metadata.get("content_hash").and_then(|v| v.as_str());
-                        snapshot.ensure_chunks(&path, row_hash).await;
+                        snapshot
+                            .ensure_chunks(&path, row_hash, row_index_version(&metadata))
+                            .await;
                     }
                 }
                 let snapshot = current_file.as_ref().and_then(|(_, s)| s.as_ref());
@@ -3556,7 +3649,8 @@ pub(crate) mod heal_tests {
         out
     }
 
-    /// A source snapshot cut exactly as the heal cuts it.
+    /// A source snapshot cut exactly as the heal cuts it for rows indexed in
+    /// format 1, whose chunks are no longer made but still have to heal.
     fn file(text: &str, rel_path: &str) -> SourceFile {
         let hash = {
             let mut hasher = Sha256::new();
@@ -3569,6 +3663,7 @@ pub(crate) mod heal_tests {
             hash,
             text: text.to_string(),
             chunks: Some(chunks),
+            in_sections: false,
         }
     }
 
@@ -3644,6 +3739,7 @@ pub(crate) mod heal_tests {
             hash: f.hash.clone(),
             text: f.text.clone(),
             chunks: None,
+            in_sections: false,
         };
         assert!(rebuild_file_embed_source(&good, Some(&uncut)).is_none());
 
@@ -4216,17 +4312,84 @@ pub(crate) mod heal_tests {
         let text = long_line(40_000);
         let mut f = file(&text, "export.html");
         f.chunks = None;
-        f.ensure_chunks("export.html", Some("another hash")).await;
+        f.ensure_chunks("export.html", Some("another hash"), None)
+            .await;
         assert!(f.chunks.is_none(), "no cut for a row of a changed file");
         assert_eq!(f.text, text);
 
         let hash = f.hash.clone();
-        f.ensure_chunks("export.html", Some(&hash)).await;
+        f.ensure_chunks("export.html", Some(&hash), None).await;
         assert!(f.chunks.as_ref().is_some_and(|c| c.len() >= 3));
         assert!(
             f.text.is_empty(),
             "the raw text is not kept beside the chunks"
         );
+    }
+
+    /// An upgrade leaves indexed files as they are, so a heal after it (a
+    /// change of embedding provider, say) has to give the rows of every
+    /// format the text they were indexed with.
+    #[tokio::test]
+    async fn rows_of_every_format_heal_with_the_text_they_were_indexed_with() {
+        use crate::services::INDEX_FORMAT_VERSION;
+        const PATH: &str = "guide.md";
+        let text: String = (0..8)
+            .map(|i| format!("## Topic {i}\n\n{}\n", "What it says.\n".repeat(90)))
+            .collect();
+        let old = file(&text, PATH);
+        let chunker = ChunkerService::with_config(configured_chunker_config());
+        let sections = SourceFile {
+            hash: old.hash.clone(),
+            text: text.clone(),
+            chunks: Some(chunker.sections(&text, "markdown")),
+            in_sections: true,
+        };
+        assert_ne!(
+            old.chunks.as_ref().unwrap().len(),
+            sections.chunks.as_ref().unwrap().len(),
+            "the two formats cut this file differently"
+        );
+
+        for (version, indexed) in [
+            (None, &old),
+            (Some(1), &old),
+            (Some(INDEX_FORMAT_VERSION), &sections),
+        ] {
+            let mut snapshot = SourceFile {
+                hash: old.hash.clone(),
+                text: text.clone(),
+                chunks: None,
+                in_sections: false,
+            };
+            snapshot.ensure_chunks(PATH, Some(&old.hash), version).await;
+            for (i, chunk) in indexed.chunks.as_ref().unwrap().iter().enumerate() {
+                let mut row = chunk_row(indexed, PATH, i, "Its summary.");
+                let mut metadata = row.metadata_map();
+                if let Some(version) = version {
+                    metadata.insert("index_version".to_string(), json!(version));
+                }
+                row.metadata = Some(serde_json::to_string(&metadata).unwrap());
+                let (expected, _) = bounded_embedding_text(
+                    &chunk.content,
+                    "Its summary.",
+                    EMBED_INPUT_BYTE_BUDGET,
+                );
+                assert_eq!(
+                    rebuild_file_embed_source(&row, Some(&snapshot)),
+                    Some(expected),
+                    "format {version:?}, chunk {i}"
+                );
+                let other = if version == Some(INDEX_FORMAT_VERSION) {
+                    &old
+                } else {
+                    &sections
+                };
+                assert!(
+                    rebuild_file_embed_source(&row, Some(other)).is_none(),
+                    "a cut of another format never stands in"
+                );
+            }
+        }
     }
 
     /// A cancel that lands while the heal waits on the provider stops it

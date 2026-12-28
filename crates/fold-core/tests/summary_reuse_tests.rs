@@ -239,8 +239,8 @@ async fn metadata_content_hash_index_exists_after_migration() {
 async fn reuse_hit_skips_llm_and_is_searchable_under_new_path() {
     let single = single_chunk_rust();
     let multi = multi_chunk_rust();
-    assert_eq!(ChunkerService::new().chunk(&single, "rust").len(), 1);
-    assert!(ChunkerService::new().chunk(&multi, "rust").len() > 1);
+    assert_eq!(ChunkerService::new().sections(&single, "rust").len(), 1);
+    assert!(ChunkerService::new().sections(&multi, "rust").len() > 1);
 
     let h = setup_harness().await;
     let dir_a = TempDir::new().unwrap();
@@ -318,6 +318,42 @@ async fn reuse_miss_and_language_mismatch_call_llm() {
     assert_eq!(res.summary_reuse_hits, 0);
     assert_eq!(res.summary_reuse_misses, 2);
     assert!(h.llm_calls.load(Ordering::SeqCst) >= 2);
+}
+
+/// The pieces of one long line all say "line 1", so a copy that did not record
+/// what each piece held may have been cut elsewhere, and its summaries would
+/// land on other text.
+#[tokio::test]
+async fn pieces_of_one_long_line_are_reused_only_when_their_text_is_known() {
+    let h = setup_harness().await;
+    let line: String = (0..2_200).map(|i| format!("<td>{i:08}</td> ")).collect();
+    let pieces = ChunkerService::new().sections(&line, "html");
+    assert!(pieces.len() > 1 && pieces.iter().all(|p| (p.start_line, p.end_line) == (1, 1)));
+
+    let index = |id: &'static str| {
+        let (h, line) = (&h, &line);
+        async move {
+            let dir = TempDir::new().unwrap();
+            std::fs::write(dir.path().join(format!("{id}.html")), line).unwrap();
+            let project = add_project(&h.db, id, dir.path()).await;
+            let job = format!("job-{id}");
+            add_job(&h.db, &job, id).await;
+            let result = h
+                .indexer
+                .index_project(&project, None, None, None, false, &job, None)
+                .await
+                .unwrap();
+            (result.summary_reuse_hits, result.summary_reuse_misses)
+        }
+    };
+    assert_eq!(index("first").await, (0, 1));
+    assert_eq!(index("copy").await, (1, 0), "same pieces, same summaries");
+
+    sqlx::query("UPDATE memories SET metadata = json_remove(metadata, '$.section_hash')")
+        .execute(&h.db)
+        .await
+        .unwrap();
+    assert_eq!(index("later").await, (0, 1));
 }
 
 #[tokio::test]

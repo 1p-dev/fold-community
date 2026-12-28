@@ -2,7 +2,7 @@
 
 Fold lets users link their GitHub or GitLab accounts so that repository tokens are managed automatically. Instead of creating and pasting personal access tokens, users authorise through their provider's OAuth flow and Fold stores the resulting token. Multiple accounts per provider are supported -- useful when you have separate personal and work GitHub identities.
 
-> **GitLab is not fully supported yet.** Fold 0.6.4 refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
+> **GitLab is not fully supported yet.** From 0.6.4, Fold refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
 
 ---
 
@@ -11,7 +11,7 @@ Fold lets users link their GitHub or GitLab accounts so that repository tokens a
 ### GitHub (GitHub App)
 
 ```
-User clicks "Connect GitHub" in the UI
+User signs in with GitHub (first time, before any installation is recorded)
        |
        v
 Fold redirects to github.com/apps/<slug>/installations/new
@@ -33,6 +33,8 @@ Token is stored in connected_accounts, linked to the user
        v
 User selects the account when creating a project
 ```
+
+Once an installation is recorded, subsequent GitHub sign-ins (`GET /auth/login/:provider`) and account reconnects (`GET /auth/connect/:provider`) redirect to GitHub's standard OAuth authorise URL (`https://github.com/login/oauth/authorize`) so returning users are signed in without landing on the installation page, while preserving the stored `installation_id`. To install the app after uninstalling, install it on another user's account, or change repository access, signed-in users click **Manage repository access** (`GET /auth/connect/:provider?install=true`), which redirects to `/apps/<slug>/installations/new?state=<state>` with the same browser-bound state cookie.
 
 GitHub App tokens expire after 8 hours. Fold automatically refreshes them using the stored refresh token (valid for 6 months). This happens transparently when a project needs repo access.
 
@@ -73,7 +75,7 @@ You need a **GitHub App** (not an OAuth App) for GitHub, or a GitLab OAuth Appli
 2. Fill in:
    - **GitHub App name**: Fold (or any name -- the slug is derived from this)
    - **Homepage URL**: Your Fold frontend URL (e.g. `http://localhost:5173`)
-   - **Callback URL**: `<BACKEND_URL>/auth/callback/github` (e.g. `http://localhost:8765/auth/callback/github`). This must point to the **backend**, not the frontend.
+   - **Callback URL**: `<PUBLIC_URL>/auth/callback/github` (e.g. `http://localhost:8765/auth/callback/github`, or your same-origin reverse proxy URL where `/auth/*` routes to the Fold backend). This must match `PUBLIC_URL` in Fold's configuration.
    - **Expire user authorization tokens**: Ticked (recommended)
    - **Request user authorization (OAuth) during installation**: Ticked (enables combined install + auth flow)
    - **Webhook**: Untick "Active" (Fold registers per-repo webhooks via the API instead)
@@ -116,7 +118,7 @@ AUTH_PROVIDER_GITHUB_APP_SLUG=my-fold-app
 AUTH_PROVIDER_GITHUB_ENABLED=true
 ```
 
-The `APP_SLUG` is used to build the installation URL (`https://github.com/apps/<slug>/installations/new`). Without it, Fold falls back to the standard OAuth authorise URL.
+The `APP_SLUG` is used to build the installation URL (`https://github.com/apps/<slug>/installations/new?state=<state>`) for the first GitHub App sign-in before any installation is recorded and for the signed-in **Manage repository access** flow (`GET /auth/connect/:provider?install=true`). Once an installation is recorded, repeat sign-ins and reconnects use the standard OAuth authorise URL (`https://github.com/login/oauth/authorize`). Without `APP_SLUG`, Fold always uses the standard OAuth authorise URL.
 
 Scopes are not needed for GitHub Apps -- permissions are configured on the App itself in GitHub's settings.
 
@@ -162,19 +164,22 @@ Restart the server after changing environment variables.
 
 ## Connecting an Account
 
+Linking a GitHub or GitLab account requires a signed-in browser session (`fold_session` cookie). API tokens cannot be used to initiate account linking.
+
+> **Token-only admin installs:** An administrator signed in by API token only (for example via `POST /auth/bootstrap` or `ADMIN_API_KEY`), with new user sign-ups disabled (`AUTH_PROVIDER_<NAME>_ALLOW_NEW_USERS=false`, the default) and no previously linked account, cannot obtain a browser session for that admin account and therefore cannot use one-click account connect. Use a personal access token (the **Manual Token** tab in the UI, or `access_token` in the REST API) instead.
+
 ### From the Web UI (GitHub)
 
 1. Open the **Create Project** form and select GitHub as the provider
 2. Under **Authentication**, click **Connect GitHub**
-3. You are redirected to the GitHub App installation screen
-4. Choose which repositories the App can access: **All repositories** or **Only select repositories**
-5. Confirm the installation and authorise your account
-6. You are redirected back to Fold with the account now available in the dropdown
-7. Select the account and continue creating the project
+3. You are redirected to GitHub's OAuth authorise screen to link your account
+4. Authorise the application
+5. You are redirected back to Fold with the account now available in the dropdown
+6. Select the account and continue creating the project
 
 If you already have connected accounts, you will see a dropdown listing them. Use the "Connect another GitHub account" link below the dropdown to add more.
 
-To change which repositories the App can access later, click **Manage repository access on GitHub** in the project creation form. This opens the GitHub App installation settings page where you can grant or revoke access to specific repos and organisations. After changing access, reconnect to refresh your token.
+To install the GitHub App on your account (for example after uninstalling it, or as a second user on an instance that already has an installation) or change which repositories it can access, click **Manage repository access on GitHub** in the project creation form (or **Manage** under **Settings > Accounts**) while signed in with a browser session. Fold redirects through `/auth/connect/github?install=true` with a browser-bound CSRF state so completing an install or reinstall updates the stored `installation_id` and token automatically. If you only edit repositories on an existing installation without GitHub redirecting back, click **Reconnect** to refresh your token.
 
 ### From the Web UI (GitLab)
 
@@ -366,7 +371,7 @@ The connect link must include your API token. If you are logged in via bootstrap
 
 **Token does not have access to a repository**
 
-For GitHub Apps, repository access is controlled by the installation, not OAuth scopes. The user (or an organisation admin) must grant the App access to the specific repository via the GitHub App installation settings. Click "Manage repository access on GitHub" in Fold's project creation form or visit `https://github.com/apps/<slug>/installations/new` directly.
+For GitHub Apps, repository access is controlled by the installation, not OAuth scopes. The user (or an organisation admin) must grant the App access to the specific repository via the GitHub App installation settings. Click **Manage repository access on GitHub** in Fold's project creation form (or **Manage** under **Settings > Accounts**) while signed in with a browser session — opening `https://github.com/apps/<slug>/installations/new` directly without going through Fold omits the OAuth `state` parameter, so Fold refuses the callback.
 
 After updating access, reconnect (click "Connect another GitHub account") to get a fresh token that reflects the new permissions.
 

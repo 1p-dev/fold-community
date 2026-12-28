@@ -22,10 +22,10 @@ use fold_core::db::{self, DbPool, JobType};
 use fold_core::models::{MemoryCreate, MemorySource, MemoryType};
 use fold_core::services::{
     AuthService, CommitIndexerService, ContentResolverService, EmbeddingService, EventBroadcaster,
-    FoldStorageService, GitHubFile, GitHubPullRequestBranch, GitHubPullRequestInfo, GitHubService,
-    GitHubUser, GitLabService, GitLocalService, GitService, GraphService, IndexGuard,
-    IndexerService, JobWorker, LinkerService, LlmService, MemoryService, MetaStorageService,
-    PrIndexerService, ProjectService, ProviderRegistry, QdrantService,
+    FoldStorageService, GitHubCommit, GitHubFile, GitHubPullRequestBranch, GitHubPullRequestInfo,
+    GitHubService, GitHubUser, GitLabService, GitLocalService, GitService, GraphService,
+    IndexGuard, IndexerService, JobWorker, LinkerService, LlmService, MemoryService,
+    MetaStorageService, PrIndexerService, ProjectService, ProviderRegistry, QdrantService,
 };
 use fold_core::{api, AppState};
 use fold_qdrant::QdrantConfig;
@@ -548,12 +548,21 @@ async fn build_harness() -> TestHarness {
 
 impl TestHarness {
     async fn send_pr_webhook(&self, delivery_id: &str, body: Vec<u8>) -> (StatusCode, Value) {
+        self.send_webhook("pull_request", delivery_id, body).await
+    }
+
+    async fn send_webhook(
+        &self,
+        event: &str,
+        delivery_id: &str,
+        body: Vec<u8>,
+    ) -> (StatusCode, Value) {
         let sig = sign_github(&body, &self.webhook_secret);
         let req = Request::builder()
             .method("POST")
             .uri(format!("/webhooks/github/{}", self.project_id))
             .header("Content-Type", "application/json")
-            .header("X-GitHub-Event", "pull_request")
+            .header("X-GitHub-Event", event)
             .header("X-GitHub-Delivery", delivery_id)
             .header("X-Hub-Signature-256", sig)
             .body(Body::from(body))
@@ -1879,4 +1888,130 @@ async fn unsigned_or_bad_webhook_creates_no_job_and_viewer_denied_backfill() {
         backfill_jobs.is_empty(),
         "denied viewer backfill request must create zero sync_pull_requests jobs"
     );
+}
+
+fn push_body(branch: &str, author: &str, added: &[&str]) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "ref": format!("refs/heads/{branch}"),
+        "repository": {
+            "id": 1001,
+            "name": "demo-repo",
+            "full_name": "demo-org/demo-repo",
+            "default_branch": "main"
+        },
+        "sender": { "id": 1, "login": "octocat" },
+        "commits": [{
+            "id": "c0ffee",
+            "message": "Say why the limit is 500",
+            "author": { "name": author, "email": format!("{author}@example.com") },
+            "added": added,
+            "removed": [],
+            "modified": []
+        }]
+    }))
+    .unwrap()
+}
+
+/// A push turns its commits into memories as well as its files. Before, only
+/// the files were indexed, and a project kept the commits it had on the day it
+/// was created.
+#[tokio::test]
+async fn a_push_queues_one_bounded_commit_sync() {
+    let h = build_harness().await;
+    let jobs = |job_type| {
+        let (pool, project) = (h.pool.clone(), h.project_id.clone());
+        async move {
+            db::list_project_jobs_of_type(&pool, &project, job_type, 10)
+                .await
+                .unwrap()
+        }
+    };
+
+    // Not the tracked branch, or only the server's own metadata commits.
+    for (delivery, body) in [
+        ("push-other-branch", push_body("feature", "alice", &["a.md"])),
+        ("push-own-bot", push_body("main", "fold-meta-bot", &["a.md"])),
+    ] {
+        let (status, _) = h.send_webhook("push", delivery, body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(jobs(JobType::SyncCommits).await.is_empty(), "{delivery}");
+    }
+
+    let body = push_body("main", "alice", &["a.md"]);
+    h.send_webhook("push", "push-1", body).await;
+    assert_eq!(jobs(JobType::IndexRepo).await.len(), 1);
+    // A commit can say something and touch no file that is indexed.
+    let body = push_body("main", "alice", &[]);
+    h.send_webhook("push", "push-2", body).await;
+
+    let syncs = jobs(JobType::SyncCommits).await;
+    assert_eq!(syncs.len(), 1, "the second push joins the waiting sync");
+    let payload: Value = serde_json::from_str(syncs[0].payload.as_deref().unwrap()).unwrap();
+    assert_eq!(payload["limit"], json!(500), "a long backlog is not started");
+    assert_eq!(payload["force"], json!(false), "what is indexed stays as is");
+}
+
+/// The sync moves its cursor past every commit it was given, so one it passed
+/// over in an outage would never be indexed.
+#[tokio::test]
+async fn an_embedding_outage_stops_the_commit_sync_and_loses_nothing() {
+    let h = build_harness().await;
+    let project = db::get_project(&h.pool, &h.project_id).await.unwrap();
+    db::create_job(
+        &h.pool,
+        db::CreateJob::new("commits".to_string(), JobType::SyncCommits)
+            .with_project(&h.project_id),
+    )
+    .await
+    .unwrap();
+    let commits: Vec<GitHubCommit> = ["Raise the limit", "Say why it is 500"]
+        .iter()
+        .enumerate()
+        .map(|(i, message)| {
+            let who = json!({
+                "name": "alice", "email": "alice@example.com", "date": "2026-12-01T10:00:00Z"
+            });
+            serde_json::from_value(json!({
+                "sha": format!("{i}234567890"),
+                "commit": { "message": message, "author": who, "committer": who }
+            }))
+            .unwrap()
+        })
+        .collect();
+
+    // Nothing listens here, so every embedding call fails as an outage does.
+    let unreachable = Arc::new(
+        EmbeddingService::from_config(&EmbeddingConfig {
+            providers: vec![EmbeddingProvider {
+                name: "openai".to_string(),
+                base_url: "http://127.0.0.1:1".to_string(),
+                model: "text-embedding-3-small".to_string(),
+                api_key: "test-key".to_string(),
+                priority: 1,
+                search_priority: None,
+            }],
+            dimension: 768,
+        })
+        .unwrap(),
+    );
+    let memory = MemoryService::new(
+        h.pool.clone(),
+        h.state.qdrant.clone(),
+        unreachable,
+        h.state.llm.clone(),
+        h.state.fold_storage.clone(),
+    );
+    let result = CommitIndexerService::new(h.pool.clone(), memory)
+        .index_commits(&project, &commits, false, None, "commits")
+        .await;
+    assert!(
+        matches!(result, Err(fold_core::Error::EmbeddingUnavailable(_))),
+        "{result:?}"
+    );
+
+    let result = CommitIndexerService::new(h.pool.clone(), h.state.memory.clone())
+        .index_commits(&project, &commits, false, None, "commits")
+        .await
+        .unwrap();
+    assert_eq!((result.indexed, result.skipped), (2, 0));
 }

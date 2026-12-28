@@ -113,6 +113,13 @@ async fn main() -> Result<()> {
         );
     }
 
+    // Delete finished jobs and their logs past their retention age
+    db::start_job_history_cleanup(
+        state.db.clone(),
+        state.embeddings.background_write_gate(),
+        config.job_history,
+    );
+
     // Start MCP session cleanup task
     api::mcp::start_session_cleanup();
     tracing::debug!("MCP session cleanup task started");

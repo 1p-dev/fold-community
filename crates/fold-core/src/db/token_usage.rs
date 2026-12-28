@@ -1,7 +1,9 @@
 //! Per-project provider token accounting.
 //!
-//! Usage rows intentionally contain no provider identity. Callers must pass a canonical
-//! project ID, never a project slug, and only successful provider calls are recorded.
+//! Callers must pass a canonical project ID, never a project slug, and only successful
+//! provider calls are recorded. LLM rows also keep which provider was paid. That identity is
+//! for server admins only ([`list_llm_provider_token_usage`]): the project-scoped totals never
+//! return it, because project members may not see the server's providers.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration as StdDuration;
@@ -73,6 +75,9 @@ pub struct NewProjectTokenUsage<'a> {
     pub operation: ProjectTokenUsageOperation,
     /// Background job receiving a durable aggregate. Required for indexing usage.
     pub job_id: Option<&'a str>,
+    /// `llm_providers.id` of the provider that served an LLM call. `None` for embeddings and
+    /// for providers that exist only in config.
+    pub llm_provider_id: Option<&'a str>,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub total_tokens: i64,
@@ -139,6 +144,22 @@ pub struct ProjectTokenUsageRange {
     pub until: DateTime<Utc>,
     pub totals: ProjectTokenUsageTotals,
     pub daily: Vec<ProjectTokenUsageDay>,
+}
+
+/// What one LLM provider served for one project over the retained window.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow, Serialize, Deserialize)]
+pub struct LlmProviderTokenUsage {
+    /// `None` for calls recorded before the provider was kept.
+    pub provider_id: Option<String>,
+    /// `None` when the provider was deleted since, or is not known.
+    pub provider_name: Option<String>,
+    pub project_id: String,
+    pub project_name: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub total_tokens: i64,
+    pub requests: i64,
+    pub estimated_requests: i64,
 }
 
 #[derive(Debug, FromRow)]
@@ -257,15 +278,16 @@ pub async fn record_project_token_usage(
     sqlx::query(
         r#"
         INSERT INTO project_token_usage_events (
-            project_id, usage_kind, operation_kind, job_id, input_tokens,
+            project_id, usage_kind, operation_kind, job_id, llm_provider_id, input_tokens,
             output_tokens, total_tokens, estimated, recorded_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(usage.project_id)
     .bind(usage.kind.as_str())
     .bind(usage.operation.as_str())
     .bind(usage.job_id)
+    .bind(usage.llm_provider_id)
     .bind(usage.input_tokens)
     .bind(usage.output_tokens)
     .bind(usage.total_tokens)
@@ -366,6 +388,39 @@ pub async fn get_project_token_usage_daily(
         totals,
         daily,
     })
+}
+
+/// LLM usage since `from` by provider and project: who paid for what.
+///
+/// Admin only. Rows reach back [`TOKEN_USAGE_RETENTION_DAYS`] at most.
+pub async fn list_llm_provider_token_usage(
+    pool: &DbPool,
+    from: DateTime<Utc>,
+) -> Result<Vec<LlmProviderTokenUsage>> {
+    sqlx::query_as::<_, LlmProviderTokenUsage>(
+        r#"
+        SELECT
+            events.llm_provider_id AS provider_id,
+            providers.name AS provider_name,
+            events.project_id AS project_id,
+            projects.name AS project_name,
+            SUM(events.input_tokens) AS input_tokens,
+            SUM(events.output_tokens) AS output_tokens,
+            SUM(events.total_tokens) AS total_tokens,
+            COUNT(*) AS requests,
+            SUM(events.estimated) AS estimated_requests
+        FROM project_token_usage_events AS events
+        JOIN projects ON projects.id = events.project_id
+        LEFT JOIN llm_providers AS providers ON providers.id = events.llm_provider_id
+        WHERE events.usage_kind = 'llm' AND events.recorded_at >= ?
+        GROUP BY events.llm_provider_id, events.project_id
+        ORDER BY provider_name ASC, total_tokens DESC
+        "#,
+    )
+    .bind(from.timestamp_millis())
+    .fetch_all(pool)
+    .await
+    .map_err(Error::Database)
 }
 
 /// Return the durable provider usage accumulated by one project job.
@@ -586,6 +641,7 @@ mod tests {
                 kind,
                 operation: ProjectTokenUsageOperation::Other,
                 job_id: None,
+                llm_provider_id: None,
                 input_tokens: input,
                 output_tokens: output,
                 total_tokens: input + output,
@@ -692,6 +748,7 @@ mod tests {
                     kind,
                     operation: ProjectTokenUsageOperation::Indexing,
                     job_id: Some("job-a"),
+                    llm_provider_id: None,
                     input_tokens: input,
                     output_tokens: output,
                     total_tokens: input + output,

@@ -8,7 +8,7 @@ Solutions to common issues and frequently asked questions.
 
 ### Memories not indexed after push
 
-> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 indexes them, apart from installed dependencies.
+> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 and later index them, apart from installed dependencies.
 
 ```bash
 # Check job queue status
@@ -149,7 +149,7 @@ mv data/fold.db data/fold.db.bak
 ### API token expired / Invalid
 
 ```bash
-# Create a new token (using an existing unrestricted API token, or a browser session cookie)
+# Create a new token (using an unrestricted admin API token, or a signed-in browser session cookie)
 curl -X POST http://localhost:8765/auth/tokens \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \

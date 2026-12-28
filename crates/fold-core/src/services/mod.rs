@@ -77,7 +77,7 @@ pub use git::GitService;
 pub use git_local::GitLocalService;
 pub use github::{
     check_account_provider, get_token_for_provider, get_valid_token, get_valid_token_with_config,
-    refresh_github_token, GitHubFile, GitHubPullRequestBranch, GitHubPullRequestInfo,
+    refresh_github_token, GitHubCommit, GitHubFile, GitHubPullRequestBranch, GitHubPullRequestInfo,
     GitHubService, GitHubUser,
 };
 pub use gitlab::GitLabService;
@@ -88,13 +88,13 @@ pub use index_guard::{
     SELF_INITIATED_REEMBED_BOUND, UNKNOWN_SCOPE,
 };
 pub use indexer::{
-    format_rebuild_requested, FileIndexError, IndexJobCheckpoint, IndexResult, IndexerService,
-    ProgressCallback, StoredFileRules, StoredPathVerdict, INDEX_FORMAT_VERSION,
+    format_rebuild_requested, FileIndexError, FileTurn, IndexJobCheckpoint, IndexResult,
+    IndexerService, ProgressCallback, StoredFileRules, StoredPathVerdict, INDEX_FORMAT_VERSION,
     MAX_FILE_ERROR_DETAILS,
 };
 pub use job_worker::{JobWorker, JobWorkerHandle};
 pub use linker::LinkerService;
-pub use llm::{LlmDeferralInfo, LlmService};
+pub use llm::{LlmDeferralInfo, LlmRoute, LlmService};
 pub use memory::{MemorySearchFilters, MemoryService};
 pub use meta_storage::MetaStorageService;
 pub use metadata_sync::MetadataSyncService;

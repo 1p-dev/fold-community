@@ -80,15 +80,16 @@ If OIDC is configured (Zitadel/Google/GitHub), users sign in via the UI and a us
 
 ## Create an API token
 
-For yourself:
+Non-admin users create API tokens from a signed-in browser session (in the web UI or with `-b "fold_session=$SESSION_ID"` and a same-origin `Origin` header); API-token auth on `POST /auth/tokens` is limited to unrestricted admin tokens.
+
+With an unrestricted admin token:
 
 ```bash
-curl -X POST -H "Authorization: Bearer $TOKEN" \
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "ci-pipeline",
-    "expires_at": "2027-01-01T00:00:00Z",
-    "scopes": ["read"]
+    "expires_in_days": 90
   }' \
   http://localhost:8765/auth/tokens
 ```
@@ -101,7 +102,18 @@ Admins can mint tokens for other users with `user_id`:
 { "name": "alice-cli", "user_id": "<alice-uuid>" }
 ```
 
-Scopes are optional; if omitted, the token inherits the user's role. Common scopes: `read`, `write`, `admin`.
+A token has its user's access unless you limit it. Two optional fields do that, alone or together:
+
+```json
+{ "name": "docs-reader", "user_id": "<user-uuid>", "project_ids": ["my-app", "my-docs"], "read_only": true }
+```
+
+- `project_ids`: project IDs or slugs the token is limited to. Each must be readable by the token's user; an empty list is refused.
+- `read_only`: the token can search and read but not change anything, even for an admin user.
+
+Neither kind can manage tokens, users, groups, providers or connected accounts. Check `project_ids` and `read_only` in the response: older servers ignore both fields and return an unrestricted token without them. `scopes` is accepted for compatibility and has no effect; it does not limit a token.
+
+Full table of what each kind can reach: [Limited and Read-Only Tokens](../../docs/Users-and-API-Keys.md#limited-and-read-only-tokens).
 
 ## List and revoke tokens
 
@@ -189,17 +201,14 @@ For agents — OIDC is for browser users; agents should always use API tokens.
 
 This is a separate concept: a user can connect their GitHub account so Fold can clone private repos and register webhooks on their behalf.
 
-> **GitLab is not fully supported yet.** Fold 0.6.4 refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
+> **GitLab is not fully supported yet.** From 0.6.4, Fold refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
 
 ```bash
 # List
-curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/connections
-
-# Start OAuth (via MCP tool)
-# call connect_account from MCP — returns a URL to open
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/auth/connections
 ```
 
-MCP exposes `list_connections` and `connect_account` for this flow.
+Linking a GitHub or GitLab account requires a signed-in browser session in the Fold web UI (`/auth/connect/:provider` refuses API tokens). MCP exposes `list_connections` to inspect existing connections.
 
 ## Rotation playbook
 
@@ -220,15 +229,15 @@ curl -X DELETE -H "Authorization: Bearer $NEW_ADMIN_API_KEY" \
   "http://localhost:8765/auth/tokens/$OLD_TOKEN_ID"
 ```
 
-To rotate a regular token: create new → update consumers → revoke old (`DELETE /auth/tokens/$OLD_TOKEN_ID`).
+To rotate a regular token: create a new one from a signed-in browser session (or via an unrestricted admin token with `user_id`) → update consumers → revoke old (`DELETE /auth/tokens/$OLD_TOKEN_ID`).
 
 ## Permissions cheat sheet
 
 | Action | Required role |
 |---|---|
-| Read project memories | `viewer` on the project (or admin) |
+| Read and list project memories | `viewer` on the project (or admin) |
 | Create memories, trigger reindex | `member` on the project (or admin) |
-| Create projects (GitHub/GitLab) | any authenticated user |
-| Create or relocate local projects | `admin`; a non-admin only at or under a folder listed in `FOLD_LOCAL_ROOTS` |
+| Create projects (local, GitHub, GitLab) | `admin` (unrestricted token or browser session) |
+| Relocate local projects | `admin`; a non-admin member only at or under a folder listed in `FOLD_LOCAL_ROOTS` (unrestricted token or browser session) |
 | Create users, groups, manage roles | `admin` |
 | Bootstrap | only when no admin exists |

@@ -407,6 +407,36 @@ pub async fn get_project_by_id_or_slug(pool: &DbPool, id_or_slug: &str) -> Resul
     .ok_or_else(|| Error::NotFound(format!("Project not found: {}", id_or_slug)))
 }
 
+/// The LLM provider a project names, or `None` when it uses the server's
+/// default providers. An unknown project is an error, not a default.
+pub async fn get_project_llm_provider_id(pool: &DbPool, id: &str) -> Result<Option<String>> {
+    sqlx::query_scalar::<_, Option<String>>("SELECT llm_provider_id FROM projects WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("Project not found: {}", id)))
+}
+
+/// Choose the LLM provider a project uses; `None` returns it to the server's
+/// default providers. The foreign key refuses an unknown provider.
+pub async fn set_project_llm_provider_id(
+    pool: &DbPool,
+    id: &str,
+    llm_provider_id: Option<&str>,
+) -> Result<()> {
+    let result = sqlx::query(
+        "UPDATE projects SET llm_provider_id = ?, updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(llm_provider_id)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Err(Error::NotFound(format!("Project not found: {}", id)));
+    }
+    Ok(())
+}
+
 /// Update a project.
 pub async fn update_project(pool: &DbPool, id: &str, input: UpdateProject) -> Result<Project> {
     let mut updates = Vec::new();

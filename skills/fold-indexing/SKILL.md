@@ -9,12 +9,12 @@ The indexer turns files into memories: it walks the project root, filters by inc
 
 ## Indexing pipeline at a glance
 
-> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 indexes them, apart from installed dependencies.
+> **Fold 0.6.3 and earlier skip every folder named `packages` inside a project.** Nothing inside one is indexed, and no setting changes that. 0.6.4 and later index them, apart from installed dependencies.
 
 1. **Discovery** — walk `root_path`, apply include/exclude patterns, skip `.fold/` and safety-ignored paths.
 2. **Change detection** — content hash compared against DB. Unchanged files skip the LLM and embedding calls.
-3. **Chunking** — AST-based for known languages (functions/classes); fallback to whole-file for the rest.
-4. **Summarisation** — LLM provider generates a short summary per chunk.
+3. **Cutting into sections** — text at headings and paragraphs (at most 4,000 bytes a section), code at functions and classes (at most 11,000 bytes and 500 lines). Every line is in exactly one section.
+4. **Summarisation** — LLM provider generates a short summary per section, then one for the file. When a file changes, sections whose text is still in it keep their summaries, so a small edit to a big file pays for the sections it touched and the file summary. The job log ends with `Section summary totals: kept=… summarised=…`.
 5. **Embedding** — embedding provider produces a 768-dim vector.
 6. **Storage** — memory row in SQLite, vector upserted into the project's Qdrant collection.
 7. **Cancellation polling** — the worker checks the DB every 2 s for cancel requests, and every 10 files for cooperative stop.
@@ -52,7 +52,7 @@ curl -H "Authorization: Bearer $TOKEN" "http://localhost:8765/status/jobs?projec
 
 Fields to watch: `status` (`pending`/`running`/`completed`/`failed`/`retry`/`cancelled`/`paused`), `progress` (percent), `processed_items`/`total_items`, `error`, `started_at`, `completed_at`.
 
-Reindex jobs report live progress every ~10 files from v0.5.23 (older servers show `processed: 0` until completion — check job logs for movement, not the counter). Server restarts are safe: re-queued jobs resume by skipping already-indexed files (content hash + index-format version). A restart-resumed job may carry `retry_count > 0`, which halves indexing concurrency — for long passes, cancel it and queue a fresh reindex. Note the reindex endpoint deduplicates against the existing active job, so cancel first.
+Reindex jobs report live progress as files finish (older servers: every ~10 files from v0.5.23, `processed: 0` until completion before that). `processed_items` counts the files this job has checked, unchanged ones included, so a new job starts at 0 even on a fully indexed project; servers up to v0.6.4 started it at the number of files already indexed, which made a waiting job look finished. A job that resumes or retries keeps the highest count it reached. Server restarts are safe: re-queued jobs resume by skipping already-indexed files (content hash + index-format version). A restart-resumed job may carry `retry_count > 0`, which halves indexing concurrency — for long passes, cancel it and queue a fresh reindex. Note the reindex endpoint deduplicates against the existing active job, so cancel first.
 
 ### Job details and logs
 
@@ -121,11 +121,13 @@ Queues a `sync_commits` job. How it works:
 
 - The server keeps a **cursor** (the SHA of the newest commit indexed by the last sync) per project. The job pages through the remote's history from the head down until it reaches the cursor, so every commit is captured regardless of count — no 100-commit ceiling.
 - The **first sync backfills the entire history** (paginated, 100 per request). Project creation queues this automatically.
+- **A push to the tracked branch of a GitHub project queues a sync** of what is new, at most the newest 500 commits. If more than 500 are missing, the older ones wait for a sync without a limit: `POST /projects/$SLUG/sync-commits`. GitLab pushes don't queue one.
+- An embedding outage pauses the job, and it resumes with the commits it had not reached.
 - Each commit memory's content starts with a pointer block (full SHA, author, date, web link) followed by the complete commit message; embeddings use the message only. The title is `[shortsha] first line`.
 - **Idempotent by construction**: memory IDs are deterministic from the SHA, and the `git_commits` row upserts on `(project, sha)`. Re-syncing never duplicates.
 - Bot commits (dependabot, renovate, fold-meta-bot), merge commits, and empty messages are filtered out.
-- The cursor only advances after a complete walk. `?limit=N` caps a run without advancing the cursor (the next sync resumes), and `?force=true` ignores the cursor and rewrites existing commit memories.
-- `POST /projects/$SLUG/sync` queues both a file index job and a commit sync job.
+- The cursor only advances after a complete walk. `?limit=N` caps a run at the newest N commits; if older ones are left, the cursor stays where it was, and `?force=true` ignores the cursor and rewrites existing commit memories.
+- `POST /projects/$SLUG/sync` queues this job and a `reindex_repo` job without `force`, which indexes new and changed files, removes deleted ones and skips the rest.
 
 ## Pull request analysis and backfill
 

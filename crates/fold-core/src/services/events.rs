@@ -184,6 +184,7 @@ pub struct IndexingProgressEvent {
 pub struct ProviderEvent {
     /// Provider type: "llm" or "embedding"
     pub provider_type: String,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
     pub provider_name: String,
     pub available: bool,
     pub timestamp: String,

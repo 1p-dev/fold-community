@@ -420,10 +420,39 @@ fn handle_initialize(id: Option<Value>) -> JsonRpcResponse {
     )
 }
 
+/// Tools a read-only token can list and call. Every other tool is refused, so
+/// a new tool stays closed to read-only tokens until it is added here.
+const READ_ONLY_TOOLS: [&str; 7] = [
+    "setup",
+    "project_list",
+    "project_stats",
+    "memory_search",
+    "memory_list",
+    "memory_context",
+    "file_read",
+];
+
+/// Tools a project-limited token can list and call. Every other tool is
+/// refused, so a new tool stays closed to project-limited tokens until it is
+/// added here and checked against the token's project list.
+const PROJECT_SCOPED_TOOLS: [&str; 10] = [
+    "setup",
+    "project_list",
+    "project_stats",
+    "memory_search",
+    "memory_list",
+    "memory_context",
+    "file_read",
+    "memory_add",
+    "memory_update",
+    "memory_delete",
+];
+
 /// Handle tools/list method.
 ///
 /// All tools are listed for authenticated users except:
 /// - Admin only: github_project_create
+/// - Read-only tokens: only `READ_ONLY_TOOLS`
 ///
 /// Permission checks on specific projects happen at execution time.
 /// Git-sourced projects block memory_add/update/delete at execution time.
@@ -647,23 +676,6 @@ async fn handle_tools_list(
             }),
         });
 
-        // Connect account tool (available to all authenticated users)
-        tools.push(ToolDefinition {
-            name: "connect_account".into(),
-            description: "Get a URL to connect a GitHub/GitLab account via OAuth. Returns a link the user must open in their browser to authorise the connection. After connecting, use list_connections to see the new account. For GitHub, also returns a link to manage organisation access.".into(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "provider": {
-                        "type": "string",
-                        "enum": ["github", "gitlab"],
-                        "description": "The OAuth provider to connect (e.g. 'github')"
-                    }
-                },
-                "required": ["provider"]
-            }),
-        });
-
         // Repository browsing tools (available to all authenticated users)
         tools.push(ToolDefinition {
             name: "list_repos".into(),
@@ -714,6 +726,13 @@ async fn handle_tools_list(
         });
     }
 
+    if auth.is_project_scoped() {
+        tools.retain(|tool| PROJECT_SCOPED_TOOLS.contains(&tool.name.as_str()));
+    }
+    if auth.read_only {
+        tools.retain(|tool| READ_ONLY_TOOLS.contains(&tool.name.as_str()));
+    }
+
     JsonRpcResponse::success(
         id,
         serde_json::to_value(ToolsListResponse { tools }).unwrap(),
@@ -723,6 +742,7 @@ async fn handle_tools_list(
 /// Handle tools/call method.
 ///
 /// Permission checks:
+/// - Read-only tokens: only `READ_ONLY_TOOLS`
 /// - github_project_create: Admin only
 /// - memory_add, memory_update, memory_delete: Requires project membership (member role)
 /// - project_stats: Requires project access (viewer or member)
@@ -745,20 +765,28 @@ async fn handle_tools_call(
         }
     };
 
-    let user_global_tools = [
-        "list_connections",
-        "connect_account",
-        "list_repos",
-        "list_branches",
-    ];
-    if auth.is_project_scoped() && user_global_tools.contains(&call_params.name.as_str()) {
+    if call_params.name == "connect_account" {
         return JsonRpcResponse::error(
             id,
-            INVALID_PARAMS,
-            "Permission denied: this operation requires an unrestricted credential".into(),
+            METHOD_NOT_FOUND,
+            "connect_account is unavailable: link GitHub/GitLab accounts from a signed-in browser session in the Fold web UI"
+                .into(),
             None,
         );
     }
+
+    if auth.read_only && !READ_ONLY_TOOLS.contains(&call_params.name.as_str()) {
+        return JsonRpcResponse::error(
+            id,
+            INVALID_PARAMS,
+            format!(
+                "Permission denied: {}",
+                crate::middleware::READ_ONLY_TOKEN_REFUSAL_MESSAGE
+            ),
+            None,
+        );
+    }
+
     if auth.is_project_scoped() && call_params.name == "project_relocate" {
         return JsonRpcResponse::error(
             id,
@@ -786,6 +814,15 @@ async fn handle_tools_call(
                 None,
             );
         }
+    }
+
+    if auth.is_project_scoped() && !PROJECT_SCOPED_TOOLS.contains(&call_params.name.as_str()) {
+        return JsonRpcResponse::error(
+            id,
+            INVALID_PARAMS,
+            "Permission denied: this operation requires an unrestricted credential".into(),
+            None,
+        );
     }
 
     // For project-scoped tools that require write access, check membership.
@@ -903,7 +940,6 @@ async fn handle_tools_call(
     let result = match call_params.name.as_str() {
         "project_list" => execute_project_list(state, auth).await,
         "list_connections" => execute_list_connections(state, auth, call_params.arguments).await,
-        "connect_account" => execute_connect_account(auth, call_params.arguments).await,
         "list_repos" => execute_list_repos(state, auth, call_params.arguments).await,
         "list_branches" => execute_list_branches(state, auth, call_params.arguments).await,
         "github_project_create" => {
@@ -938,9 +974,20 @@ async fn handle_tools_call(
             JsonRpcResponse::success(id, serde_json::to_value(response).unwrap())
         }
         Err(e) => {
+            if e.sanitised_provider_message().is_some() {
+                tracing::warn!(
+                    tool = %call_params.name,
+                    error_code = e.error_code(),
+                    error = %e,
+                    "Provider error returned from MCP tool"
+                );
+            }
+            let show_raw_provider =
+                super::status::caller_sees_raw_provider_detail(auth.is_admin, Some(auth));
+            let message = e.message_for_caller(show_raw_provider);
             let response = ToolCallResponse {
                 content: vec![ToolContent::Text {
-                    text: format!("Error: {}", e),
+                    text: format!("Error: {}", message),
                 }],
                 is_error: Some(true),
             };
@@ -1198,72 +1245,6 @@ async fn execute_list_connections(
         "count": connections.len(),
         "connections": connections
     }))?)
-}
-
-async fn execute_connect_account(
-    auth: &crate::middleware::AuthContext,
-    args: Value,
-) -> Result<String> {
-    #[derive(Deserialize)]
-    struct Params {
-        provider: String,
-    }
-
-    let params: Params = serde_json::from_value(args)?;
-    let config = crate::config();
-
-    // Validate the provider exists and is enabled
-    let provider_config = config
-        .auth
-        .providers
-        .get(&params.provider)
-        .ok_or_else(|| Error::NotFound(format!("Auth provider: {}", params.provider)))?;
-
-    if !provider_config.enabled {
-        return Err(Error::NotFound(format!(
-            "Auth provider '{}' is not enabled",
-            params.provider
-        )));
-    }
-
-    // Build the connect URL using the user's API token for authentication
-    let connect_url = format!(
-        "{}/auth/connect/{}?token={}",
-        config.server.public_url, params.provider, auth.raw_token
-    );
-
-    // For GitHub, also provide the org access management URL
-    let mut result = serde_json::json!({
-        "provider": params.provider,
-        "connect_url": connect_url,
-        "instructions": "Open the connect_url in a browser to authorise a new account. After completing the OAuth flow, the browser window will close and the account will be available via list_connections."
-    });
-
-    if matches!(
-        provider_config.provider_type,
-        crate::config::AuthProviderType::GitHub
-    ) {
-        if let Some(ref app_slug) = provider_config.app_slug {
-            // GitHub App: link to manage installations
-            let manage_url = format!("https://github.com/apps/{}/installations/new", app_slug);
-            result["manage_installations_url"] = serde_json::Value::String(manage_url);
-            result["manage_hint"] = serde_json::Value::String(
-                "If repos from certain GitHub organisations are missing, use manage_installations_url to install the Fold app on those orgs with 'All repositories' selected. Then reconnect using connect_url.".into()
-            );
-        } else {
-            // Legacy OAuth App: link to org access page
-            let org_access_url = format!(
-                "https://github.com/settings/connections/applications/{}",
-                provider_config.client_id
-            );
-            result["org_access_url"] = serde_json::Value::String(org_access_url);
-            result["org_access_hint"] = serde_json::Value::String(
-                "If repos from certain GitHub organisations are missing, open org_access_url to grant the Fold app access to those orgs. Then reconnect using connect_url to refresh permissions.".into()
-            );
-        }
-    }
-
-    Ok(serde_json::to_string_pretty(&result)?)
 }
 
 async fn execute_list_repos(
@@ -2532,7 +2513,7 @@ project_stats(project="{slug}")
             .collect();
 
         let project_list = if projects.is_empty() {
-            if auth.is_admin && !auth.is_project_scoped() {
+            if auth.is_admin && !auth.is_restricted() {
                 "No projects found. Ask the user to create one via the Fold UI or use `github_project_create` (admin only).".to_string()
             } else {
                 "No accessible projects found.".to_string()

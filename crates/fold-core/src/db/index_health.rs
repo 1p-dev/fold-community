@@ -413,7 +413,14 @@ fn truncate_chars(s: &str, max: usize) -> String {
 
 fn extract_http_status(msg: &str) -> Option<u16> {
     let lower = msg.to_ascii_lowercase();
-    for needle in ["returned ", "status ", "http "] {
+    for needle in [
+        "returned ",
+        "status ",
+        "status: ",
+        "status code ",
+        "http ",
+        "error (",
+    ] {
         let mut start = 0;
         while let Some(rel) = lower[start..].find(needle) {
             let after = start + rel + needle.len();
@@ -432,6 +439,136 @@ fn extract_http_status(msg: &str) -> Option<u16> {
         }
     }
     None
+}
+
+fn http_status_reason(code: u16) -> &'static str {
+    match code {
+        400 => "bad request",
+        401 | 403 => "authentication failed",
+        404 => "not found",
+        408 | 504 => "request timed out",
+        413 => "request too large",
+        422 => "invalid request",
+        429 => "rate limited",
+        500..=599 => "server error",
+        _ => "request failed",
+    }
+}
+
+/// Sanitise a raw LLM provider error for non-admin callers: keep the HTTP
+/// status code (when present) and a general reason, never provider names,
+/// custom labels, account details, credentials, or raw upstream bodies.
+pub fn sanitise_llm_status_error(msg: &str) -> String {
+    if let Some(code) = extract_http_status(msg) {
+        return format!(
+            "LLM provider returned {code} ({})",
+            http_status_reason(code)
+        );
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("rate limit") || lower.contains("retry-after") || lower.contains("429") {
+        "LLM provider returned 429 (rate limited)".to_string()
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "LLM request timed out".to_string()
+    } else if lower.contains("response too large") || lower.contains("response body too large") {
+        "LLM response too large".to_string()
+    } else if lower.contains("not valid utf-8") {
+        "LLM response was not valid UTF-8".to_string()
+    } else if lower.contains("no credentials") {
+        "LLM provider authentication not configured".to_string()
+    } else if lower.contains("failed to send")
+        || lower.contains("sending request")
+        || lower.contains("request failed")
+        || lower.contains("connect")
+        || lower.contains("dns")
+        || lower.contains("transport")
+    {
+        "LLM request failed (transport error)".to_string()
+    } else if lower.contains("failed to read") {
+        "LLM response read failed".to_string()
+    } else if lower.contains("unavailable")
+        || lower.contains("all providers failed")
+        || lower.contains("no credentialed")
+    {
+        "LLM provider unavailable".to_string()
+    } else {
+        "LLM provider error".to_string()
+    }
+}
+
+/// Sanitise a raw embedding provider error for non-admin callers: keep the
+/// HTTP status code (when present) and a general reason, never provider names,
+/// account details, credentials, or raw upstream bodies.
+pub fn sanitise_embedding_status_error(msg: &str) -> String {
+    if let Some(code) = extract_http_status(msg) {
+        return format!(
+            "Embedding provider returned {code} ({})",
+            http_status_reason(code)
+        );
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("rate limit") || lower.contains("retry-after") || lower.contains("429") {
+        "Embedding provider returned 429 (rate limited)".to_string()
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "Embedding request timed out".to_string()
+    } else if lower.contains("no credentials") {
+        "Embedding provider authentication not configured".to_string()
+    } else if lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("api key")
+        || lower.contains("authentication")
+        || lower.contains("permission denied")
+    {
+        "Embedding provider authentication failed".to_string()
+    } else if lower.contains("failed to send")
+        || lower.contains("sending request")
+        || lower.contains("request failed")
+        || lower.contains("connect")
+        || lower.contains("dns")
+        || lower.contains("transport")
+    {
+        "Embedding request failed (transport error)".to_string()
+    } else if lower.contains("invalid")
+        || lower.contains("context length")
+        || lower.contains("token")
+        || lower.contains("input")
+        || lower.contains("400")
+    {
+        "Embedding input rejected by provider".to_string()
+    } else if lower.contains("unavailable")
+        || lower.contains("all providers failed")
+        || lower.contains("no credentialed")
+    {
+        "Embedding provider unavailable".to_string()
+    } else {
+        "Embedding provider error".to_string()
+    }
+}
+
+fn classify_provider_error_with_reason(msg: &str) -> String {
+    if let Some(code) = extract_http_status(msg) {
+        return format!("Provider returned {code} ({})", http_status_reason(code));
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("rate limit") || lower.contains("retry-after") || lower.contains("429") {
+        "Provider returned 429 (rate limited)".to_string()
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "Provider request timed out".to_string()
+    } else if lower.contains("no credentials") {
+        "Provider authentication not configured".to_string()
+    } else if lower.contains("failed to send")
+        || lower.contains("sending request")
+        || lower.contains("request failed")
+        || lower.contains("connect")
+        || lower.contains("dns")
+        || lower.contains("transport")
+    {
+        "Provider request failed (transport error)".to_string()
+    } else if lower.contains("unavailable") || lower.contains("all providers failed") {
+        "Provider unavailable".to_string()
+    } else {
+        "Provider request failed".to_string()
+    }
 }
 
 fn classify_llm_error(msg: &str) -> String {
@@ -487,9 +624,11 @@ fn classify_embedding_error(msg: &str) -> String {
 fn contains_provider_signature(lower: &str) -> bool {
     const SIGNATURES: &[&str] = &[
         "openai",
+        "openai_compat",
         "gemini",
         "anthropic",
         "claude",
+        "claudecode",
         "ollama",
         "openrouter",
         "cohere",
@@ -499,29 +638,299 @@ fn contains_provider_signature(lower: &str) -> bool {
         "bedrock",
         "vertex",
         "generativelanguage",
+        "x-goog-api-key",
         "provider returned",
+        "api error (",
     ];
     SIGNATURES.iter().any(|sig| lower.contains(sig))
 }
 
-fn sanitise_error_text(raw: &str, root_path: Option<&str>) -> String {
-    let lower = raw.to_ascii_lowercase();
-    if lower.starts_with("llm error:") || (lower.contains("llm") && contains_provider_signature(&lower))
+fn looks_like_provider_error(lower: &str) -> bool {
+    contains_provider_signature(lower)
+        || lower.contains("no credentials for provider")
+        || lower.contains("deferred by upstream retry-after")
+        || lower.contains("all providers failed")
+        || lower.contains("rate limit exceeded")
+        || lower.contains("no credentialed")
+        || (lower.starts_with("no content in ") && lower.ends_with(" response"))
+        || lower.starts_with("failed to parse response:")
+        || (lower.starts_with("provider ")
+            && (lower.contains(" error")
+                || lower.contains(" failed")
+                || lower.contains(" deferred")))
+}
+
+fn is_known_error_prefix(lower: &str) -> bool {
+    [
+        "llm error:",
+        "llm provider unavailable:",
+        "embedding error:",
+        "embedding provider unavailable:",
+        "database error:",
+        "vector store error:",
+        "internal error:",
+        "github api error:",
+        "gitlab api error:",
+        "webhook error:",
+        "provider ",
+        "http ",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+fn sanitise_error_clause(raw: &str, root_path: Option<&str>) -> String {
+    let mut trimmed = raw.trim();
+    while trimmed
+        .as_bytes()
+        .get(..15)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"internal error:"))
     {
-        return classify_llm_error(raw);
+        trimmed = trimmed[15..].trim();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    if lower.starts_with("llm error:")
+        || lower.starts_with("llm provider unavailable:")
+        || (lower.contains("llm")
+            && (looks_like_provider_error(&lower)
+                || extract_http_status(trimmed).is_some()
+                || lower.contains("unavailable")
+                || lower.contains("failed")
+                || lower.contains("timeout")
+                || lower.contains("timed out")
+                || lower.contains("rate limit")))
+    {
+        return sanitise_llm_status_error(trimmed);
+    }
+
+    if lower.starts_with("embedding error:")
+        || lower.starts_with("embedding provider unavailable:")
+        || (lower.contains("embedding")
+            && (looks_like_provider_error(&lower)
+                || extract_http_status(trimmed).is_some()
+                || lower.contains("unavailable")
+                || lower.contains("failed")
+                || lower.contains("timeout")
+                || lower.contains("timed out")
+                || lower.contains("rate limit")))
+    {
+        return sanitise_embedding_status_error(trimmed);
+    }
+
+    if lower.starts_with("vector store error:") || lower.starts_with("qdrant error:") {
+        return "Vector store error".to_string();
+    }
+    if lower.starts_with("database error:") {
+        return "Storage error".to_string();
+    }
+
+    if looks_like_provider_error(&lower) {
+        return classify_provider_error_with_reason(trimmed);
+    }
+
+    if let Some(code) = extract_http_status(trimmed) {
+        return format!(
+            "Request failed with status {code} ({})",
+            http_status_reason(code)
+        );
+    }
+
+    redact_secrets_and_paths(trimmed, root_path)
+}
+
+fn sanitise_file_error_clause(clause: &str, root_path: Option<&str>) -> String {
+    let trimmed = clause.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if is_known_error_prefix(&lower) {
+        return sanitise_error_clause(trimmed, root_path);
+    }
+    if let Some((path_part, err_part)) = trimmed.split_once(": ") {
+        let path_lower = path_part.to_ascii_lowercase();
+        if !looks_like_provider_error(&path_lower) {
+            return format!(
+                "{}: {}",
+                redact_secrets_and_paths(path_part, root_path),
+                sanitise_error_clause(err_part, root_path)
+            );
+        }
+    }
+    sanitise_error_clause(trimmed, root_path)
+}
+
+/// Sanitise a job `error` string for non-admin callers on job list, detail,
+/// and cancel endpoints.
+///
+/// Preserves high-level job context (such as an all-files-failed count and
+/// relative file path) while replacing provider/upstream errors with their
+/// HTTP status code (when present) and a general reason.
+pub fn sanitise_job_error(raw: &str, root_path: Option<&str>) -> String {
+    let trimmed = raw.trim();
+    if let Some((prefix, first_err)) = trimmed.split_once("; first error: ") {
+        let prefix_lower = prefix.to_ascii_lowercase();
+        let is_all_failed_prefix =
+            prefix_lower.starts_with("all ") || prefix_lower.starts_with("internal error: all ");
+        if is_all_failed_prefix && !looks_like_provider_error(&prefix_lower) {
+            let clean_prefix = redact_secrets_and_paths(prefix, root_path);
+            let clean_first = sanitise_file_error_clause(first_err, root_path);
+            return truncate_chars(
+                &format!("{clean_prefix}; first error: {clean_first}"),
+                MAX_HEALTH_ERROR_CHARS,
+            );
+        }
+    }
+    truncate_chars(
+        &sanitise_error_clause(trimmed, root_path),
+        MAX_HEALTH_ERROR_CHARS,
+    )
+}
+
+/// Sanitise one job log line for non-admin callers on `GET /status/jobs/:id/logs`.
+///
+/// Benign progress and completion lines stay intact (with credentials and host
+/// paths stripped); provider and upstream error lines keep the HTTP status
+/// code (when present) and a general reason without provider names, account
+/// details, credentials, or raw response bodies.
+pub fn sanitise_job_log_message(level: &str, message: &str, root_path: Option<&str>) -> String {
+    let trimmed = message.trim();
+
+    const PAUSED_SUFFIX: &str = ". The job resumes automatically when the provider recovers.";
+    if let Some(rest) = trimmed.strip_prefix("Paused: ") {
+        if let Some(inner) = rest.strip_suffix(PAUSED_SUFFIX) {
+            let clean = sanitise_error_clause(inner, root_path);
+            return truncate_chars(
+                &format!("Paused: {clean}{PAUSED_SUFFIX}"),
+                MAX_HEALTH_ERROR_CHARS,
+            );
+        }
+        if rest == "LLM/embedding providers not available" {
+            return trimmed.to_string();
+        }
+        let clean = sanitise_error_clause(rest, root_path);
+        return truncate_chars(&format!("Paused: {clean}"), MAX_HEALTH_ERROR_CHARS);
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("Failed to index ") {
+        let clean = sanitise_file_error_clause(rest, root_path);
+        return truncate_chars(&format!("Failed to index {clean}"), MAX_HEALTH_ERROR_CHARS);
+    }
+
+    for (prefix, suffix) in [
+        ("Reindex stalled: ", ""),
+        ("Reindex failed: ", ""),
+        ("Failed to generate summary: ", ""),
+        ("Failed to queue reindex for deferred files: ", ""),
+        (
+            "Failed to pull latest changes: ",
+            "; aborting reindex to preserve existing memories",
+        ),
+        (
+            "Local clone is unreadable before reindex: ",
+            "; aborting to preserve existing memories",
+        ),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let (inner, kept_suffix) = if !suffix.is_empty() {
+                match rest.strip_suffix(suffix) {
+                    Some(inner) => (inner, suffix),
+                    None => (rest, ""),
+                }
+            } else {
+                (rest, "")
+            };
+            let clean = sanitise_error_clause(inner, root_path);
+            return truncate_chars(
+                &format!("{prefix}{clean}{kept_suffix}"),
+                MAX_HEALTH_ERROR_CHARS,
+            );
+        }
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("Failed to sync metadata for ") {
+        if let Some((proj, err)) = rest.split_once(": ") {
+            let clean_proj = redact_secrets_and_paths(proj, root_path);
+            let clean_err = sanitise_error_clause(err, root_path);
+            return truncate_chars(
+                &format!("Failed to sync metadata for {clean_proj}: {clean_err}"),
+                MAX_HEALTH_ERROR_CHARS,
+            );
+        }
+    }
+
+    let is_err_or_warn = matches!(
+        level.to_ascii_lowercase().as_str(),
+        "error" | "warn" | "warning"
+    );
+    let lower = trimmed.to_ascii_lowercase();
+    if is_err_or_warn
+        || looks_like_provider_error(&lower)
+        || lower.starts_with("llm error:")
+        || lower.starts_with("llm provider unavailable:")
+        || lower.starts_with("embedding error:")
+        || lower.starts_with("embedding provider unavailable:")
+    {
+        return sanitise_job_error(trimmed, root_path);
+    }
+
+    truncate_chars(
+        &redact_secrets_and_paths(trimmed, root_path),
+        MAX_HEALTH_ERROR_CHARS,
+    )
+}
+
+fn sanitise_error_text(raw: &str, root_path: Option<&str>) -> String {
+    let mut trimmed = raw.trim();
+    while trimmed
+        .as_bytes()
+        .get(..15)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"internal error:"))
+    {
+        trimmed = trimmed[15..].trim();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("llm error:")
+        || lower.starts_with("llm provider unavailable:")
+        || (lower.contains("llm")
+            && (looks_like_provider_error(&lower)
+                || extract_http_status(trimmed).is_some()
+                || lower.contains("unavailable")
+                || lower.contains("timeout")
+                || lower.contains("timed out")
+                || lower.contains("rate limit")))
+    {
+        return classify_llm_error(trimmed);
     }
     if lower.starts_with("embedding error:")
-        || (lower.contains("embedding") && contains_provider_signature(&lower))
+        || lower.starts_with("embedding provider unavailable:")
+        || (lower.contains("embedding")
+            && (looks_like_provider_error(&lower)
+                || extract_http_status(trimmed).is_some()
+                || lower.contains("unavailable")
+                || lower.contains("timeout")
+                || lower.contains("timed out")
+                || lower.contains("rate limit")))
     {
-        return classify_embedding_error(raw);
+        return classify_embedding_error(trimmed);
     }
-    if contains_provider_signature(&lower) {
-        return match extract_http_status(raw) {
+    if lower.starts_with("vector store error:") || lower.starts_with("qdrant error:") {
+        return "Vector store error".to_string();
+    }
+    if lower.starts_with("database error:") {
+        return "Storage error".to_string();
+    }
+    if looks_like_provider_error(&lower) {
+        return match extract_http_status(trimmed) {
             Some(code) => format!("Provider returned {code}"),
+            None if lower.contains("rate limit")
+                || lower.contains("retry-after")
+                || lower.contains("429") =>
+            {
+                "Provider returned 429".to_string()
+            }
             None => "Indexing failed (provider error)".to_string(),
         };
     }
-    redact_secrets_and_paths(raw, root_path)
+    redact_secrets_and_paths(trimmed, root_path)
 }
 
 fn redact_secrets_and_paths(raw: &str, root_path: Option<&str>) -> String {
@@ -575,10 +984,19 @@ fn strip_url_queries(input: &str) -> String {
             .position(|&b| is_url_delimiter(b))
             .unwrap_or(url_start.len());
         let url = &url_start[..url_end];
-        if let Some(q) = url.find('?') {
-            out.push_str(&url[..q]);
+        let without_query = url.split('?').next().unwrap_or(url);
+        if let Some(scheme_end) = without_query.find("://") {
+            let after_scheme = &without_query[scheme_end + 3..];
+            let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+            let authority = &after_scheme[..authority_end];
+            if let Some(at) = authority.rfind('@') {
+                out.push_str(&without_query[..scheme_end + 3]);
+                out.push_str(&after_scheme[at + 1..]);
+            } else {
+                out.push_str(without_query);
+            }
         } else {
-            out.push_str(url);
+            out.push_str(without_query);
         }
         rest = &url_start[url_end..];
     }
@@ -1659,5 +2077,191 @@ mod tests {
             .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].path, "src/real.rs");
+    }
+
+    #[test]
+    fn job_and_status_error_sanitisers_keep_status_and_reason_without_provider_detail() {
+        assert_eq!(
+            sanitise_llm_status_error(
+                "Provider returned 429 Too Many Requests: Gemini dunning decision is deny for projects/12345"
+            ),
+            "LLM provider returned 429 (rate limited)"
+        );
+        assert_eq!(
+            sanitise_llm_status_error(
+                "Provider returned 401 Unauthorized: Invalid API key for billing-account"
+            ),
+            "LLM provider returned 401 (authentication failed)"
+        );
+        assert_eq!(
+            sanitise_llm_status_error(
+                "Provider team-alpha deferred by upstream Retry-After for 600s more"
+            ),
+            "LLM provider returned 429 (rate limited)"
+        );
+        assert_eq!(
+            sanitise_llm_status_error("No credentials for provider team-alpha"),
+            "LLM provider authentication not configured"
+        );
+        assert_eq!(
+            sanitise_embedding_status_error(
+                "Provider error: Gemini error (503): service overloaded for projects/999"
+            ),
+            "Embedding provider returned 503 (server error)"
+        );
+        assert_eq!(
+            sanitise_embedding_status_error(
+                "Provider error: Gemini batch error (400): input too large for openai-proxy"
+            ),
+            "Embedding provider returned 400 (bad request)"
+        );
+        assert_eq!(
+            sanitise_embedding_status_error(
+                "Provider error: OpenAI error: Incorrect API key provided for org-123"
+            ),
+            "Embedding provider authentication failed"
+        );
+        assert_eq!(
+            sanitise_embedding_status_error("Embedding provider probe timed out after 10s"),
+            "Embedding request timed out"
+        );
+        assert_eq!(
+            sanitise_job_error(
+                "Qdrant error: connection refused to http://10.0.0.5:6334",
+                None,
+            ),
+            "Vector store error"
+        );
+
+        // All-files-failed job error keeps count and relative path while hiding
+        // the upstream provider name, account details, and credentials.
+        let all_failed = sanitise_job_error(
+            "Internal error: All 3 files that needed indexing failed; first error: docs/guide.md: LLM error: Provider returned 429 Too Many Requests: Gemini quota exceeded key=abc-secret",
+            Some("/data/repos/app"),
+        );
+        assert_eq!(
+            all_failed,
+            "Internal error: All 3 files that needed indexing failed; first error: docs/guide.md: LLM provider returned 429 (rate limited)"
+        );
+
+        // Crafted provider text after `; first error: ` cannot smuggle a provider
+        // name through the file-path split.
+        let crafted = sanitise_job_error(
+            "All 1 files failed; first error: Gemini API: secret billing account",
+            None,
+        );
+        assert!(!crafted.to_ascii_lowercase().contains("gemini"));
+        assert!(!crafted.contains("secret billing"));
+
+        // Provider error body containing `; first error: ` cannot smuggle
+        // upstream text through the all-files-failed prefix split.
+        let spoofed_split = sanitise_job_error(
+            "LLM error: Provider returned 500: Gemini batch failed; first error: key=abc-secret",
+            None,
+        );
+        assert_eq!(spoofed_split, "LLM provider returned 500 (server error)");
+
+        // Custom provider labels in LLM/provider errors are never echoed.
+        let custom_label = sanitise_job_error(
+            "Provider team-billing deferred by upstream Retry-After for 900s more",
+            None,
+        );
+        assert_eq!(custom_label, "Provider returned 429 (rate limited)");
+        assert!(!custom_label.contains("team-billing"));
+
+        // Job log lines keep relative file paths, progress lines, and guard
+        // refusals intact while sanitising provider errors and URL credentials.
+        assert_eq!(
+            sanitise_job_log_message(
+                "error",
+                "Failed to index src/lib.rs: LLM error: Provider returned 403 Forbidden: OpenAI key revoked for org-123",
+                Some("/data/repos/app"),
+            ),
+            "Failed to index src/lib.rs: LLM provider returned 403 (authentication failed)"
+        );
+        assert_eq!(
+            sanitise_job_log_message(
+                "warn",
+                "Paused: LLM provider unavailable: Provider returned 503 Service Unavailable: Anthropic overloaded. The job resumes automatically when the provider recovers.",
+                None,
+            ),
+            "Paused: LLM provider returned 503 (server error). The job resumes automatically when the provider recovers."
+        );
+        assert_eq!(
+            sanitise_job_log_message(
+                "info",
+                "Scanning files and generating embeddings...",
+                Some("/data/repos/app"),
+            ),
+            "Scanning files and generating embeddings..."
+        );
+        assert_eq!(
+            sanitise_job_log_message(
+                "warn",
+                "Skipped: the in-place vector heal was not started because the embedding provider is failing. Nothing was re-embedded; it is reconsidered on the next attempt.",
+                None,
+            ),
+            "Skipped: the in-place vector heal was not started because the embedding provider is failing. Nothing was re-embedded; it is reconsidered on the next attempt."
+        );
+        assert_eq!(
+            sanitise_job_log_message(
+                "error",
+                "Failed to pull latest changes: https://x-access-token:secret-val@github.com/org/repo.git unreachable; aborting reindex to preserve existing memories",
+                None,
+            ),
+            "Failed to pull latest changes: https://github.com/org/repo.git unreachable; aborting reindex to preserve existing memories"
+        );
+        // Provider errors logged even at info level are still sanitised.
+        assert_eq!(
+            sanitise_job_log_message(
+                "info",
+                "OpenAI returned 502 Bad Gateway: internal proxy detail",
+                None,
+            ),
+            "Provider returned 502 (server error)"
+        );
+
+        // Stage-less health markers and fallback sanitise_index_error paths
+        // hide custom provider labels and *Unavailable prefixes.
+        for (raw, expected) in [
+            (
+                "Provider team-billing deferred by upstream Retry-After for 600s more",
+                "Provider returned 429",
+            ),
+            (
+                "Internal error: Provider team-billing deferred by upstream Retry-After for 600s more",
+                "Provider returned 429",
+            ),
+            (
+                "No credentials for provider team-billing",
+                "Indexing failed (provider error)",
+            ),
+            (
+                "No content in team-billing response",
+                "Indexing failed (provider error)",
+            ),
+            (
+                "Failed to parse response: {\"account\":\"acme-org\"}",
+                "Indexing failed (provider error)",
+            ),
+            (
+                "LLM provider unavailable: Provider team-billing error: billing denied",
+                "LLM provider unavailable",
+            ),
+            (
+                "Embedding provider unavailable: Provider team-emb returned 403 Forbidden: key revoked",
+                "Embedding provider returned 403",
+            ),
+        ] {
+            let health_clean = sanitise_health_row_error(raw, "index_failed", None, None);
+            assert_eq!(health_clean, expected, "raw={raw}");
+            assert!(!health_clean.contains("team-billing"));
+            assert!(!health_clean.contains("team-emb"));
+            assert!(!health_clean.contains("acme-org"));
+
+            let index_clean =
+                sanitise_index_error(&crate::error::Error::Internal(raw.to_string()), None);
+            assert_eq!(index_clean, expected, "index_error raw={raw}");
+        }
     }
 }

@@ -15,13 +15,14 @@
 //! - Tokens are looked up by prefix (fast index lookup)
 //! - Full token is verified against stored hash (timing-safe comparison)
 //! - Each token can be scoped to specific projects
+//! - A token can be read-only, which refuses every request that could change something
 //! - Tokens can be revoked or expired
 //! - Query string tokens are URL-decoded before validation
 
 use axum::{
     body::Body,
     extract::{ConnectInfo, OriginalUri, Request, State},
-    http::header::AUTHORIZATION,
+    http::{header::AUTHORIZATION, Method},
     middleware::Next,
     response::Response,
 };
@@ -479,7 +480,9 @@ pub struct AuthContext {
     /// Project IDs this token is restricted to. `None` is unrestricted.
     /// `Some([])` is retained as a deny-all scope for malformed stored data.
     pub project_ids: Option<Vec<String>>,
-    /// The raw API token used for this request (for generating connect URLs etc.)
+    /// Whether this token can only read, whatever its owner may do.
+    pub read_only: bool,
+    /// The raw API token used for this request (for periodic re-validation on long-lived streams)
     pub raw_token: String,
 }
 
@@ -498,6 +501,56 @@ impl AuthContext {
             .as_ref()
             .is_none_or(|ids| ids.iter().any(|id| id == project_id))
     }
+
+    /// Whether this token carries less than its owner's full authority: it is
+    /// limited to named projects, read-only, or both.
+    ///
+    /// Restricted tokens are refused on account, credential, user, group and
+    /// provider surfaces, which belong to no project.
+    pub fn is_restricted(&self) -> bool {
+        self.read_only || self.is_project_scoped()
+    }
+
+    /// Refuse a request that could change something when the token is read-only.
+    ///
+    /// Runs where a token is accepted, before any handler, so a new route that
+    /// writes is closed to read-only tokens without having to opt in.
+    pub(crate) fn enforce_read_only(&self, method: &Method, path: &str) -> Result<(), Error> {
+        if self.read_only && !is_read_request(method, path) {
+            return Err(Error::PermissionDenied(
+                READ_ONLY_TOKEN_REFUSAL_MESSAGE.into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Caller-facing message returned (HTTP 403) when a read-only token is used
+/// for something that could change data.
+pub(crate) const READ_ONLY_TOKEN_REFUSAL_MESSAGE: &str = "This API token is read-only";
+
+/// Whether a request only reads.
+///
+/// `GET`, `HEAD` and `OPTIONS` do. The only other requests that count as reads
+/// are the searches, which use `POST` to carry a body, and `/mcp`, where each
+/// tool call is checked on its own. `path` is the full request path; anything
+/// that does not match exactly is treated as a write.
+fn is_read_request(method: &Method, path: &str) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return true;
+    }
+    if *method != Method::POST {
+        return false;
+    }
+    let segments: Vec<&str> = path.split('/').skip(1).collect();
+    matches!(
+        segments.as_slice(),
+        ["mcp"]
+            | ["mcp", ""]
+            | ["projects", _, "search"]
+            | ["projects", _, "context"]
+            | ["projects", _, "memories", "search"]
+    )
 }
 
 /// Database row for API tokens.
@@ -508,6 +561,7 @@ struct ApiTokenRow {
     token_prefix: String,
     token_hash: String,
     project_ids: Option<String>, // JSON array or comma-separated
+    read_only: bool,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     revoked_at: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -529,6 +583,9 @@ struct ApiTokenRow {
 /// - Token prefix not found in database
 /// - Token hash doesn't match
 /// - Token is expired or revoked
+///
+/// Returns 403 Forbidden if a read-only token is used for a request that could
+/// change something.
 ///
 /// # Example
 ///
@@ -579,6 +636,7 @@ pub async fn require_token(
 
     // Validate token and get context (logging a rate-limited warn on rejection)
     let auth_context = validate_token_with_logging(&state, &token, &route, client_ip).await?;
+    auth_context.enforce_read_only(req.method(), &route)?;
 
     // Update last_used in the background; drop if the write gate is busy so
     // concurrent searches never occupy extra SQLite pool connections.
@@ -593,10 +651,19 @@ pub async fn require_token(
         });
     }
 
+    let allow_raw_provider = crate::api::status::caller_sees_raw_provider_detail(
+        auth_context.is_admin,
+        Some(&auth_context),
+    );
+
     // Inject AuthContext into request extensions
     req.extensions_mut().insert(auth_context);
 
-    Ok(next.run(req).await)
+    let response = next.run(req).await;
+    Ok(crate::error::maybe_restore_raw_provider_error(
+        response,
+        allow_raw_provider,
+    ))
 }
 
 /// Validate a token string and emit a rate-limited warn log if rejected.
@@ -691,7 +758,7 @@ async fn validate_token_detailed(
     // Look up token by prefix
     let token_row: Option<ApiTokenRow> = sqlx::query_as(
         r#"
-        SELECT id, user_id, token_prefix, token_hash, project_ids, expires_at, revoked_at
+        SELECT id, user_id, token_prefix, token_hash, project_ids, read_only, expires_at, revoked_at
         FROM api_tokens
         WHERE token_prefix = ?
         "#,
@@ -760,6 +827,7 @@ async fn validate_token_detailed(
         user_id: token_row.user_id,
         is_admin: user.is_admin(),
         project_ids: parse_project_ids(token_row.project_ids.as_deref()),
+        read_only: token_row.read_only,
         raw_token: token.to_string(),
     }))
 }
@@ -789,7 +857,7 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 /// The canonical empty JSON array means unrestricted for compatibility with
 /// existing tokens. Missing or malformed data is a deny-all scope, so corrupt
 /// rows cannot accidentally broaden a token's authority.
-fn parse_project_ids(raw: Option<&str>) -> Option<Vec<String>> {
+pub(crate) fn parse_project_ids(raw: Option<&str>) -> Option<Vec<String>> {
     let Some(raw) = raw else {
         return Some(Vec::new());
     };
@@ -886,6 +954,7 @@ mod tests {
             user_id: "user".into(),
             is_admin: false,
             project_ids: None,
+            read_only: false,
             raw_token: "secret".into(),
         };
 
@@ -901,12 +970,79 @@ mod tests {
             user_id: "user".into(),
             is_admin: true,
             project_ids: Some(vec!["project-a".into()]),
+            read_only: false,
             raw_token: "secret".into(),
         };
 
         assert!(auth.is_project_scoped());
+        assert!(auth.is_restricted());
         assert!(auth.allows_project("project-a"));
         assert!(!auth.allows_project("project-b"));
+    }
+
+    #[test]
+    fn only_reads_searches_and_mcp_count_as_read_requests() {
+        for path in ["/projects", "/projects/p/webhook", "/auth/me", "/anything"] {
+            assert!(is_read_request(&Method::GET, path), "GET {path}");
+            assert!(is_read_request(&Method::HEAD, path), "HEAD {path}");
+        }
+        for path in [
+            "/mcp",
+            "/mcp/",
+            "/projects/p/search",
+            "/projects/p/context",
+            "/projects/p/memories/search",
+        ] {
+            assert!(is_read_request(&Method::POST, path), "POST {path}");
+            for method in [Method::PUT, Method::PATCH, Method::DELETE] {
+                assert!(!is_read_request(&method, path), "{method} {path}");
+            }
+        }
+        for path in [
+            "",
+            "/",
+            "/projects",
+            "/projects/search",
+            "/projects/p/reindex",
+            "/projects/p/memories",
+            "/projects/p/memories/flush",
+            "/projects/p/search/",
+            "/projects/p/search/extra",
+            "/projects/p/q/search",
+            "/projects/p/memories/search/extra",
+            "/projects/p/%73earch",
+            "//projects/p/search",
+            "/x/mcp",
+            "/mcp/other",
+            "/auth/tokens",
+            "/status/jobs/j/cancel",
+        ] {
+            assert!(!is_read_request(&Method::POST, path), "POST {path}");
+        }
+    }
+
+    #[test]
+    fn enforce_read_only_leaves_ordinary_tokens_alone() {
+        let mut auth = AuthContext {
+            token_id: "token".into(),
+            user_id: "user".into(),
+            is_admin: true,
+            project_ids: None,
+            read_only: false,
+            raw_token: "secret".into(),
+        };
+        assert!(!auth.is_restricted());
+        assert!(auth
+            .enforce_read_only(&Method::DELETE, "/projects/p")
+            .is_ok());
+
+        auth.read_only = true;
+        assert!(auth.is_restricted());
+        assert!(!auth.is_project_scoped());
+        assert!(auth
+            .enforce_read_only(&Method::DELETE, "/projects/p")
+            .is_err());
+        assert!(auth.enforce_read_only(&Method::GET, "/projects/p").is_ok());
     }
 
     #[test]

@@ -30,12 +30,7 @@ With Fold + MCP, AI agents:
 
 ### Step 1: Create an API Token
 
-In Fold's web UI:
-```
-Settings → API Tokens → Create Token
-Name: "Claude Code"
-Projects: Select your projects
-```
+Create a token as described in [Creating an API Token](./Users-and-API-Keys.md#creating-an-api-token). To limit it to some projects or make it read-only, see [Limited and Read-Only Tokens](./Users-and-API-Keys.md#limited-and-read-only-tokens).
 
 Copy the token (shown only once).
 
@@ -96,6 +91,8 @@ Claude will automatically use Fold tools to get the information.
 ---
 
 ## Available Tools
+
+`tools/list` returns the tools your token can use. A read-only token gets `setup`, `project_list`, `project_stats`, `memory_search`, `memory_list`, `memory_context` and `file_read`; calling any other tool returns "Permission denied: This API token is read-only".
 
 ### 0. Onboarding
 
@@ -429,28 +426,16 @@ Delete an agent memory. Only memories with source 'agent' can be deleted via MCP
 
 ### 4. Account Management
 
-#### `connect_account`
+#### `list_connections`
 
-Get a URL to connect a GitHub or GitLab account via OAuth. Returns a link the user must open in their browser to authorise the connection.
+List the authenticated user's connected GitHub or GitLab accounts (returns connection IDs and usernames without exposing tokens).
 
 **Parameters:**
-- `provider` (required) - The OAuth provider to connect: `github` or `gitlab`
+- `provider` (optional) - Filter by provider: `github` or `gitlab`
 
-> **GitLab is not fully supported yet.** Fold 0.6.4 refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
+> **GitLab is not fully supported yet.** From 0.6.4, Fold refuses repository and branch lists, commit sync and commit history for GitLab, and says so. Do not use a self-hosted GitLab with it. On 0.6.3 and earlier, do not connect a GitLab account or add a GitLab project or token. If you connected a GitLab account, added a GitLab project or token, or signed in to Fold with GitLab on 0.6.3 or earlier, replace that GitLab token: it may have been sent to another service.
 
-**Response Example:**
-```json
-{
-  "connect_url": "https://fold.example.com/auth/connect/github?..."
-}
-```
-
-**Usage:**
-```
-Claude: "Connect my GitHub account"
--> connect_account(provider="github")
--> Returns a URL for the user to open
-```
+Linking a new GitHub or GitLab account requires a signed-in browser session in the Fold web UI (`GET /auth/connect/:provider` refuses API tokens and MCP does not expose a connect tool).
 
 ---
 
@@ -621,7 +606,7 @@ MCP tools return structured errors:
 
 ### "Permission denied" errors
 
-Token doesn't have access to this project. Create a new token with the correct projects selected.
+Your user lacks write access to the project, or the token is read-only or limited to other projects. A project the token cannot reach is reported as "Project not found". Limits cannot be changed on an existing token, so create a new one.
 
 ### Rate limiting
 

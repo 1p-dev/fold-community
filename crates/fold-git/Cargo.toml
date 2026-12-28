@@ -10,7 +10,7 @@ repository.workspace = true
 [dependencies]
 git2 = "0.20"
 chrono = { version = "0.4", features = ["serde"] }
-tokio = { version = "1", features = ["fs", "process", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["fs", "process", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 thiserror = "1"
 

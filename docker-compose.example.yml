@@ -40,6 +40,11 @@ services:
       # like PATH. Unset: only admins can create or relocate local projects.
       - FOLD_LOCAL_ROOTS=${FOLD_LOCAL_ROOTS:-}
 
+      # Optional: days finished jobs and their logs are kept before they are
+      # deleted for good (defaults: 14, failed jobs 30; 0 keeps them)
+      - JOB_HISTORY_RETENTION_DAYS=${JOB_HISTORY_RETENTION_DAYS:-}
+      - JOB_HISTORY_FAILED_RETENTION_DAYS=${JOB_HISTORY_FAILED_RETENTION_DAYS:-}
+
       # Optional: OAuth providers
       # GitHub example:
       # - AUTH_PROVIDER_GITHUB_TYPE=github

@@ -1,6 +1,6 @@
 # Users, Groups, and API Keys
 
-Fold uses OIDC authentication for user management and API tokens for programmatic access. This guide covers user registration, group management, API key generation, and chunking strategies for large codebases.
+Fold uses OIDC authentication for user management and API tokens for programmatic access. This guide covers user registration, group management, API key generation, and how files are cut into sections during indexing.
 
 ---
 
@@ -26,45 +26,42 @@ Fold supports two authentication methods:
 
 ---
 
-## OIDC Configuration
+## OAuth and OIDC Configuration
 
-Fold integrates with OIDC providers for authentication. Configure providers through environment variables or the web UI.
+Fold reads sign-in providers from `AUTH_PROVIDER_<NAME>_*` environment variables (where `<NAME>` is the provider ID, such as `GITHUB`, `GOOGLE`, or `CUSTOM`). See [Configuration](./Configuration.md#authentication-providers) and [Connected Accounts](./Connected-Accounts.md) for full details.
 
 ### Supported Providers
 
-| Provider | Configuration |
-|----------|---|
-| **Google** | `OIDC_GOOGLE_CLIENT_ID`, `OIDC_GOOGLE_CLIENT_SECRET` |
-| **GitHub** | `OIDC_GITHUB_CLIENT_ID`, `OIDC_GITHUB_CLIENT_SECRET` |
-| **Zitadel** | `OIDC_ZITADEL_URL`, `OIDC_ZITADEL_CLIENT_ID`, `OIDC_ZITADEL_CLIENT_SECRET` |
-| **Custom** | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` |
+| Provider | Type | Key Environment Variables |
+|----------|------|---------------------------|
+| **GitHub (GitHub App)** | `github` | `AUTH_PROVIDER_GITHUB_TYPE=github`, `AUTH_PROVIDER_GITHUB_CLIENT_ID`, `AUTH_PROVIDER_GITHUB_CLIENT_SECRET`, `AUTH_PROVIDER_GITHUB_APP_SLUG` |
+| **Google** | `oidc` | `AUTH_PROVIDER_GOOGLE_TYPE=oidc`, `AUTH_PROVIDER_GOOGLE_ISSUER`, `AUTH_PROVIDER_GOOGLE_CLIENT_ID`, `AUTH_PROVIDER_GOOGLE_CLIENT_SECRET` |
+| **Custom / Zitadel** | `oidc` | `AUTH_PROVIDER_<NAME>_TYPE=oidc`, `AUTH_PROVIDER_<NAME>_ISSUER`, `AUTH_PROVIDER_<NAME>_CLIENT_ID`, `AUTH_PROVIDER_<NAME>_CLIENT_SECRET` |
 
 ### Environment Variables
 
 ```bash
-# Google OAuth
-OIDC_GOOGLE_CLIENT_ID=your-google-client-id
-OIDC_GOOGLE_CLIENT_SECRET=your-google-client-secret
+# Public URL used to build callback URLs (<PUBLIC_URL>/auth/callback/<provider>)
+PUBLIC_URL=https://fold.example.com
 
-# GitHub OAuth
-OIDC_GITHUB_CLIENT_ID=your-github-client-id
-OIDC_GITHUB_CLIENT_SECRET=your-github-client-secret
+# GitHub (GitHub App -- recommended)
+AUTH_PROVIDER_GITHUB_TYPE=github
+AUTH_PROVIDER_GITHUB_CLIENT_ID=Iv23lixxxxxxxxxx
+AUTH_PROVIDER_GITHUB_CLIENT_SECRET=your-github-secret
+AUTH_PROVIDER_GITHUB_APP_SLUG=my-fold-app
+AUTH_PROVIDER_GITHUB_ENABLED=true
 
-# Zitadel
-OIDC_ZITADEL_URL=https://zitadel.example.com
-OIDC_ZITADEL_CLIENT_ID=your-client-id
-OIDC_ZITADEL_CLIENT_SECRET=your-client-secret
-
-# Callback URL (must match provider configuration)
-OIDC_REDIRECT_URI=https://fold.example.com/auth/callback
+# Google OIDC
+AUTH_PROVIDER_GOOGLE_TYPE=oidc
+AUTH_PROVIDER_GOOGLE_DISPLAY_NAME=Google
+AUTH_PROVIDER_GOOGLE_ISSUER=https://accounts.google.com
+AUTH_PROVIDER_GOOGLE_CLIENT_ID=your-google-client-id
+AUTH_PROVIDER_GOOGLE_CLIENT_SECRET=your-google-client-secret
 ```
 
 ### OIDC Scopes
 
-Fold requests the following scopes by default:
-- `openid` — Get a unique identifier
-- `profile` — Display name and avatar
-- `email` — User email address
+For OIDC providers, Fold requests `openid profile email` by default (override with `AUTH_PROVIDER_<NAME>_SCOPES`). GitHub Apps use permissions configured on the App itself rather than OAuth scopes.
 
 ---
 
@@ -138,7 +135,7 @@ Fold uses project-based access control. Users and groups are assigned to project
 
 **By User**: Users access projects based on their membership (direct or via groups).
 
-**By Token**: API tokens use the owner's current project access. A token can also contain explicit project IDs, which form a hard intersection with the owner's live permissions. The current self-service creation endpoint does not accept that optional scope.
+**By Token**: API tokens use the owner's current project access. A token can also be limited to named projects, made read-only, or both. Those limits form a hard intersection with the owner's live permissions. See [Limited and read-only tokens](#limited-and-read-only-tokens).
 
 Access is controlled through:
 - **Direct membership** (`project_members` table) — user to project
@@ -169,7 +166,7 @@ curl -X POST https://fold.example.com/auth/tokens \
   }'
 ```
 
-(Pass `-b "fold_session=<session_id>"` instead of `Authorization` when authenticating with a browser session cookie. Optional fields: `"expires_in_days"` and, for admins, `"user_id"`.)
+(Non-admin users can create API tokens only from a signed-in browser session cookie using `-b "fold_session=<session_id>"` with a same-origin `Origin` header, never by presenting an API token. Admins may use either a browser session or an unrestricted Bearer token; project-scoped and read-only tokens are always refused. Optional fields: `"project_ids"`, `"read_only"`, `"expires_in_days"` and, for admins, `"user_id"`.)
 
 **Response**: `200 OK`
 
@@ -180,13 +177,55 @@ curl -X POST https://fold.example.com/auth/tokens \
   "token": "fold_<8-char-prefix>_<32-char-secret>",
   "token_prefix": "<8-char-prefix>",
   "created_at": "2026-02-03 10:00:00",
-  "expires_at": null
+  "expires_at": null,
+  "project_ids": null,
+  "read_only": false
 }
 ```
 
 The token is only returned once. Store it securely (environment variable, secret manager).
 
-The token uses the current project access of the user who created it. The self-service creation endpoint creates a token without an additional project restriction. Tokens provisioned with explicit project IDs are restricted to the intersection of those IDs and the owner's current permissions.
+The token uses the current project access of its user. Without `project_ids` or `read_only` it can do everything that user can do through the API.
+
+### Limited and Read-Only Tokens
+
+Give a tool only what it needs:
+
+```bash
+curl -X POST https://fold.example.com/auth/tokens \
+  -H "Authorization: Bearer <admin_token>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Docs reader",
+    "user_id": "<user-id>",
+    "project_ids": ["my-app", "my-docs"],
+    "read_only": true
+  }'
+```
+
+- `project_ids` takes project IDs or slugs. Each one must be a project the token's user can read. An empty list is refused.
+- `read_only` stops the token changing anything, even if its user is an administrator.
+- The two work alone or together. Neither can give a token more than its user has, and the limits of an existing token cannot be changed: create a new token and revoke the old one.
+
+| | Ordinary token | Limited to projects | Read-only |
+|---|---|---|---|
+| Projects it reaches | All its user can reach | Only the named ones; any other reads as `404` | All its user can reach, or only the named ones if both are set |
+| Search, context, memories, files, project details, health, usage and jobs | Yes | Yes | Yes |
+| Add, change or delete memories; pause, reindex, sync or edit a project | As its user | As its user | No |
+| Relocate a project | As its user | No | No |
+| `GET /auth/me`, `GET /projects`, `GET /memories`, `GET /events`, `GET /status/jobs` | Yes | Yes, only the named projects | Yes |
+| `GET /status` (whole system) | Yes | No | Yes, unless also limited |
+| Webhook status (`GET /projects/:id/webhook`) | As its user | As its user | No |
+| API tokens and connected accounts | As its user | No | No |
+| Users and groups | As its user | No | No |
+| Providers, creating projects | Admin only | No | No |
+| MCP tools | All its user can use | All except `project_relocate`, `github_project_create`, `list_connections`, `list_repos` and `list_branches` | `setup`, `project_list`, `project_stats`, `memory_search`, `memory_list`, `memory_context` and `file_read` |
+
+Searching still uses the embedding provider, and `POST /projects/:id/context` also calls the configured LLM provider to summarise context, so a read-only token can still incur provider cost on those reads.
+
+Tokens created before these limits existed keep the access they had.
+
+**Before going back to an older Fold version, revoke your read-only tokens.** A version without this feature does not know the read-only setting and treats them as ordinary tokens. Project limits keep working on 0.6.4.
 
 ### Using an API Token
 
@@ -223,7 +262,9 @@ Response (`200 OK`):
       "created_at": "2026-02-03 10:00:00",
       "last_used": "2026-02-04 15:30:00",
       "expires_at": null,
-      "revoked_at": null
+      "revoked_at": null,
+      "project_ids": null,
+      "read_only": false
     }
   ]
 }
@@ -231,7 +272,7 @@ Response (`200 OK`):
 
 ### Revoking a Token
 
-Revoking a leaked token is not enough on its own: see [If a token has leaked](Leaked-Tokens.md).
+See [If a token has leaked](Leaked-Tokens.md) — for an unrestricted admin token, or any token exposed on 0.6.4 or earlier, revoking the token is not enough on its own.
 
 ```bash
 curl -X DELETE https://fold.example.com/auth/tokens/550e8400-e29b-41d4-a716-446655440000 \
@@ -256,6 +297,7 @@ Response (`200 OK`):
 - Rotate tokens regularly
 - Revoke unused tokens
 - Use short-lived tokens for CI/CD where possible
+- Limit a token to the projects it needs, and make it read-only if it only reads
 - Control token access via project membership (direct user or group membership)
 - Revoke tokens for users who leave the team
 
@@ -269,123 +311,22 @@ Tokens start with `fold_`, followed by an 8-character lookup prefix, `_`, and a 
 
 ---
 
-## Chunking Technology During Indexing
+## How Files Are Cut Into Sections
 
-When indexing large files, Fold uses intelligent chunking to break content into manageable pieces for analysis and embedding.
+Fold cuts each file into sections. Every section becomes a memory of its own, with an LLM summary, its line range and a vector made from the section's text and summary. A file of more than one section also gets a memory that summarises the whole file.
 
-### Chunking Strategy
+| Files | A section holds at most | Cut at |
+|---|---|---|
+| Markdown, reStructuredText, plain text | 4,000 bytes | Markdown headings, then paragraphs, then lines |
+| Code, data and every other format | 11,000 bytes and 500 lines | The start of a function, class or the like where Fold parses the language, then blank lines, then any line |
 
-**Single-Memory Model**
+- **Every line is in exactly one section.** Sections don't overlap, and only blank lines are left out.
+- **Each section is embedded whole.** If the section and its summary are too long together, the summary is left out of the vector, never the text.
+- **An edit changes the sections around it.** The others stay word for word the same, and keep their summaries.
+- **A line longer than a section** is cut at spaces.
+- **A Markdown or code file of one or two lines** is indexed as it stands, without a summary.
 
-Despite chunking during analysis, Fold creates one memory per file, not per chunk. Chunks are used for:
-- LLM analysis (summarisation, metadata extraction)
-- Embedding generation (semantic search)
-- Context reconstruction
-
-The full file content is stored in `fold/a/b/hash.md`.
-
-### Chunking Configuration
-
-```bash
-# Maximum file size (skip larger files)
-MAX_FILE_SIZE=100KB              # Default: 100KB
-
-# Chunk size for analysis
-CHUNK_SIZE=8KB                   # Default: 8KB
-
-# Chunk overlap (for context)
-CHUNK_OVERLAP=1KB                # Default: 1KB
-```
-
-### Chunking Process
-
-```
-Large File (src/service.ts)
-       │
-       ▼
-Split into chunks (8KB each with 1KB overlap)
-       │
-    ┌──┴──────────────────────────┐
-    ▼                              ▼
-Chunk 1                        Chunk 2
-"export class Service..."      "...public method..."
-       │                            │
-       ▼                            ▼
-LLM analyses each chunk      LLM analyses chunk
-       │                            │
-    ┌──┴────────────────────────────┘
-    │
-    ▼
-Combine insights into single summary
-    │
-    ▼
-Create memory with full file content + metadata
-```
-
-### Chunk Types
-
-**Code Chunks (AST-Based)**
-
-Fold uses tree-sitter for semantic code chunking. Code is split on meaningful boundaries:
-
-| Language | Chunk Boundaries |
-|----------|-----------------|
-| Rust | Functions, impls, structs, enums, traits, modules, macros |
-| C/C++ | Functions, classes, structs, enums, namespaces, templates |
-| Java | Methods, classes, interfaces, enums, constructors |
-| C# | Methods, classes, structs, interfaces, enums, namespaces, properties, records |
-| Python | Functions, classes, decorated definitions |
-| TypeScript/JavaScript | Functions, classes, interfaces, types, methods, exports |
-| Go | Functions, methods, type declarations |
-| Swift | Functions, classes, structs, enums, protocols, extensions |
-| Kotlin | Functions, classes, objects, interfaces, properties |
-| Ruby | Methods, classes, modules |
-| PHP | Functions, methods, classes, interfaces, traits, namespaces |
-| And 10+ more languages... |
-
-**Documentation Chunks**
-
-Split on:
-- Sections (markdown headers)
-- Paragraphs
-- Line boundaries
-
-**Data/Config Chunks**
-
-JSON, YAML, TOML files are chunked on:
-- Top-level objects/arrays
-- Table sections (TOML)
-- Block mappings (YAML)
-
-**Fallback (Line-Based)**
-
-For unsupported file types, Fold uses line-based chunking with configurable overlap.
-
-### Overlap Benefits
-
-Chunks overlap by 1KB to preserve context:
-
-```
-Chunk 1: [lines 1-200] + overlap (last 15 lines)
-Chunk 2: [overlap (first 15 lines) + lines 200-400] + overlap
-Chunk 3: [overlap (first 15 lines) + lines 400-600]
-```
-
-This ensures the LLM doesn't miss relationships at chunk boundaries.
-
-### Processing Large Files
-
-**File Too Large (>100KB)**
-
-- Skipped during indexing
-- Logged with reason
-- Can be manually chunked by user
-
-**Workaround**
-
-For large generated files (e.g. bundled CSS):
-1. Exclude from indexing: `exclude = ["dist/**", "*.min.js"]`
-2. Or manually split into logical chunks using file structure
+`INDEXING_MAX_CHUNK_BYTES` makes sections smaller. It can't make them larger than the table says. See [Section Size](./Configuration.md#section-size) for what an upgrade does to files that are already indexed.
 
 ---
 
@@ -425,7 +366,7 @@ Sessions are automatically rotated:
 
 ### Creating Tokens
 
-1. User logs in via OIDC (or authenticates with an existing unrestricted API token)
+1. User signs in via a browser session (admins may also authenticate with an existing unrestricted API token)
 2. User creates API token via `POST /auth/tokens`
 3. Token is generated and hashed
 4. Token returned once (show to user to copy)
@@ -460,12 +401,13 @@ Future feature: Log all token usage for security auditing.
 # 1. Create a service account user (or use existing user)
 # User must have access to the project(s) being indexed
 
-# 2. Create API token for the service account
+# 2. Create API token for the service account (using an unrestricted admin token, or a signed-in browser session for self)
 curl -X POST https://fold.example.com/auth/tokens \
-  -H "Authorization: Bearer <token>" \
+  -H "Authorization: Bearer <admin_token>" \
   -H "Content-Type: application/json" \
   -d '{
-    "name": "GitHub Actions"
+    "name": "GitHub Actions",
+    "user_id": "<service-account-user-id>"
   }'
 
 # 3. Copy token and add to GitHub secrets
@@ -511,6 +453,7 @@ Token will have access to all projects that the service account user has access 
 - User doesn't have access to the project
 - Check project membership (direct or group)
 - Ensure user has at least viewer role on the project
+- "This API token is read-only" means the request would change something: use a token that is not read-only
 
 **"Provider not configured"**
 

@@ -17,8 +17,8 @@ pub use session_auth::{require_session, SessionUser, SESSION_COOKIE_NAME};
 pub use token_auth::{require_token, validate_token as validate_token_public, AuthContext};
 pub(crate) use token_auth::{
     hash_token, is_known_public_token, is_known_public_token_hash, log_rejected_token,
-    validate_token_with_logging, warn_if_known_public_bootstrap_token, RejectionReason,
-    KNOWN_PUBLIC_TOKEN_REFUSAL_MESSAGE,
+    parse_project_ids, validate_token_with_logging, warn_if_known_public_bootstrap_token,
+    RejectionReason, KNOWN_PUBLIC_TOKEN_REFUSAL_MESSAGE, READ_ONLY_TOKEN_REFUSAL_MESSAGE,
 };
 
 use crate::{error::Error, AppState};
@@ -71,6 +71,8 @@ impl AuthUser {
 /// # Errors
 ///
 /// Returns 401 Unauthorized if neither session nor token authentication succeeds.
+/// Returns 403 Forbidden if a read-only token is used for a request that could
+/// change something.
 ///
 /// # Example
 ///
@@ -93,8 +95,15 @@ pub async fn require_auth(
     // cookie belonging to a potentially different user.
     if let Some(auth_context) = req.extensions().get::<AuthContext>().cloned() {
         let auth_user = auth_user_for_token(&state, &auth_context).await?;
+        let allow_raw_provider = crate::api::status::caller_sees_raw_provider_detail(
+            auth_user.is_admin(),
+            Some(&auth_context),
+        );
         req.extensions_mut().insert(auth_user);
-        return Ok(next.run(req).await);
+        return Ok(crate::error::maybe_restore_raw_provider_error(
+            next.run(req).await,
+            allow_raw_provider,
+        ));
     }
 
     // An explicit Authorization header is authoritative. Invalid bearer
@@ -130,10 +139,18 @@ pub async fn require_auth(
         };
         let auth_context =
             token_auth::validate_token_with_logging(&state, token, &route, client_ip).await?;
+        auth_context.enforce_read_only(req.method(), &route)?;
         let auth_user = auth_user_for_token(&state, &auth_context).await?;
+        let allow_raw_provider = crate::api::status::caller_sees_raw_provider_detail(
+            auth_user.is_admin(),
+            Some(&auth_context),
+        );
         req.extensions_mut().insert(auth_context);
         req.extensions_mut().insert(auth_user);
-        return Ok(next.run(req).await);
+        return Ok(crate::error::maybe_restore_raw_provider_error(
+            next.run(req).await,
+            allow_raw_provider,
+        ));
     }
 
     // Browser sessions are used only when the request has no bearer identity.
@@ -143,8 +160,13 @@ pub async fn require_auth(
         }
         if let Ok(session_user) = validate_session_internal(&state, &session_id).await {
             let auth_user: AuthUser = session_user.into();
+            let allow_raw_provider =
+                crate::api::status::caller_sees_raw_provider_detail(auth_user.is_admin(), None);
             req.extensions_mut().insert(auth_user);
-            return Ok(next.run(req).await);
+            return Ok(crate::error::maybe_restore_raw_provider_error(
+                next.run(req).await,
+                allow_raw_provider,
+            ));
         }
     }
 

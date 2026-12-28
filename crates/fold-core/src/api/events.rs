@@ -31,6 +31,7 @@ const AUTHORITY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 struct SseUserContext {
     is_admin: bool,
     is_project_scoped: bool,
+    can_see_raw_provider_detail: bool,
     project_ids: HashSet<String>,
 }
 
@@ -69,6 +70,10 @@ async fn load_sse_user_context(
     Ok(SseUserContext {
         is_admin: auth.is_admin,
         is_project_scoped: auth.is_project_scoped(),
+        can_see_raw_provider_detail: super::status::caller_sees_raw_provider_detail(
+            auth.is_admin,
+            Some(auth),
+        ),
         project_ids,
     })
 }
@@ -173,6 +178,8 @@ pub async fn events_stream(
                         continue;
                     }
 
+                    let event = sanitise_event_for_user(event, &stream_state.user);
+
                     let json = match serde_json::to_string(&event) {
                         Ok(json) => json,
                         Err(error) => {
@@ -206,12 +213,13 @@ pub async fn events_stream(
 
 /// Check if an event should be sent to a user based on project access and role.
 ///
-/// - Global events (provider, health, heartbeat) are sent to all authenticated users.
-/// - Admin-only events (job logs) are only sent to admin users.
+/// - Global events (provider, health, heartbeat) are sent to all authenticated users
+///   whose token is not project-scoped.
+/// - Admin-only events (job logs) are only sent to unrestricted admins.
 /// - Project-scoped events are only sent if the user has access to the project.
 fn should_send_event(event: &FoldEvent, ctx: &SseUserContext) -> bool {
-    // Admin-only events require admin privileges
-    if event.is_admin_only() && !ctx.is_admin {
+    // Admin-only events require an unrestricted admin.
+    if event.is_admin_only() && !ctx.can_see_raw_provider_detail {
         return false;
     }
 
@@ -232,6 +240,62 @@ fn should_send_event(event: &FoldEvent, ctx: &SseUserContext) -> bool {
     }
 }
 
+/// Strip raw provider names and upstream error text from SSE events for
+/// non-admin callers and restricted tokens. Unrestricted admins receive the
+/// original event unchanged.
+fn sanitise_event_for_user(mut event: FoldEvent, ctx: &SseUserContext) -> FoldEvent {
+    if ctx.can_see_raw_provider_detail {
+        return event;
+    }
+
+    match &mut event {
+        FoldEvent::JobFailed(e) => {
+            e.error = crate::db::sanitise_job_error(&e.error, None);
+        }
+        FoldEvent::ProviderAvailable(e) | FoldEvent::ProviderUnavailable(e) => {
+            e.provider_name.clear();
+        }
+        FoldEvent::HealthStatusChanged(e) => {
+            let is_healthy = e.status.eq_ignore_ascii_case("healthy");
+            let component = e.component.as_deref().map(str::to_ascii_lowercase);
+            e.message = e.message.as_deref().map(|m| match component.as_deref() {
+                Some("llm") => {
+                    if is_healthy {
+                        "LLM provider available".to_string()
+                    } else {
+                        crate::db::sanitise_llm_status_error(m)
+                    }
+                }
+                Some("embeddings") | Some("embedding") => {
+                    if is_healthy {
+                        "Embedding provider available".to_string()
+                    } else {
+                        crate::db::sanitise_embedding_status_error(m)
+                    }
+                }
+                Some("database") => {
+                    if is_healthy {
+                        "Database healthy".to_string()
+                    } else {
+                        "Database unavailable".to_string()
+                    }
+                }
+                Some("qdrant") => {
+                    if is_healthy {
+                        "Qdrant healthy".to_string()
+                    } else {
+                        "Qdrant unavailable".to_string()
+                    }
+                }
+                _ => crate::db::sanitise_job_error(m, None),
+            });
+        }
+        _ => {}
+    }
+
+    event
+}
+
 /// Build the events router.
 pub fn routes() -> Router<AppState> {
     Router::new().route("/", get(events_stream))
@@ -240,7 +304,10 @@ pub fn routes() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::events::{HeartbeatEvent, ProjectLifecycleEvent, ProviderEvent};
+    use crate::services::events::{
+        HealthEvent, HeartbeatEvent, JobFailedEvent, JobLogEvent, ProjectLifecycleEvent,
+        ProviderEvent,
+    };
 
     fn project_event(project_id: &str) -> FoldEvent {
         FoldEvent::ProjectCreated(ProjectLifecycleEvent {
@@ -256,6 +323,34 @@ mod tests {
         SseUserContext {
             is_admin,
             is_project_scoped: true,
+            can_see_raw_provider_detail: false,
+            project_ids: HashSet::from(["project-a".to_string()]),
+        }
+    }
+
+    fn unrestricted_admin_context() -> SseUserContext {
+        SseUserContext {
+            is_admin: true,
+            is_project_scoped: false,
+            can_see_raw_provider_detail: true,
+            project_ids: HashSet::new(),
+        }
+    }
+
+    fn read_only_admin_context() -> SseUserContext {
+        SseUserContext {
+            is_admin: true,
+            is_project_scoped: false,
+            can_see_raw_provider_detail: false,
+            project_ids: HashSet::new(),
+        }
+    }
+
+    fn member_context() -> SseUserContext {
+        SseUserContext {
+            is_admin: false,
+            is_project_scoped: false,
+            can_see_raw_provider_detail: false,
             project_ids: HashSet::from(["project-a".to_string()]),
         }
     }
@@ -286,5 +381,159 @@ mod tests {
 
         let heartbeat = FoldEvent::Heartbeat(HeartbeatEvent::now());
         assert!(should_send_event(&heartbeat, &context));
+    }
+
+    #[test]
+    fn restricted_admin_tokens_cannot_receive_admin_only_job_logs() {
+        let log_event = FoldEvent::JobLog(JobLogEvent {
+            job_id: "job-1".to_string(),
+            job_type: "index_repo".to_string(),
+            project_id: Some("project-a".to_string()),
+            project_name: Some("Project".to_string()),
+            level: "error".to_string(),
+            message: "raw provider error".to_string(),
+            metadata: None,
+            timestamp: "2026-12-27T00:00:00Z".to_string(),
+        });
+
+        assert!(should_send_event(&log_event, &unrestricted_admin_context()));
+        assert!(!should_send_event(&log_event, &scoped_context(true)));
+        assert!(!should_send_event(&log_event, &read_only_admin_context()));
+        assert!(!should_send_event(&log_event, &member_context()));
+    }
+
+    #[test]
+    fn sanitise_event_for_user_strips_provider_detail_for_non_admins_and_restricted_tokens() {
+        let raw_job_failed = FoldEvent::JobFailed(JobFailedEvent {
+            job_id: "job-1".to_string(),
+            job_type: "index_repo".to_string(),
+            project_id: Some("project-a".to_string()),
+            project_name: Some("Project".to_string()),
+            error: "LLM error: Provider returned 429 Too Many Requests: Gemini dunning decision is deny for billing account acme-org".to_string(),
+            timestamp: "2026-12-27T00:00:00Z".to_string(),
+        });
+        let raw_provider_down = FoldEvent::ProviderUnavailable(ProviderEvent {
+            provider_type: "llm".to_string(),
+            provider_name: "acme-default-llm".to_string(),
+            available: false,
+            timestamp: "2026-12-27T00:00:00Z".to_string(),
+        });
+        let raw_provider_up = FoldEvent::ProviderAvailable(ProviderEvent {
+            provider_type: "embedding".to_string(),
+            provider_name: "gemini-primary".to_string(),
+            available: true,
+            timestamp: "2026-12-27T00:00:00Z".to_string(),
+        });
+        let raw_health = FoldEvent::HealthStatusChanged(HealthEvent {
+            status: "degraded".to_string(),
+            component: Some("embeddings".to_string()),
+            message: Some(
+                "Provider error: Gemini error (403): API key abc-secret revoked for acme-org"
+                    .to_string(),
+            ),
+            timestamp: "2026-12-27T00:00:00Z".to_string(),
+        });
+
+        // Unrestricted admin receives every event verbatim.
+        let admin = unrestricted_admin_context();
+        let admin_failed =
+            serde_json::to_value(sanitise_event_for_user(raw_job_failed.clone(), &admin)).unwrap();
+        assert!(admin_failed["data"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Gemini dunning decision is deny"));
+
+        let admin_provider =
+            serde_json::to_value(sanitise_event_for_user(raw_provider_down.clone(), &admin))
+                .unwrap();
+        assert_eq!(admin_provider["data"]["provider_name"], "acme-default-llm");
+
+        let admin_health =
+            serde_json::to_value(sanitise_event_for_user(raw_health.clone(), &admin)).unwrap();
+        assert!(admin_health["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("abc-secret"));
+
+        // Members, read-only admins, and scoped admins get sanitised errors
+        // and no `provider_name` field in JSON.
+        for ctx in [
+            member_context(),
+            read_only_admin_context(),
+            scoped_context(true),
+        ] {
+            let failed =
+                serde_json::to_value(sanitise_event_for_user(raw_job_failed.clone(), &ctx))
+                    .unwrap();
+            assert_eq!(
+                failed["data"]["error"],
+                "LLM provider returned 429 (rate limited)"
+            );
+
+            for ev in [raw_provider_down.clone(), raw_provider_up.clone()] {
+                let val = serde_json::to_value(sanitise_event_for_user(ev, &ctx)).unwrap();
+                assert!(
+                    val["data"].get("provider_name").is_none(),
+                    "provider_name must be omitted: {val}"
+                );
+                assert!(val["data"]["provider_type"].is_string());
+            }
+
+            let health =
+                serde_json::to_value(sanitise_event_for_user(raw_health.clone(), &ctx)).unwrap();
+            assert_eq!(
+                health["data"]["message"],
+                "Embedding provider returned 403 (authentication failed)"
+            );
+        }
+
+        // Health events whose message lacks an HTTP status code or built-in
+        // vendor name still sanitise cleanly using `component`.
+        let member = member_context();
+        let custom_llm_health = FoldEvent::HealthStatusChanged(HealthEvent {
+            status: "degraded".to_string(),
+            component: Some("llm".to_string()),
+            message: Some(
+                "Account acme-billing-42 on team-proxy rejected credential".to_string(),
+            ),
+            timestamp: "2026-12-27T00:00:00Z".to_string(),
+        });
+        let custom_llm_val =
+            serde_json::to_value(sanitise_event_for_user(custom_llm_health, &member)).unwrap();
+        assert_eq!(custom_llm_val["data"]["message"], "LLM provider error");
+
+        let custom_emb_health = FoldEvent::HealthStatusChanged(HealthEvent {
+            status: "degraded".to_string(),
+            component: Some("embeddings".to_string()),
+            message: Some(
+                "Incorrect API key provided for org-acme-99 on custom-emb".to_string(),
+            ),
+            timestamp: "2026-12-27T00:00:00Z".to_string(),
+        });
+        let custom_emb_val =
+            serde_json::to_value(sanitise_event_for_user(custom_emb_health, &member)).unwrap();
+        assert_eq!(
+            custom_emb_val["data"]["message"],
+            "Embedding provider authentication failed"
+        );
+
+        let qdrant_health = FoldEvent::HealthStatusChanged(HealthEvent {
+            status: "unhealthy".to_string(),
+            component: Some("qdrant".to_string()),
+            message: Some("connection refused to http://10.0.0.5:6334".to_string()),
+            timestamp: "2026-12-27T00:00:00Z".to_string(),
+        });
+        let qdrant_val =
+            serde_json::to_value(sanitise_event_for_user(qdrant_health, &member)).unwrap();
+        assert_eq!(qdrant_val["data"]["message"], "Qdrant unavailable");
+
+        let db_healthy = FoldEvent::HealthStatusChanged(HealthEvent {
+            status: "healthy".to_string(),
+            component: Some("database".to_string()),
+            message: Some("sqlite /var/lib/fold/db.sqlite reconnected".to_string()),
+            timestamp: "2026-12-27T00:00:00Z".to_string(),
+        });
+        let db_val = serde_json::to_value(sanitise_event_for_user(db_healthy, &member)).unwrap();
+        assert_eq!(db_val["data"]["message"], "Database healthy");
     }
 }

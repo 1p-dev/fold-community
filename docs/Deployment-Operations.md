@@ -118,7 +118,7 @@ version: '3.8'
 
 services:
   fold:
-    image: ghcr.io/1p-dev/fold-community:0.6.4  # Pin specific version
+    image: ghcr.io/1p-dev/fold-community:0.7.0  # Pin specific version
     replicas: 3                 # Scale horizontally
     environment:
       DATABASE_PATH: /shared/fold.db
@@ -190,6 +190,14 @@ chmod 644 /shared/fold.db
 # Test restore weekly
 # Keep 30-day backup retention
 find /backups -name "fold-*.sql.gz" -mtime +30 -delete
+```
+
+### Reclaiming Disk Space
+
+Fold deletes old job history by itself (see [Job History Retention](./Configuration.md#job-history-retention)). SQLite reuses the freed space but keeps the file at its size. To shrink the file, for example after the first clean-up of a long-running server, stop Fold and run the command below. It needs free disk space of about the size of the database.
+
+```bash
+sqlite3 /shared/fold.db "VACUUM;"
 ```
 
 ### Database Recovery

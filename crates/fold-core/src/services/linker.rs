@@ -134,7 +134,7 @@ impl LinkerService {
         }
 
         // 3. Find LLM-suggested links (if LLM available and enabled)
-        if include_llm && self.llm.is_available().await {
+        if include_llm && self.llm.is_available_for_project(project_id).await {
             let llm_suggestions = self
                 .find_llm_links(&memory, project_id, project_slug, indexing_job_id)
                 .await?;
